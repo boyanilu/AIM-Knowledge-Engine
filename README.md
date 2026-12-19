@@ -48,7 +48,7 @@ Linux 和 WSL 用户可在独立的 Linux 工作目录中完成安装，使用 `
 
 ## 源码与许可
 
-源码来自 PyPI 的 `zleap_sag-0.15.0.tar.gz`。本地首个提交 `fee55b4` 完整记录了原始发行包中的 345 个文件。原始 `PKG-INFO` 随源码保留，构建时以 [pyproject.toml](pyproject.toml) 为准。
+源码来自 PyPI 的 `zleap_sag-0.15.0.tar.gz`。本地首个提交 `fee55b4` 完整记录了原始发行包中的 345 个文件。原始发行元数据保存在 [PKG-INFO.upstream](PKG-INFO.upstream)。归档文件保留原始内容，避免从 Git 安装时读取已过期的依赖范围。当前依赖见 [pyproject.toml](pyproject.toml)。
 
 ```text
 SHA-256  3df4af4018f5b2dcf422a1d9c9734ef7f6c725e25c0c23e219700c27c397d0e9
