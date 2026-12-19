@@ -30,6 +30,10 @@ uv pip check
 
 两个实现提供相同的包名和导入路径。每个 Python 环境只选择一个来源。使用示例中的模型调用前，请按[上游说明](README.upstream.md)配置模型服务。
 
+## Windows 图片路径
+
+Markdown 正文中的 `C:\…`、`C:/…` 图片引用会触发 `unsupported_image_source`。请通过 `FileSource` 加载 Markdown 文件，并把图片放在文档目录内，使用 `![示意图](images/x.png)` 这样的相对路径。详见[问题记录、复现步骤与验证结果](docs/windows-image-paths.md)。
+
 ## 本地验证
 
 以下用例使用本地存储和模拟的模型响应，覆盖分块、索引、抽取和检索。
@@ -37,6 +41,8 @@ uv pip check
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m pytest -q tests/unit/test_chunk.py tests/unit/test_offline_pipeline.py tests/unit/test_zero_infra_lifecycle.py
 ```
+
+Windows 下部分上游用例依赖 Unix 命名管道、符号链接权限或 LF 换行。两个 SQLite 写入锁测试在校验子进程输出时收到 CRLF，在进入锁行为断言前就会失败。
 
 Linux 和 WSL 用户可在独立的 Linux 工作目录中完成安装，使用 `.venv/bin/python -m pytest -q tests/unit` 运行引擎单元测试。集成测试需要另外配置外部服务。
 

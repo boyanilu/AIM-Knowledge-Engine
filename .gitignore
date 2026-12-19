@@ -35,8 +35,9 @@ extracted_events.json
 result_selected.json
 result_scored.json
 
-# Internal docs are kept out of the repo (see ../zleap-docs)
-docs/
+# Keep internal documents local and track this public troubleshooting guide.
+docs/*
+!docs/windows-image-paths.md
 
 # OS
 .DS_Store
