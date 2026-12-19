@@ -9,7 +9,7 @@ description = "Local-first memory & knowledge engine for AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSES/*.txt", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Zleap Team", email = "contact@zleap.ai" }]
 keywords = ["ai-agents", "memory", "rag", "knowledge-graph", "retrieval", "llm", "vector-database"]
 classifiers = [
@@ -33,7 +33,7 @@ dependencies = [
   "numpy>=1.26",                   # 向量相似度计算
   "tiktoken>=0.5",                 # token 计数(utils/text.py)
   "pyyaml>=6",
-  "tokenizers>=0.22",
+  "tokenizers>=0.22,<1",
   "json-repair>=0.58",
   "jsonschema>=4",
   "pillow>=10",
