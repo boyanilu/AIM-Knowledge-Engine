@@ -1,0 +1,219 @@
+"""Concurrency-limited adapters owned by one engine instance."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import AbstractAsyncContextManager, contextmanager
+from contextvars import ContextVar
+from typing import Any
+
+from zleap.sag.core.adapters.models import (
+    BulkResult,
+    ModelReuseIdentity,
+    PreparedEmbeddingInput,
+    VectorHit,
+    VectorQuery,
+    VectorRecord,
+)
+from zleap.sag.core.ai.usage import measure_embedding_call
+from zleap.sag.runtime import RuntimeGovernor, RuntimeResource
+
+
+async def _close(inner: Any) -> None:
+    method = getattr(inner, "close", None)
+    if method is None:
+        return
+    result = method()
+    if inspect.isawaitable(result):
+        await result
+
+
+class LimitedLLMAdapter:
+    provider = "limited"
+
+    def __init__(self, inner: Any, governor: RuntimeGovernor) -> None:
+        self.inner = inner
+        self._governor = governor
+
+    def reuse_identity(self) -> ModelReuseIdentity | None:
+        method = getattr(self.inner, "reuse_identity", None)
+        return method() if callable(method) else None
+
+    @property
+    def supports_provider_response_schema(self) -> bool:
+        return (
+            getattr(self.chat_with_schema, "__func__", None) is LimitedLLMAdapter.chat_with_schema
+            and getattr(self.chat_with_schema_once, "__func__", None)
+            is LimitedLLMAdapter.chat_with_schema_once
+            and getattr(self.inner, "supports_provider_response_schema", False) is True
+        )
+
+    async def chat(self, messages: Sequence[Any], **kwargs: Any) -> Any:
+        async with self._governor.slot(RuntimeResource.LLM):
+            return await self.inner.chat(messages, **kwargs)
+
+    async def chat_with_schema(
+        self, messages: Sequence[Any], response_schema: dict[str, Any], **kwargs: Any
+    ) -> Any:
+        async with self._governor.slot(RuntimeResource.LLM):
+            return await self.inner.chat_with_schema(
+                messages, response_schema=response_schema, **kwargs
+            )
+
+    async def chat_with_schema_once(
+        self, messages: Sequence[Any], response_schema: dict[str, Any], **kwargs: Any
+    ) -> Any:
+        method = getattr(self.inner, "chat_with_schema_once", None)
+        async with self._governor.slot(RuntimeResource.LLM):
+            if method is not None:
+                return await method(messages, response_schema=response_schema, **kwargs)
+            return await self.inner.chat_with_schema(
+                messages, response_schema=response_schema, **kwargs
+            )
+
+    async def close(self) -> None:
+        await _close(self.inner)
+
+
+class LimitedEmbeddingAdapter:
+    provider = "limited"
+
+    def __init__(self, inner: Any, governor: RuntimeGovernor) -> None:
+        self.inner = inner
+        self._governor = governor
+
+    def reuse_identity(self) -> ModelReuseIdentity | None:
+        method = getattr(self.inner, "reuse_identity", None)
+        return method() if callable(method) else None
+
+    def prepare_input(self, text: str) -> PreparedEmbeddingInput | None:
+        method = getattr(self.inner, "prepare_input", None)
+        return method(text) if callable(method) else None
+
+    async def generate(self, text: str) -> list[float]:
+        with measure_embedding_call():
+            async with self._governor.slot(RuntimeResource.EMBEDDING):
+                return await self.inner.generate(text)
+
+    async def batch_generate(self, texts: list[str]) -> list[list[float]]:
+        with measure_embedding_call():
+            async with self._governor.slot(RuntimeResource.EMBEDDING):
+                return await self.inner.batch_generate(texts)
+
+    async def close(self) -> None:
+        await _close(self.inner)
+
+
+class LimitedRerankAdapter:
+    provider = "limited"
+
+    def __init__(self, inner: Any, governor: RuntimeGovernor) -> None:
+        self.inner = inner
+        self._governor = governor
+
+    async def rerank(
+        self,
+        query: str,
+        documents: list[dict[str, str]],
+        top_n: int | None = None,
+        **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        async with self._governor.slot(RuntimeResource.RERANK):
+            return await self.inner.rerank(query, documents, top_n=top_n, **kwargs)
+
+    async def close(self) -> None:
+        await _close(self.inner)
+
+
+class LimitedVectorStore:
+    """Limit writes while leaving reads under the engine-level search budget."""
+
+    def __init__(self, inner: Any, governor: RuntimeGovernor) -> None:
+        self.inner = inner
+        self._governor = governor
+        self.provider = inner.provider
+        self.capabilities = inner.capabilities
+        self._write_guard: ContextVar[Callable[[], AbstractAsyncContextManager[None]] | None] = (
+            ContextVar("vector_write_guard", default=None)
+        )
+
+    @contextmanager
+    def _bind_write_guard(
+        self, guard: Callable[[], AbstractAsyncContextManager[None]]
+    ) -> Iterator[None]:
+        token = self._write_guard.set(guard)
+        try:
+            yield
+        finally:
+            self._write_guard.reset(token)
+
+    async def _write(self, operation: Callable[[], Awaitable[BulkResult]]) -> BulkResult:
+        guard = self._write_guard.get()
+        if guard is None:
+            async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
+                return await operation()
+        # Match deletion's lock order: range/fence first, then vector capacity.
+        # The guard covers only storage I/O, never embedding or model requests.
+        async with guard(), self._governor.slot(RuntimeResource.VECTOR_WRITE):
+            work = asyncio.ensure_future(operation())
+            try:
+                return await asyncio.shield(work)
+            except asyncio.CancelledError:
+                # A provider may finish its write after caller cancellation. Keep
+                # deletion behind the guard until that in-flight call is drained.
+                while not work.done():
+                    try:
+                        await asyncio.shield(work)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not work.cancelled():
+                    work.exception()
+                raise
+
+    async def upsert(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
+        return await self._write(lambda: self.inner.upsert(collection, records))
+
+    async def get_many(self, collection: str, ids: Sequence[str]) -> list[VectorRecord]:
+        return await self.inner.get_many(collection, ids)
+
+    async def query(self, collection: str, request: VectorQuery) -> list[VectorHit]:
+        return await self.inner.query(collection, request)
+
+    async def delete(self, collection: str, ids: Sequence[str]) -> BulkResult:
+        return await self._write(lambda: self.inner.delete(collection, ids))
+
+    async def publish(self, collections: Sequence[str]) -> None:
+        async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
+            await self.inner.publish(collections)
+
+    async def schema_object_names(self) -> frozenset[str]:
+        return await self.inner.schema_object_names()
+
+    async def validate_schema_object(self, name: str, dimensions: int | None) -> None:
+        await self.inner.validate_schema_object(name, dimensions)
+
+    async def create_schema_object(self, name: str, dimensions: int) -> None:
+        async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
+            await self.inner.create_schema_object(name, dimensions)
+
+    async def optimize(self) -> bool:
+        async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
+            return bool(await self.inner.optimize())
+
+    async def ping(self, timeout: float = 5.0) -> None:
+        await self.inner.ping(timeout)
+
+    async def close(self) -> None:
+        await self.inner.close()
+
+
+__all__ = [
+    "LimitedEmbeddingAdapter",
+    "LimitedLLMAdapter",
+    "LimitedRerankAdapter",
+    "LimitedVectorStore",
+]

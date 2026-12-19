@@ -1,0 +1,1080 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>zleap-sag Markdown 表格统一识别与切块实施计划</title>
+  <style>
+    :root {
+      --ink: #172033;
+      --muted: #667085;
+      --line: #d9dfeb;
+      --soft-line: #e9edf4;
+      --paper: #ffffff;
+      --canvas: #f4f6fa;
+      --navy: #17345f;
+      --blue: #2563eb;
+      --blue-soft: #edf4ff;
+      --cyan: #087e8b;
+      --cyan-soft: #e9f8f8;
+      --green: #14804a;
+      --green-soft: #eaf8f0;
+      --amber: #a15c00;
+      --amber-soft: #fff7e6;
+      --red: #b42318;
+      --red-soft: #fff0ee;
+      --violet: #6941c6;
+      --violet-soft: #f4f0ff;
+      --shadow: 0 18px 45px rgba(20, 34, 66, 0.08);
+      --radius: 16px;
+    }
+
+    * { box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 8% 0%, rgba(37, 99, 235, 0.08), transparent 28rem),
+        var(--canvas);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      line-height: 1.7;
+    }
+
+    a { color: inherit; }
+
+    code, pre {
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    }
+
+    .page {
+      display: grid;
+      grid-template-columns: 250px minmax(0, 980px);
+      gap: 34px;
+      width: min(1280px, calc(100% - 40px));
+      margin: 0 auto;
+      padding: 34px 0 80px;
+    }
+
+    .toc {
+      position: sticky;
+      top: 24px;
+      align-self: start;
+      max-height: calc(100vh - 48px);
+      overflow: auto;
+      padding: 18px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: rgba(255, 255, 255, 0.88);
+      backdrop-filter: blur(10px);
+      box-shadow: var(--shadow);
+    }
+
+    .toc-title {
+      margin: 0 0 12px;
+      color: var(--navy);
+      font-size: 14px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .toc a {
+      display: block;
+      margin: 2px 0;
+      padding: 7px 9px;
+      border-radius: 9px;
+      color: #4b5870;
+      font-size: 13px;
+      line-height: 1.35;
+      text-decoration: none;
+    }
+
+    .toc a:hover {
+      color: var(--blue);
+      background: var(--blue-soft);
+    }
+
+    main { min-width: 0; }
+
+    .hero {
+      position: relative;
+      overflow: hidden;
+      padding: 44px 46px;
+      border-radius: 24px;
+      color: #fff;
+      background: linear-gradient(135deg, #10294c 0%, #1d4e89 60%, #087e8b 130%);
+      box-shadow: 0 28px 70px rgba(16, 41, 76, 0.22);
+    }
+
+    .hero::after {
+      position: absolute;
+      right: -80px;
+      bottom: -110px;
+      width: 320px;
+      height: 320px;
+      border: 46px solid rgba(255, 255, 255, 0.08);
+      border-radius: 50%;
+      content: "";
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 14px;
+      padding: 6px 11px;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.1);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+    }
+
+    h1 {
+      max-width: 780px;
+      margin: 0;
+      font-size: clamp(32px, 4vw, 52px);
+      line-height: 1.16;
+      letter-spacing: -0.03em;
+    }
+
+    .hero p {
+      max-width: 760px;
+      margin: 20px 0 0;
+      color: rgba(255, 255, 255, 0.82);
+      font-size: 17px;
+    }
+
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 9px;
+      margin-top: 25px;
+    }
+
+    .meta span {
+      position: relative;
+      z-index: 1;
+      padding: 7px 11px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.13);
+      font-size: 12px;
+    }
+
+    section {
+      margin-top: 28px;
+      padding: 32px 36px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--paper);
+      box-shadow: var(--shadow);
+      scroll-margin-top: 22px;
+    }
+
+    h2 {
+      margin: 0 0 20px;
+      color: var(--navy);
+      font-size: 25px;
+      line-height: 1.25;
+      letter-spacing: -0.015em;
+    }
+
+    h3 {
+      margin: 28px 0 12px;
+      color: #223a62;
+      font-size: 18px;
+      line-height: 1.35;
+    }
+
+    h4 {
+      margin: 18px 0 8px;
+      color: #34425b;
+      font-size: 15px;
+    }
+
+    p { margin: 10px 0; }
+
+    ul, ol { padding-left: 22px; }
+    li + li { margin-top: 7px; }
+
+    .lead {
+      color: #3e4d67;
+      font-size: 17px;
+    }
+
+    .callout {
+      margin: 20px 0;
+      padding: 18px 20px;
+      border-left: 4px solid var(--blue);
+      border-radius: 4px 12px 12px 4px;
+      background: var(--blue-soft);
+    }
+
+    .callout strong { color: #194caa; }
+
+    .callout.warning {
+      border-left-color: #d88700;
+      background: var(--amber-soft);
+    }
+
+    .callout.warning strong { color: var(--amber); }
+
+    .callout.success {
+      border-left-color: var(--green);
+      background: var(--green-soft);
+    }
+
+    .callout.success strong { color: var(--green); }
+
+    .grid-2, .grid-3 {
+      display: grid;
+      gap: 14px;
+      margin: 18px 0;
+    }
+
+    .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+    .card {
+      padding: 18px;
+      border: 1px solid var(--soft-line);
+      border-radius: 13px;
+      background: #fbfcfe;
+    }
+
+    .card h3, .card h4 { margin-top: 0; }
+    .card p:last-child { margin-bottom: 0; }
+
+    .badge {
+      display: inline-block;
+      margin-bottom: 8px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      color: var(--blue);
+      background: var(--blue-soft);
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+    }
+
+    .badge.green { color: var(--green); background: var(--green-soft); }
+    .badge.amber { color: var(--amber); background: var(--amber-soft); }
+    .badge.violet { color: var(--violet); background: var(--violet-soft); }
+
+    .flow {
+      display: grid;
+      grid-template-columns: 1.05fr 36px 1.1fr 36px 1.1fr 36px 1fr;
+      align-items: stretch;
+      gap: 8px;
+      margin: 22px 0;
+    }
+
+    .flow-step {
+      display: flex;
+      min-height: 128px;
+      flex-direction: column;
+      justify-content: center;
+      padding: 17px;
+      border: 1px solid #cfdaec;
+      border-radius: 13px;
+      background: linear-gradient(180deg, #fff, #f8faff);
+      text-align: center;
+    }
+
+    .flow-step strong {
+      color: var(--navy);
+      font-size: 15px;
+    }
+
+    .flow-step small {
+      display: block;
+      margin-top: 7px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
+    .arrow {
+      display: grid;
+      place-items: center;
+      color: var(--blue);
+      font-size: 24px;
+      font-weight: 800;
+    }
+
+    .source-stack {
+      display: grid;
+      gap: 6px;
+    }
+
+    .source-stack span {
+      padding: 5px 8px;
+      border-radius: 7px;
+      color: #244267;
+      background: #edf3fb;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .invariants {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 11px;
+      margin-top: 18px;
+      counter-reset: invariant;
+    }
+
+    .invariant {
+      position: relative;
+      min-height: 82px;
+      padding: 15px 15px 15px 54px;
+      border: 1px solid var(--soft-line);
+      border-radius: 12px;
+      background: #fbfcfe;
+      counter-increment: invariant;
+    }
+
+    .invariant::before {
+      position: absolute;
+      top: 15px;
+      left: 15px;
+      display: grid;
+      width: 28px;
+      height: 28px;
+      place-items: center;
+      border-radius: 8px;
+      color: #fff;
+      background: var(--blue);
+      content: counter(invariant);
+      font-size: 12px;
+      font-weight: 800;
+    }
+
+    table {
+      width: 100%;
+      margin: 18px 0;
+      border-collapse: collapse;
+      border-spacing: 0;
+      font-size: 14px;
+    }
+
+    th, td {
+      padding: 11px 12px;
+      border: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      color: #243b60;
+      background: #eef3fa;
+      font-weight: 750;
+    }
+
+    tr:nth-child(even) td { background: #fbfcfe; }
+
+    .status-yes { color: var(--green); font-weight: 750; }
+    .status-no { color: var(--red); font-weight: 750; }
+    .status-note { color: var(--amber); font-weight: 750; }
+
+    .implementation-unit {
+      position: relative;
+      margin: 18px 0;
+      padding: 22px 22px 22px 76px;
+      border: 1px solid var(--soft-line);
+      border-radius: 14px;
+      background: #fcfdff;
+    }
+
+    .unit-number {
+      position: absolute;
+      top: 22px;
+      left: 22px;
+      display: grid;
+      width: 38px;
+      height: 38px;
+      place-items: center;
+      border-radius: 11px;
+      color: #fff;
+      background: linear-gradient(135deg, var(--blue), var(--cyan));
+      font-weight: 850;
+    }
+
+    .implementation-unit h3 { margin: 0 0 9px; }
+
+    .files {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin: 12px 0;
+    }
+
+    .files code {
+      padding: 5px 8px;
+      border: 1px solid #dce3ee;
+      border-radius: 7px;
+      color: #334b70;
+      background: #f4f7fb;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+
+    pre {
+      overflow: auto;
+      margin: 16px 0;
+      padding: 18px 20px;
+      border: 1px solid #23395d;
+      border-radius: 13px;
+      color: #e8eef9;
+      background: #15243b;
+      font-size: 13px;
+      line-height: 1.65;
+      white-space: pre;
+    }
+
+    :not(pre) > code {
+      padding: 0.15em 0.38em;
+      border-radius: 5px;
+      color: #244d85;
+      background: #edf3fb;
+      font-size: 0.9em;
+      overflow-wrap: anywhere;
+    }
+
+    .checklist {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin: 18px 0 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .checklist li {
+      position: relative;
+      margin: 0;
+      padding: 13px 14px 13px 42px;
+      border: 1px solid var(--soft-line);
+      border-radius: 11px;
+      background: #fbfcfe;
+    }
+
+    .checklist li::before {
+      position: absolute;
+      top: 13px;
+      left: 14px;
+      display: grid;
+      width: 20px;
+      height: 20px;
+      place-items: center;
+      border: 1.5px solid #8ea0bb;
+      border-radius: 6px;
+      color: var(--green);
+      content: "✓";
+      font-size: 12px;
+      font-weight: 900;
+    }
+
+    .footer-note {
+      margin-top: 28px;
+      padding: 20px;
+      border: 1px dashed #bdc9da;
+      border-radius: 13px;
+      color: #516078;
+      background: rgba(255, 255, 255, 0.64);
+      text-align: center;
+      font-size: 13px;
+    }
+
+    @media (max-width: 980px) {
+      .page {
+        display: block;
+        width: min(920px, calc(100% - 24px));
+        padding-top: 12px;
+      }
+      .toc { display: none; }
+      .hero { padding: 34px 28px; }
+      section { padding: 27px 24px; }
+      .flow {
+        grid-template-columns: 1fr;
+      }
+      .arrow { transform: rotate(90deg); }
+    }
+
+    @media (max-width: 680px) {
+      .grid-2, .grid-3, .invariants, .checklist { grid-template-columns: 1fr; }
+      .implementation-unit { padding: 70px 18px 20px; }
+      .unit-number { top: 18px; left: 18px; }
+      h1 { font-size: 34px; }
+      table { font-size: 12px; }
+      th, td { padding: 9px 8px; }
+    }
+
+    @media print {
+      body { background: #fff; }
+      .page { display: block; width: 100%; padding: 0; }
+      .toc { display: none; }
+      .hero, section { box-shadow: none; break-inside: avoid; }
+      .hero { border-radius: 0; }
+      section { border-color: #bbb; }
+      a { text-decoration: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <nav class="toc" aria-label="文档目录">
+      <p class="toc-title">审阅目录</p>
+      <a href="#decision">01 方案结论</a>
+      <a href="#current">02 当前实现与缺口</a>
+      <a href="#architecture">03 目标架构</a>
+      <a href="#invariants">04 切块不变量</a>
+      <a href="#reference">05 参考项目取舍</a>
+      <a href="#implementation">06 一次性完整实施</a>
+      <a href="#contract">07 数据与 metadata 合同</a>
+      <a href="#algorithm">08 表格切块算法</a>
+      <a href="#modes">09 模式兼容策略</a>
+      <a href="#tests">10 测试矩阵</a>
+      <a href="#risks">11 风险与限制</a>
+      <a href="#delivery">12 交付与验收</a>
+    </nav>
+
+    <main>
+      <header class="hero">
+        <div class="eyebrow">IMPLEMENTATION PLAN · REVIEW DRAFT</div>
+        <h1>Markdown 表格统一识别与切块实施计划</h1>
+        <p>
+          面向 zleap-sag 的 Markdown、CSV、XLSX 统一语料处理方案：文件表格先由
+          MarkItDown 转为 Markdown，再通过 TABLE Block 完成表头感知、按行切分、证据引用和持久化。
+        </p>
+        <div class="meta">
+          <span>改造目标：/Users/mac/dev/zleap</span>
+          <span>参考实现：/Users/mac/dev/zleap_sag</span>
+          <span>目标包：packages/sag</span>
+          <span>实施方式：单次完整变更</span>
+          <span>文档状态：待审阅</span>
+          <span>基线：23 tests passed</span>
+        </div>
+      </header>
+
+      <section id="decision">
+        <h2>01. 方案结论</h2>
+        <p class="lead">
+          表格的标准中间形态确定为 <strong>Markdown</strong>，不再引入独立的单元格领域模型作为
+          LLM 输入。Markdown 原文与 CSV/XLSX 转换结果进入同一条结构识别和切块链路。
+        </p>
+        <div class="callout success">
+          <strong>最终决策：</strong>
+          CSV、XLSX 使用 MarkItDown 转换；MarkdownBlockParser 识别 TABLE Block；
+          MarkdownTableChunker 拆成表头与数据行；Assembler 按完整行切分并在每个 Chunk 中重复表头。
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <span class="badge green">统一语料</span>
+            <h3>LLM 读取 Markdown</h3>
+            <p>Chunk 的 <code>content</code> 与 <code>raw_content</code> 都保留完整 Markdown 表格。</p>
+          </div>
+          <div class="card">
+            <span class="badge">统一切块</span>
+            <h3>一套 TABLE 策略</h3>
+            <p>Markdown、CSV、XLSX 不再分别维护三套表格切块算法。</p>
+          </div>
+          <div class="card">
+            <span class="badge violet">统一引用</span>
+            <h3>表头和行可追踪</h3>
+            <p>表头只持久化一次，各表格 Chunk 共享表头 Section 引用。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="current">
+        <h2>02. 实施基线与已补齐能力</h2>
+        <div class="grid-2">
+          <div class="card">
+            <span class="badge green">已经具备</span>
+            <ul>
+              <li><code>BlockType.TABLE</code> 已定义。</li>
+              <li><code>ParsedBlock</code>、<code>SectionItem</code>、<code>ChunkItem</code> 支持类型和 metadata。</li>
+              <li><code>ArticleSection.type</code> 可存储 <code>TABLE</code>。</li>
+              <li>向量文档已经支持写入 <code>chunk_type</code>。</li>
+              <li>Parse、Chunk、Index 阶段边界清晰，可局部扩展。</li>
+            </ul>
+          </div>
+          <div class="card">
+            <span class="badge green">本次已补齐</span>
+            <ul>
+              <li>增加 MarkItDown 可选依赖和默认 CSV/XLSX converter。</li>
+              <li>MarkdownBlockParser 可生成 TEXT/TABLE Block。</li>
+              <li>Block Router 将 TABLE 交给 MarkdownTableChunker。</li>
+              <li>Assembler 按表头、完整数据行和表格分组组装。</li>
+              <li>Index 复用跨 Chunk 重复的表头 Section。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="callout success">
+          <strong>兼容措施已落实：</strong>
+          <code>heading_strict</code> 使用独立 heading-only Block 视图，不直接消费 TABLE 拆分后的
+          <code>parsed.blocks</code>，因此仍保持一个标题块对应一个 Chunk 的 benchmark 语义。
+        </div>
+      </section>
+
+      <section id="architecture">
+        <h2>03. 目标架构</h2>
+        <div class="flow" role="img" aria-label="表格转换和切块流程">
+          <div class="flow-step">
+            <strong>输入来源</strong>
+            <div class="source-stack">
+              <span>Markdown</span>
+              <span>CSV</span>
+              <span>XLSX</span>
+            </div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="flow-step">
+            <strong>统一 Markdown</strong>
+            <small>Markdown 直接读取<br>CSV/XLSX 由 MarkItDown 转换</small>
+          </div>
+          <div class="arrow">→</div>
+          <div class="flow-step">
+            <strong>结构识别</strong>
+            <small>MarkdownBlockParser<br>TEXT Block / TABLE Block</small>
+          </div>
+          <div class="arrow">→</div>
+          <div class="flow-step">
+            <strong>LLM 语料</strong>
+            <small>表头感知的 Markdown Chunk<br>Embedding / 检索 / 提取</small>
+          </div>
+        </div>
+        <pre><code>.md   ───────────────────┐
+.csv  → MarkItDown ──────┼→ Markdown → TABLE Block → Section → Chunk
+.xlsx → MarkItDown ──────┘</code></pre>
+        <p>
+          这里统一的是“转换后的 Markdown 结构”，不是 Excel 原始单元格结构。样式、合并单元格、公式对象等
+          不进入本次合同；LLM 只消费 MarkItDown 输出的可读 Markdown。
+        </p>
+      </section>
+
+      <section id="invariants">
+        <h2>04. 必须满足的切块不变量</h2>
+        <div class="invariants">
+          <div class="invariant">每个连续 Markdown 表格识别为一个独立 <code>TABLE</code> Block。</div>
+          <div class="invariant">每个表格生成一个 <code>table_header</code> 和零到多个 <code>table_row</code> Section。</div>
+          <div class="invariant">数据行是默认最小原子单元，正常情况下不拆开一行。</div>
+          <div class="invariant">表格被切成多个 Chunk 时，每个 Chunk 都包含完整表头。</div>
+          <div class="invariant">表格 Chunk 的内容保持合法 Markdown，不转换为去管道符的纯文本。</div>
+          <div class="invariant">表格默认不与前后正文、其他表格合并，避免类型和边界丢失。</div>
+          <div class="invariant">所有数据行严格保持原始顺序，不丢失、不重复。</div>
+          <div class="invariant">重复渲染的表头只保存一个 ArticleSection，多个 Chunk 共享引用。</div>
+          <div class="invariant"><code>standard</code> 和 <code>overlap</code> 支持表格感知；<code>heading_strict</code> 保持旧语义。</div>
+          <div class="invariant">除单行本身超限外，最终完整 Markdown Chunk 不超过 <code>max_tokens</code>。</div>
+          <div class="invariant">超长单行优先保持表格有效，并通过 metadata 显式标记超限。</div>
+          <div class="invariant">普通非表格 Markdown 的输出不发生非预期变化。</div>
+        </div>
+      </section>
+
+      <section id="reference">
+        <h2>05. 参考项目逻辑的采用与修正</h2>
+        <table>
+          <thead>
+            <tr><th>参考项目行为</th><th>本次决定</th><th>原因</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>MarkItDown 转 Markdown</td><td class="status-yes">采用</td><td>满足统一 LLM 语料方向。</td></tr>
+            <tr><td>Markdown 表格识别为 TABLE Block</td><td class="status-yes">采用</td><td>与现有 BlockType 和 pipeline 契约匹配。</td></tr>
+            <tr><td>表头、数据行分别生成 Section</td><td class="status-yes">采用</td><td>支持按行切分和精细引用。</td></tr>
+            <tr><td>大表拆分时重复表头</td><td class="status-yes">采用</td><td>保证每个 Chunk 可被 LLM 独立理解。</td></tr>
+            <tr><td>单个正则识别整个表格</td><td class="status-no">替换</td><td>使用逐行状态机，避免吞掉表后空白行并改善偏移计算。</td></tr>
+            <tr><td>小表与前后正文跨 Block 合并</td><td class="status-no">不采用</td><td>混合后 chunk_type 取第一个 Section，表格类型可能丢失。</td></tr>
+            <tr><td>数据行去掉管道符后作为语义文本</td><td class="status-no">不采用</td><td>用户已确认最终语料应保持 Markdown。</td></tr>
+            <tr><td>超长单行隐式超过上限</td><td class="status-note">显式化</td><td>保持行完整，但增加 oversized metadata 和测试。</td></tr>
+            <tr><td>HTML table 作为 raw Section</td><td class="status-note">暂不纳入</td><td>本次范围是 Markdown、CSV、XLSX。</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="implementation">
+        <h2>06. 一次性完整实施方案</h2>
+        <div class="callout success">
+          <strong>实施原则：</strong>
+          本功能作为一个完整变更单元一次性交付。依赖接入、格式转换、TABLE Block 识别、
+          表头感知切块、策略兼容、持久化引用、测试和文档缺一不可；不接受只完成中间某层的部分实现。
+        </div>
+
+        <div class="implementation-unit">
+          <div class="unit-number">1</div>
+          <h3>单一实施单元：打通 CSV/XLSX/Markdown 到 LLM 表格语料的完整链路</h3>
+          <p>
+            下表是同一次代码变更必须覆盖的修改面，不代表多个实施阶段。所有修改在同一工作分支中完成，
+            统一运行全量测试，达到文末 Definition of Done 后整体交付。
+          </p>
+
+          <table>
+            <thead>
+              <tr><th>修改面</th><th>必须同时完成的内容</th><th>涉及文件</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>依赖与转换</strong></td>
+                <td>
+                  增加 <code>tables</code> 可选依赖；CSV/XLSX 通过 MarkItDown 转 Markdown；
+                  使用 <code>asyncio.to_thread()</code>；支持未 start 的 <code>engine.parse()</code>；
+                  保留显式 converter 优先级，并提供稳定错误码与安装提示。
+                </td>
+                <td>
+                  <code>pyproject.toml</code><br>
+                  <code>pipeline/converters/markitdown.py</code><br>
+                  <code>pipeline/parse.py</code>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Block 识别</strong></td>
+                <td>
+                  使用逐行状态机识别 Markdown 表格；保护代码围栏；校验分隔行和列数；
+                  保留准确 start/end 偏移；表格以外内容继续生成 TEXT Block；非法表格安全降级为 TEXT。
+                </td>
+                <td><code>modules/load/chunking/parser/markdown.py</code></td>
+              </tr>
+              <tr>
+                <td><strong>Section 构建</strong></td>
+                <td>
+                  新增 Block Router 和 MarkdownTableChunker；生成一个 <code>table_header</code> 与多个
+                  <code>table_row</code>；同表共享 render group；空白行不生成 Section；
+                  whitespace merge 仅处理 TEXT。
+                </td>
+                <td>
+                  <code>chunker/table.py</code><br>
+                  <code>chunker/router.py</code><br>
+                  <code>chunker/markdown.py</code><br>
+                  <code>chunker/__init__.py</code>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Chunk 组装</strong></td>
+                <td>
+                  增加 <code>table_with_header</code> 策略；按完整行贪婪切分；每个 Chunk 重复表头；
+                  表格与正文、其他表格隔离；content/raw_content 保持合法 Markdown；
+                  超长单行保留完整并标记 <code>oversized_row</code>。
+                </td>
+                <td><code>modules/load/chunking/assembler/generic.py</code></td>
+              </tr>
+              <tr>
+                <td><strong>模式与版本</strong></td>
+                <td>
+                  standard 启用完整表格链路；overlap 禁止跨 TABLE 边界拼接；
+                  heading_strict 使用独立 heading-only 解析路径以保持 benchmark 语义；
+                  表格算法使用独立 implementation version，确保已有表格来源正确重切块。
+                </td>
+                <td><code>pipeline/chunk.py</code></td>
+              </tr>
+              <tr>
+                <td><strong>引用与持久化</strong></td>
+                <td>
+                  Index 按全局 section order 复用表头 ArticleSection；校验重复 Section 内容一致；
+                  每个 SourceChunk.references 保持“表头 → 数据行”顺序；
+                  SourceReference 使用表头/行级稳定键。
+                </td>
+                <td><code>_pipeline_adapters.py</code></td>
+              </tr>
+              <tr>
+                <td><strong>回归、文档与交付</strong></td>
+                <td>
+                  同时补齐 Parser、Chunker、Assembler、CSV/XLSX E2E、模式兼容、Index provenance 测试；
+                  固定普通 Markdown 黄金输出；更新 README、中英文 API、CHANGELOG 和安装示例；
+                  全量单测、lint、format、mypy、wheel 构建全部通过后一次性交付。
+                </td>
+                <td>
+                  <code>tests/unit/test_*table*.py</code><br>
+                  <code>README.md</code><br>
+                  <code>api.md</code> / <code>api.zh-CN.md</code><br>
+                  <code>CHANGELOG.md</code>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+
+          <h4>统一依赖合同</h4>
+          <pre><code>[project.optional-dependencies]
+tables = [
+  "markitdown[xlsx]&gt;=0.1.5,&lt;0.2",
+  "pandas&gt;=2.2,&lt;3",
+]</code></pre>
+
+          <h4>完整变更的集成判定</h4>
+          <ul>
+            <li>任何中间状态都不作为可交付版本；例如“能转换但不能识别 TABLE”视为未完成。</li>
+            <li>Markdown、CSV、XLSX 必须在同一测试运行中证明进入同一表格切块策略。</li>
+            <li>Parse → Chunk → Index 的 Section/Chunk/reference 必须端到端验证，不能只测局部函数。</li>
+            <li>普通 Markdown 和 heading_strict 回归必须与新表格用例一起通过。</li>
+            <li>代码、依赖锁、测试、API 文档和 CHANGELOG 在同一变更中提交。</li>
+          </ul>
+          <p>
+            <strong>唯一完成条件：</strong>
+            本文第 12 节 Definition of Done 全部满足；否则整个实施单元保持未完成状态。
+          </p>
+        </div>
+      </section>
+
+      <section id="contract">
+        <h2>07. 数据与 metadata 合同</h2>
+        <h3>ParsedDocument metadata</h3>
+        <pre><code>{
+  "original_format": "xlsx",
+  "normalized_format": "markdown",
+  "converter": "markitdown",
+  "converter_version": "0.1.5"
+}</code></pre>
+
+        <h3>TABLE Block metadata</h3>
+        <pre><code>{
+  "table_format": "markdown",
+  "header_line_count": 2,
+  "row_count": 17,
+  "column_count": 5,
+  "source_format": "xlsx"
+}</code></pre>
+
+        <h3>Section metadata</h3>
+        <pre><code>{
+  "block_type": "TABLE",
+  "block_id": "table-3",
+  "render_format": "markdown_table",
+  "assemble_policy": "table_with_header",
+  "role": "table_row",
+  "row_index": 7,
+  "column_count": 5,
+  "start_index": 1234,
+  "end_index": 1290
+}</code></pre>
+
+        <h3>Chunk metadata</h3>
+        <pre><code>{
+  "chunk_type": "TABLE",
+  "assemble_policy": "table_with_header",
+  "table_block_id": "table-3",
+  "row_start": 1,
+  "row_end": 12,
+  "row_count": 12,
+  "header_repeated": true,
+  "oversized_row": false
+}</code></pre>
+
+        <div class="callout">
+          <strong>存储结论：</strong>
+          现有 ArticleSection、SourceChunk.references、extra_data 和向量文档 chunk_type 已能承载这些数据，
+          本次不需要数据库迁移。
+        </div>
+      </section>
+
+      <section id="algorithm">
+        <h2>08. 表格切块算法</h2>
+        <pre><code>flush 当前正文 Chunk
+
+header = table_header
+current_rows = []
+
+for row in table_rows:
+    candidate = render_markdown(header, current_rows + [row])
+
+    if tokens(candidate) &lt;= max_tokens:
+        current_rows.append(row)
+        continue
+
+    if current_rows:
+        emit(render_markdown(header, current_rows))
+        current_rows = [row]
+        continue
+
+    # header + 单行本身已经超限
+    emit(
+        render_markdown(header, [row]),
+        metadata={"oversized_row": True},
+    )
+
+if current_rows:
+    emit(render_markdown(header, current_rows))</code></pre>
+        <div class="grid-2">
+          <div class="card">
+            <span class="badge green">保证</span>
+            <h3>完整性优先</h3>
+            <p>不会为了满足 token 上限而把一条 Markdown 数据行切成多个无效片段。</p>
+          </div>
+          <div class="card">
+            <span class="badge amber">例外</span>
+            <h3>单行超限</h3>
+            <p>允许 header + 单行超过 max_tokens，但必须可观测、可测试、可统计。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="modes">
+        <h2>09. Chunk 模式兼容策略</h2>
+        <table>
+          <thead>
+            <tr><th>模式</th><th>表格行为</th><th>兼容要求</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>standard</code></td>
+              <td>完整 TABLE Block、按行切分、每块重复表头。</td>
+              <td class="status-yes">新能力主路径</td>
+            </tr>
+            <tr>
+              <td><code>overlap</code></td>
+              <td>复用 standard 表格切块，但禁止跨 TABLE 边界追加 overlap。</td>
+              <td class="status-yes">保证 Markdown 有效</td>
+            </tr>
+            <tr>
+              <td><code>heading_strict</code></td>
+              <td>整个标题块保持一个 Chunk，表格只作为标题块内 Markdown 内容。</td>
+              <td class="status-note">保持 benchmark 语义</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="tests">
+        <h2>10. 测试矩阵</h2>
+        <table>
+          <thead>
+            <tr><th>层级</th><th>代表用例</th><th>核心断言</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Block Parser</td><td>标题 + 表格 + 正文</td><td>Block 顺序为 TEXT/TABLE/TEXT，heading 和偏移正确。</td></tr>
+            <tr><td>Block Parser</td><td>代码围栏内伪表格</td><td>不生成 TABLE。</td></tr>
+            <tr><td>Block Parser</td><td>表后空白行</td><td>不生成空 table_row。</td></tr>
+            <tr><td>Block Parser</td><td>非法分隔行</td><td>完整降级为 TEXT。</td></tr>
+            <tr><td>Section Builder</td><td>表头 + 3 行</td><td>1 header + 3 row，同一 render group。</td></tr>
+            <tr><td>Assembler</td><td>小表格</td><td>独立 TABLE Chunk，不与正文合并。</td></tr>
+            <tr><td>Assembler</td><td>长表格</td><td>多 Chunk；每块重复表头；行精确覆盖原表。</td></tr>
+            <tr><td>Assembler</td><td>超长单行</td><td>行不拆，oversized_row=true。</td></tr>
+            <tr><td>CSV E2E</td><td>中文、引号、逗号</td><td>MarkItDown 后生成 TABLE Block/Chunk。</td></tr>
+            <tr><td>XLSX E2E</td><td>两个 Sheet</td><td>两个独立 TABLE Block，heading 为 Sheet 名。</td></tr>
+            <tr><td>Pipeline</td><td>overlap + table</td><td>不向表格前后插入跨块文本。</td></tr>
+            <tr><td>Pipeline</td><td>heading_strict + table</td><td>原始标题块仍为一个 Chunk。</td></tr>
+            <tr><td>Index</td><td>表格拆成多个 Chunk</td><td>表头 Section 只保存一次，多个 Chunk 共享 ID。</td></tr>
+            <tr><td>确定性</td><td>同一输入执行两次</td><td>版本、Chunk 内容和引用顺序一致。</td></tr>
+            <tr><td>回归</td><td>普通 Markdown</td><td>既有输出无非预期变化。</td></tr>
+          </tbody>
+        </table>
+
+        <h3>建议新增测试文件</h3>
+        <div class="files">
+          <code>tests/unit/test_markdown_table_parser.py</code>
+          <code>tests/unit/test_markdown_table_chunker.py</code>
+          <code>tests/unit/test_table_source_chunk_assembler.py</code>
+          <code>tests/unit/test_markitdown_table_conversion.py</code>
+          <code>tests/unit/test_table_pipeline_e2e.py</code>
+          <code>tests/unit/test_table_index_provenance.py</code>
+        </div>
+      </section>
+
+      <section id="risks">
+        <h2>11. 风险、限制与控制措施</h2>
+        <table>
+          <thead>
+            <tr><th>风险</th><th>影响</th><th>控制措施</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>MarkItDown 输出随版本变化</td>
+              <td>同一文件产生不同 Markdown 和 Chunk。</td>
+              <td>固定 <code>&gt;=0.1.5,&lt;0.2</code>，记录 converter_version，增加黄金测试。</td>
+            </tr>
+            <tr>
+              <td>CSV 单元格包含裸 <code>|</code> 或换行</td>
+              <td>转换后的 Markdown 列语义可能变化。</td>
+              <td>加入边界测试；无法可靠识别时保留 TEXT 并产生 warning，不静默丢数据。</td>
+            </tr>
+            <tr>
+              <td>正则误识别代码块中的表格</td>
+              <td>代码内容被错误按表格切分。</td>
+              <td>逐行状态机先保护 fenced code ranges。</td>
+            </tr>
+            <tr>
+              <td>表格与正文合并</td>
+              <td>chunk_type 丢失，Markdown 上下文混杂。</td>
+              <td>表格默认独立，进入和离开表格时 flush。</td>
+            </tr>
+            <tr>
+              <td>表头跨 Chunk 重复落库</td>
+              <td>ArticleSection 冗余、引用不一致。</td>
+              <td>Index 阶段按全局 order_index 去重并校验内容一致。</td>
+            </tr>
+            <tr>
+              <td>heading_strict 行为被 TABLE Block 改变</td>
+              <td>benchmark 语料不再对齐。</td>
+              <td>heading_strict 使用独立 heading-only 解析路径。</td>
+            </tr>
+            <tr>
+              <td>单行超过 max_tokens</td>
+              <td>无法同时满足完整行和 token 硬上限。</td>
+              <td>保留完整行，设置 oversized_row；后续可增加 strict/error 策略。</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="callout warning">
+          <strong>明确不在本次范围：</strong>
+          XLS、HTML table、Excel 样式、合并单元格还原、隐藏行列、公式对象、精确单元格坐标和
+          Markdown 到原始电子表格的反向映射。
+        </div>
+      </section>
+
+      <section id="delivery">
+        <h2>12. 一次性交付与验收标准</h2>
+        <h3>单一交付单元</h3>
+        <div class="callout">
+          所有代码、依赖、测试和文档使用一个完整提交交付，建议提交信息：
+          <code>feat: add markitdown-backed table ingestion and chunking</code>。
+          不拆分 converter、chunker、index provenance 等中间提交作为独立交付物。
+        </div>
+
+        <h3>验证命令</h3>
+        <pre><code>uv lock
+uv sync --package zleap-sag --extra dev --extra tables
+
+uv run --project packages/sag pytest \
+  tests/unit/test_markdown_table_parser.py \
+  tests/unit/test_markdown_table_chunker.py \
+  tests/unit/test_table_source_chunk_assembler.py \
+  tests/unit/test_markitdown_table_conversion.py \
+  tests/unit/test_table_pipeline_e2e.py \
+  tests/unit/test_table_index_provenance.py \
+  -q
+
+uv run --project packages/sag pytest -m "not integration"
+uv run --project packages/sag ruff check .
+uv run --project packages/sag ruff format --check .
+uv run --project packages/sag mypy
+uv build --package zleap-sag</code></pre>
+
+        <h3>Definition of Done</h3>
+        <ul class="checklist">
+          <li>Markdown 管道表格能识别为 TABLE Block。</li>
+          <li>CSV/XLSX 能通过 MarkItDown 自动转成 Markdown。</li>
+          <li>XLSX 多 Sheet 能识别为多个独立表格。</li>
+          <li>每个表格 Chunk 都是完整合法 Markdown。</li>
+          <li>长表拆分后每个 Chunk 都重复表头。</li>
+          <li>数据行不丢失、不重复、不乱序。</li>
+          <li>表格不与正文或其他表格混合。</li>
+          <li>超长单行有明确可观察策略。</li>
+          <li>表头只持久化一次并被多个 Chunk 共享。</li>
+          <li>heading_strict 原有语义保持不变。</li>
+          <li>普通 Markdown 无非预期回归。</li>
+          <li>缺少可选依赖时给出安装提示。</li>
+          <li>单测、lint、格式、类型和 wheel 构建全部通过。</li>
+          <li>README、中文/英文 API 和 CHANGELOG 已更新。</li>
+        </ul>
+      </section>
+
+      <div class="footer-note">
+        本文档同时作为实施记录；解析、切块、持久化引用、依赖、测试和 API 文档已按单一实施单元更新。
+      </div>
+    </main>
+  </div>
+</body>
+</html>

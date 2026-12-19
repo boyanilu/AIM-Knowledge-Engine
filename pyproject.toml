@@ -1,0 +1,159 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "zleap-sag"
+dynamic = ["version"]
+description = "Local-first memory & knowledge engine for AI agents"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Zleap Team", email = "contact@zleap.ai" }]
+keywords = ["ai-agents", "memory", "rag", "knowledge-graph", "retrieval", "llm", "vector-database"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Typing :: Typed",
+]
+
+# 运行时核心依赖(轻量:零基础设施本地栈 SQLite + LanceDB,不含 ES/MySQL 驱动)
+dependencies = [
+  "pydantic>=2.5",
+  "pydantic-settings>=2.6",        # 校验边界 SagBaseSettings(validation.py,顶层导入链)
+  "sqlalchemy[asyncio]>=2.0",
+  "aiosqlite>=0.19",               # 默认关系库 SQLite 驱动(零服务)
+  "lancedb>=0.16",                 # 默认本地嵌入式向量后端(零服务)
+  "aiohttp>=3.14.3",               # rerank 客户端(core/ai/rerank.py);排除已知解析器漏洞版本
+  "openai>=1.6",
+  "numpy>=1.26",                   # 向量相似度计算
+  "tiktoken>=0.5",                 # token 计数(utils/text.py)
+  "pyyaml>=6",
+  "tokenizers>=0.22",
+  "json-repair>=0.58",
+  "jsonschema>=4",
+  "pillow>=10",
+  "tzdata",                        # IANA 时区库(Windows 无系统 tzdata,utils/time.py 需要)
+]
+
+[project.optional-dependencies]
+# 生产存储后端(按需安装)
+es         = ["elasticsearch>=8,<9"]  # 向量+全文切 Elasticsearch
+mysql      = ["aiomysql>=0.2", "cryptography>=50"]  # 关系库切 MySQL/OceanBase(cryptography 供 caching_sha2 认证)
+postgres   = ["asyncpg>=0.29", "psycopg2-binary>=2.9"]  # 关系库切 PostgreSQL(可配 pgvector 单库)
+# 能力扩展
+litellm    = ["litellm>=1.40,<2"]     # 多 provider LLM(LLMConfig(provider="litellm"));锁大版本防行为漂移
+summary    = ["sumy[chinese]>=0.12,<0.13"]  # 可选抽取式文章摘要
+tables     = [
+  "markitdown[xlsx]>=0.1.5,<0.2",
+  "pandas>=2.2,<3",  # pandas 3.0 Arrow 字符串在 Python 3.13 worker thread 中会崩溃
+  "xlrd>=2.0.2,<3",
+  "openpyxl>=3.1.5,<4",
+]
+# 便捷聚合
+all        = [
+  "elasticsearch>=8,<9",
+  "aiomysql>=0.2", "cryptography>=50",
+  "asyncpg>=0.29", "psycopg2-binary>=2.9",
+  "litellm>=1.40,<2",
+  "sumy[chinese]>=0.12,<0.13",
+  "markitdown[xlsx]>=0.1.5,<0.2",
+  "pandas>=2.2,<3",
+  "xlrd>=2.0.2,<3",
+  "openpyxl>=3.1.5,<4",
+]
+dev        = [
+  # 全量测试需要 ES/MySQL 包在场(集成路径与真库对拍)
+  "elasticsearch>=8,<9",
+  "aiomysql>=0.2", "cryptography>=50",
+  "asyncpg>=0.29", "psycopg2-binary>=2.9",
+  "sumy[chinese]>=0.12,<0.13",
+  "markitdown[xlsx]>=0.1.5,<0.2",
+  "pandas>=2.2,<3",
+  "xlrd>=2.0.2,<3",
+  "openpyxl>=3.1.5,<4",
+  # 4 个测试直接 import httpx 构造假传输层(AsyncHTTPTransport/Response/Request/URL)。
+  # 原先靠 openai 的传递依赖带入,openai 3.x 起把传输层换成 httpx2,这条线断了,
+  # 必须自己声明。源码不用 httpx,所以只进 dev。
+  "httpx>=0.28,<1",
+  "pytest>=8",
+  "pytest-asyncio>=1",
+  "pytest-cov>=7",
+  "ruff==0.16.4",
+  "mypy>=1.11",
+  "pre-commit>=3.6",
+]
+
+[project.urls]
+Homepage      = "https://github.com/Zleap-AI/zleap"
+Repository    = "https://github.com/Zleap-AI/zleap"
+Documentation = "https://github.com/Zleap-AI/zleap/tree/main/packages/sag#readme"
+Changelog     = "https://github.com/Zleap-AI/zleap/blob/main/packages/sag/CHANGELOG.md"
+Issues        = "https://github.com/Zleap-AI/zleap/issues"
+
+# ── 版本:单一来源 ─────────────────────────────────────────────
+[tool.hatch.version]
+path = "src/zleap/sag/__about__.py"
+
+# ── 构建:src-layout 包选择 ────────────────────────────────────
+# packages 指向 src/zleap/sag,hatchling 会连同包内非 .py 资源(prompts/*.yaml、
+# tokenizer/assets/*.json)一并打进 wheel；违禁词词库仍按下方资源合同显式包含。
+[tool.hatch.build.targets.wheel]
+packages = ["src/zleap"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/zleap/sag/modules/guard/toolgood_words/BannedWords.txt" = "zleap/sag/modules/guard/toolgood_words/BannedWords.txt"
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+  "/CONTEXT.md",
+  "/REPAIR_GUIDE.md",
+]
+
+# ── 工具配置 ───────────────────────────────────────────────────
+# 说明:类型检查和 Ruff 覆盖完整 SAG 自有源码；仅排除带超大生成数据的第三方词库源码。
+[tool.ruff]
+line-length = 100
+extend-exclude = [
+  "src/zleap/sag/modules/guard/toolgood_words/ToolGood.Words.*.py",
+]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+follow_imports = "silent"          # 只对下面 files 严格,穿透到 vendored 核心时不报错
+# PEP 420 命名空间包:显式声明 src 为包基,避免 zleap.sag 被误当作 sag
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = "src"
+files = ["src/zleap/sag"]
+check_untyped_defs = true
+# ToolGood.Words 是带超大生成数据的第三方源码，作为不可修改的供应商边界处理。
+exclude = ['src/zleap/sag/modules/guard/toolgood_words/ToolGood\.Words\..*\.py']
+
+# Recent NumPy wheels expose typing syntax newer than the package's minimum
+# Python target. NumPy is a checked dependency boundary, not part of SAG's public types.
+[[tool.mypy.overrides]]
+module = ["numpy", "numpy.*"]
+follow_imports = "skip"
+follow_imports_for_stubs = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+markers = ["integration: needs live mysql/es (deselect with -m 'not integration')"]
+
+[tool.coverage.run]
+source = ["zleap.sag"]
+omit = ["*/tests/*"]

@@ -1,0 +1,182 @@
+{
+  "request": {
+    "contract_version": "1.0",
+    "context": {
+      "contract_version": "1.0",
+      "operation_id": "operation-1",
+      "idempotency_key": "idem-operation-1",
+      "request_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "fence_scope": "11111111-1111-1111-1111-111111111111",
+      "fence_token": 1,
+      "owner_id": "worker-1",
+      "lease_seconds": 30,
+      "deadline_at": null,
+      "request_id": null,
+      "trace_id": null
+    },
+    "source": {
+      "contract_version": "1.0",
+      "kind": "text",
+      "text": "durable payload",
+      "descriptor": {
+        "contract_version": "1.0",
+        "data_source_id": "11111111-1111-1111-1111-111111111111",
+        "source_type": "article",
+        "source_id": "22222222-2222-2222-2222-222222222222",
+        "external_id": null,
+        "title": null,
+        "creator_id": null,
+        "created_at": null,
+        "metadata": {}
+      },
+      "format_hint": null
+    },
+    "parse_options": {
+      "encoding": "utf-8",
+      "format_hint": null,
+      "max_chars": 26214400,
+      "converter": null,
+      "reader": null,
+      "preserve_raw": true,
+      "error_policy": "raise"
+    },
+    "chunk_options": {
+      "strategy": "standard",
+      "max_tokens": 800,
+      "overlap_tokens": 0,
+      "min_content_length": 0,
+      "time_window_seconds": 300,
+      "empty_policy": "error"
+    },
+    "index_options": {
+      "replace_policy": "replace_current",
+      "vector_policy": "enabled",
+      "embedding_batch_size": 10,
+      "vector_batch_size": 50,
+      "refresh": false
+    },
+    "extraction_options": {
+      "strategy": "sag_extract",
+      "source_type": null,
+      "custom_prompt": null,
+      "background": null,
+      "guidance_rules": [],
+      "verbatim_prompt": false,
+      "contract": "rich",
+      "on_contract_violation": "raise",
+      "custom_examples": [],
+      "limits": {
+        "max_events_per_chunk": 20,
+        "min_entities_per_event": 1,
+        "max_entities_per_event": 20
+      },
+      "max_retries": 5,
+      "timezone": "Asia/Shanghai",
+      "enable_article_summary": false,
+      "enable_parent_summary": false,
+      "parent_summary_token_budget": 18000,
+      "related_events": {
+        "enabled": false,
+        "top_k": 3,
+        "threshold": 0.7
+      },
+      "execution": {
+        "max_concurrency": 5,
+        "request_rejection_retries": 1,
+        "request_recovery_min_chars": 400,
+        "embedding_batch_size": 10,
+        "vector_batch_size": 50,
+        "write_entity_vectors": true,
+        "write_event_entity_vectors": true
+      }
+    }
+  },
+  "semantic_payload": {
+    "contract_version": "1.0",
+    "context": {
+      "contract_version": "1.0",
+      "operation_id": "operation-1",
+      "idempotency_key": "idem-operation-1",
+      "request_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "fence_scope": "11111111-1111-1111-1111-111111111111",
+      "fence_token": 1
+    },
+    "source": {
+      "contract_version": "1.0",
+      "kind": "text",
+      "text": "durable payload",
+      "descriptor": {
+        "contract_version": "1.0",
+        "data_source_id": "11111111-1111-1111-1111-111111111111",
+        "source_type": "article",
+        "source_id": "22222222-2222-2222-2222-222222222222",
+        "external_id": null,
+        "title": null,
+        "creator_id": null,
+        "created_at": null,
+        "metadata": {}
+      },
+      "format_hint": null
+    },
+    "parse_options": {
+      "encoding": "utf-8",
+      "format_hint": null,
+      "max_chars": 26214400,
+      "converter": null,
+      "reader": null,
+      "preserve_raw": true,
+      "error_policy": "raise"
+    },
+    "chunk_options": {
+      "strategy": "standard",
+      "max_tokens": 800,
+      "overlap_tokens": 0,
+      "min_content_length": 0,
+      "time_window_seconds": 300,
+      "empty_policy": "error"
+    },
+    "index_options": {
+      "replace_policy": "replace_current",
+      "vector_policy": "enabled",
+      "embedding_batch_size": 10,
+      "vector_batch_size": 50,
+      "refresh": false
+    },
+    "extraction_options": {
+      "strategy": "sag_extract",
+      "source_type": null,
+      "custom_prompt": null,
+      "background": null,
+      "guidance_rules": [],
+      "verbatim_prompt": false,
+      "contract": "rich",
+      "on_contract_violation": "raise",
+      "custom_examples": [],
+      "limits": {
+        "max_events_per_chunk": 20,
+        "min_entities_per_event": 1,
+        "max_entities_per_event": 20
+      },
+      "max_retries": 5,
+      "timezone": "Asia/Shanghai",
+      "enable_article_summary": false,
+      "enable_parent_summary": false,
+      "parent_summary_token_budget": 18000,
+      "related_events": {
+        "enabled": false,
+        "top_k": 3,
+        "threshold": 0.7
+      },
+      "execution": {
+        "max_concurrency": 5,
+        "request_rejection_retries": 1,
+        "request_recovery_min_chars": 400,
+        "embedding_batch_size": 10,
+        "vector_batch_size": 50,
+        "write_entity_vectors": true,
+        "write_event_entity_vectors": true
+      }
+    }
+  },
+  "payload_digest": "ad806bc9d6b7ea2619a8ba84a782f3ce5b33a57d3da3a525acd9a85cf32835a2"
+}

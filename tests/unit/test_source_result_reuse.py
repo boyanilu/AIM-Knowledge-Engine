@@ -1,0 +1,316 @@
+"""Three complete durable versions on real SQLite/LanceDB with deterministic AI."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+from sqlalchemy import select
+
+from zleap.sag import DataEngine, EngineConfig
+from zleap.sag.config import EmbeddingConfig, LLMConfig
+from zleap.sag.db.models import SAGOperation, SAGSourceManifest, SourceChunk, SourceEvent
+from zleap.sag.exceptions import ResourceBusyError
+from zleap.sag.operations import (
+    OperationContext,
+    ProcessSourceRequest,
+    SourceReuseOptions,
+)
+from zleap.sag.pipeline import ArticleSource, ChunkOptions, ExtractionOptions, SourceDescriptor
+from zleap.sag.pipeline.options import ExtractionLimits
+
+DS = "11111111-1111-1111-1111-111111111111"
+
+
+@pytest.fixture
+async def reuse_engine(tmp_path, monkeypatch):
+    llm_calls = []
+    embed_calls = []
+    from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+    from zleap.sag.core.ai.embedding import EmbeddingClient
+
+    async def chat(self, messages, response_schema=None, **kwargs):
+        request = json.loads(messages[-1].content)
+        llm_calls.append(request)
+        content = request["data"]["items"][0]["content"]
+        return {
+            "type": "response",
+            "data": {
+                "items": [
+                    {
+                        "reason": "discard me",
+                        "title": content[:20],
+                        "content": content,
+                        "references": [1],
+                        "entities": [],
+                        "children": [],
+                    }
+                ]
+            },
+        }
+
+    async def embeddings(self, input_data, **kwargs):
+        from types import SimpleNamespace
+
+        texts = [input_data] if isinstance(input_data, str) else input_data
+        embed_calls.extend(texts)
+        return SimpleNamespace(
+            data=[
+                SimpleNamespace(
+                    index=i,
+                    embedding=[
+                        int(hashlib.sha256(text.encode()).hexdigest()[j : j + 2], 16) / 255
+                        for j in range(0, 64, 2)
+                    ],
+                )
+                for i, text in enumerate(texts)
+            ]
+        )
+
+    monkeypatch.setattr(BaseLLMClient, "chat_with_schema", chat)
+    monkeypatch.setattr(LLMRetryClient, "chat_with_schema", chat)
+    monkeypatch.setattr(EmbeddingClient, "_create_embeddings", embeddings)
+    config = EngineConfig(
+        storage_mode="normal",
+        data_dir=str(tmp_path / "data"),
+        llm=LLMConfig(api_key="local", model="fake-llm"),
+        embedding=EmbeddingConfig(api_key="local", model="fake-embedding", schema_dimensions=32),
+    )
+    async with DataEngine(config, data_source_id=DS) as engine:
+        yield engine, llm_calls, embed_calls
+
+
+def _request(revision, body, previous=None, *, title="Document", extraction=None, reuse=True):
+    source_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"reuse-source-{revision}"))
+    content = (
+        "# Stable\n\n"
+        + ("Unchanged source fact. " * 10)
+        + "\n\n# Edited\n\n"
+        + (body + " changed source fact. ") * 10
+    )
+    return ProcessSourceRequest(
+        context=OperationContext(
+            operation_id=f"reuse-{revision}",
+            idempotency_key=f"reuse-{revision}",
+            request_digest=hashlib.sha256(content.encode()).hexdigest(),
+            fence_scope=DS,
+            fence_token=revision,
+            owner_id="test-worker",
+        ),
+        source=ArticleSource(
+            content=content,
+            descriptor=SourceDescriptor(
+                data_source_id=DS,
+                source_id=source_id,
+                source_type="article",
+                external_id="document",
+                title=title,
+            ),
+        ),
+        chunk_options=ChunkOptions(strategy="heading_strict", max_tokens=400),
+        extraction_options=extraction
+        or ExtractionOptions(contract="rich", limits=ExtractionLimits(min_entities_per_event=0)),
+        reuse_options=SourceReuseOptions(
+            baseline_source_id=previous,
+            logical_source_id="document",
+            reference_time=datetime(2026, 10, revision, tzinfo=UTC),
+        )
+        if reuse
+        else None,
+    )
+
+
+async def test_three_versions_reuse_computation_and_rebind_all_ids(reuse_engine):
+    engine, llm_calls, embed_calls = reuse_engine
+    assert engine.capabilities().source_result_reuse
+    previous = None
+    for revision, body in enumerate(["alpha", "beta", "gamma"], 1):
+        request = _request(revision, body, previous)
+        source_id = request.source.descriptor.source_id
+        before = len(llm_calls)
+        result = await engine.process_source(request)
+        assert result.status == "succeeded", (result.failure_code, result.failure_message)
+        summary = result.result["processing_summary"]
+        assert (
+            summary["extraction_total"]
+            == summary["extraction_reused"] + summary["extraction_generated"]
+        )
+        assert len(llm_calls) - before == summary["extraction_generated"]
+        if previous:
+            assert summary["extraction_reused"] >= 1
+            assert summary["source_chunk_vector_fields_reused"] >= 1
+            assert summary["event_vector_fields_reused"] >= 1
+        async with engine._session_factory() as session:
+            chunks = list(
+                (
+                    await session.execute(
+                        select(SourceChunk).where(SourceChunk.source_id == source_id)
+                    )
+                ).scalars()
+            )
+            events = list(
+                (
+                    await session.execute(
+                        select(SourceEvent).where(SourceEvent.source_id == source_id)
+                    )
+                ).scalars()
+            )
+            refs = {ref for chunk in chunks for ref in chunk.references}
+            assert all(event.references and set(event.references) <= refs for event in events)
+            assert all(chunk.extra_data.get("sag_reuse_v1") for chunk in chunks)
+            assert all(event.generation_id == result.generation_id for event in events)
+        status = await engine.get_operation_status(result.operation_id)
+        assert status.result["processing_summary"] == summary
+        assert "sag_reuse_v1" not in json.dumps(
+            (await engine.read_outline(source_id)).model_dump(mode="json")
+        )
+        for chunk in chunks:
+            record = await engine.read_chunk(source_id, chunk.id)
+            assert "sag_reuse_v1" not in json.dumps(record.model_dump(mode="json"))
+        previous = source_id
+
+
+@pytest.mark.parametrize("window", ["indexed", "extract_prepared", "extracted", "ready"])
+async def test_resume_after_side_effect_never_repeats_saved_values(
+    reuse_engine, monkeypatch, window
+):
+    engine, llm_calls, embed_calls = reuse_engine
+    first = await engine.process_source(_request(1, "alpha"))
+    request = _request(2, "beta", first.source_id)
+    initial_llm, initial_embed = len(llm_calls), len(embed_calls)
+    store = engine._operations()
+    checkpoint = store.checkpoint
+    complete = store.complete_process
+
+    async def crash_checkpoint(request, target, *args, **kwargs):
+        if target.value == window:
+            raise ResourceBusyError("checkpoint temporarily unavailable after side effects")
+        return await checkpoint(request, target, *args, **kwargs)
+
+    async def crash_complete(*args, **kwargs):
+        raise ResourceBusyError("publication storage temporarily unavailable")
+
+    if window == "ready":
+        monkeypatch.setattr(store, "complete_process", crash_complete)
+    else:
+        monkeypatch.setattr(store, "checkpoint", crash_checkpoint)
+    failed = await engine.process_source(request)
+    assert failed.status == "failed" and failed.retryable
+    async with engine._session_factory() as session:
+        manifest = await session.get(SAGSourceManifest, (DS, first.source_id))
+        assert manifest.active_generation_id == first.generation_id
+        state = await session.get(SAGOperation, request.context.operation_id)
+        assert state.work_payload["reuse_state"]["vectors"]
+    # Baseline records can vanish; compensation may still read current candidate records.
+    if window in {"extracted", "ready"}:
+        vector_store = engine._repositories.events.vector_store
+        original_read = vector_store.get_many
+
+        async def without_baseline(collection, ids):
+            records = await original_read(collection, ids)
+            return [
+                record
+                for record in records
+                if record.payload.get("generation_id") != first.generation_id
+            ]
+
+        monkeypatch.setattr(vector_store, "get_many", without_baseline)
+    monkeypatch.setattr(store, "checkpoint", checkpoint)
+    monkeypatch.setattr(store, "complete_process", complete)
+    result = await engine.process_source(request)
+    assert result.status == "succeeded", (result.failure_code, result.failure_message)
+    summary = result.result["processing_summary"]
+    assert len(llm_calls) - initial_llm == summary["extraction_generated"]
+    assert (
+        len(embed_calls) - initial_embed
+        == summary["source_chunk_vector_fields_generated"]
+        + summary["event_vector_fields_generated"]
+    )
+    if window == "extract_prepared":
+        assert result.result["processing_summary"]["checkpoint_restored"] >= 1
+
+
+async def test_input_title_invalidates_extraction_but_vectors_match_independently(reuse_engine):
+    engine, llm_calls, embed_calls = reuse_engine
+    first = await engine.process_source(_request(1, "alpha"))
+    before = len(llm_calls)
+    second = await engine.process_source(
+        _request(2, "alpha", first.source_id, title="Changed document title")
+    )
+    assert second.status == "succeeded"
+    summary = second.result["processing_summary"]
+    assert summary["extraction_reused"] == 0
+    assert len(llm_calls) - before == summary["extraction_generated"]
+    assert summary["source_chunk_vector_fields_generated"] == 0
+    assert summary["event_vector_fields_generated"] == 0
+
+
+async def test_legacy_baseline_cold_misses_and_next_generation_creates_artifacts(reuse_engine):
+    engine, *_ = reuse_engine
+    first = await engine.process_source(_request(1, "alpha", reuse=False))
+    assert "processing_summary" not in first.result
+    second = await engine.process_source(_request(2, "alpha", first.source_id))
+    assert second.status == "succeeded"
+    assert second.result["processing_summary"]["extraction_reused"] == 0
+    third = await engine.process_source(_request(3, "alpha", second.source_id))
+    assert third.status == "succeeded"
+    assert third.result["processing_summary"]["extraction_generated"] == 0
+
+
+async def test_budget_exhaustion_recomputes_complete_candidate(reuse_engine, monkeypatch):
+    import zleap.sag._reuse_artifacts as codec
+
+    engine, llm_calls, _ = reuse_engine
+    first = await engine.process_source(_request(1, "alpha"))
+    monkeypatch.setattr(codec, "MAX_REUSE_SNAPSHOT_BYTES", 2048)
+    second = await engine.process_source(_request(2, "beta", first.source_id))
+    assert second.status == "succeeded", (second.failure_code, second.failure_message)
+    assert second.result["processing_summary"]["extraction_generated"] >= 1
+    assert any(
+        item["reason"] == "snapshot_budget_exceeded"
+        for item in second.result["processing_summary"]["miss_reasons"]
+    )
+
+
+async def test_optional_heading_provider_failure_keeps_publication_valid(reuse_engine, monkeypatch):
+    from zleap.sag.core.ai.embedding import EmbeddingClient
+
+    engine, *_ = reuse_engine
+    original = EmbeddingClient._create_embeddings
+
+    async def fail_heading(self, input_data, **kwargs):
+        if any(text in {"Stable", "Edited"} for text in input_data):
+            raise ValueError("optional heading unavailable")
+        return await original(self, input_data, **kwargs)
+
+    monkeypatch.setattr(EmbeddingClient, "_create_embeddings", fail_heading)
+    result = await engine.process_source(_request(1, "alpha"))
+    assert result.status == "succeeded", (result.failure_code, result.failure_message)
+
+
+async def test_old_artifact_with_out_of_range_input_mapping_is_safe_miss(reuse_engine):
+    engine, llm_calls, _ = reuse_engine
+    first = await engine.process_source(_request(1, "alpha"))
+    async with engine._session_factory() as session:
+        chunks = list(
+            (
+                await session.execute(
+                    select(SourceChunk).where(SourceChunk.source_id == first.source_id)
+                )
+            ).scalars()
+        )
+        for chunk in chunks:
+            extra = json.loads(json.dumps(chunk.extra_data))
+            for artifact_pass in extra["sag_reuse_v1"]["extraction"]["passes"]:
+                artifact_pass["ordinals"] = [999]
+            chunk.extra_data = extra
+        await session.commit()
+    before = len(llm_calls)
+    result = await engine.process_source(_request(2, "alpha", first.source_id))
+    assert result.status == "succeeded", (result.failure_code, result.failure_message)
+    summary = result.result["processing_summary"]
+    assert summary["extraction_reused"] == 0
+    assert len(llm_calls) - before == summary["extraction_generated"]
