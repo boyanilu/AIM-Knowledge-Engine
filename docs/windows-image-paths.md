@@ -1,6 +1,6 @@
 # Windows 下 Markdown 图片的盘符路径无法读取
 
-**状态**　已在 AIM-Knowledge-Engine 的 zleap-sag 0.15.0 原版引擎复现。当前保留上游实现。
+**状态**　已在 zleap-sag 0.15.0 复现。当前保留上游路径策略，Windows 和 Linux 测试均覆盖相对路径读取和目录越界保护。
 
 ## 推荐写法
 
@@ -49,13 +49,13 @@ article/
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m pytest -q -p no:cacheprovider --tb=short `
-  tests/unit/test_image_fetcher.py::test_fetcher_loads_absolute_path `
+  tests/unit/test_image_fetcher.py::test_fetcher_native_absolute_path `
   tests/unit/test_image_fetcher.py::test_fetcher_loads_relative_image_with_byte_cap `
   tests/unit/test_image_fetcher.py::test_fetcher_rejects_path_escape
 ```
 
-Windows 上使用 Python 3.12.4 实测为 `1 failed, 2 passed`。第一个用例在读取带盘符的绝对路径时失败，另外两个用例验证相对路径可用、目录越界会被拒绝。同一组[上游测试](../tests/unit/test_image_fetcher.py#L121)在 WSL 的 Ubuntu 环境中使用 Python 3.12.13 均通过。
+[绝对路径测试](../tests/unit/test_image_fetcher.py)在 Windows 上检查带盘符的两种写法都返回 `unsupported_image_source`，在 Linux 上检查绝对路径返回的图片字节和 MIME 类型。其余两个用例在两个平台上分别验证相对路径可用和越界读取被拒绝。
 
-在本次 Windows 单元测试中，另有 9 个涉及本地图片的用例失败，分布在[断点恢复](../tests/unit/test_input_content_recovery.py)、[读取重试](../tests/unit/test_input_image_retry.py)和[输入隔离](../tests/unit/test_input_isolation.py)中。这些用例依赖成功读取带盘符的图片路径。
+原版测试在 Markdown 正文中插入临时文件的绝对路径，导致 Windows 上另有 9 个用例无法执行预期的图片处理流程。当前[断点恢复](../tests/unit/test_input_content_recovery.py)、[读取重试](../tests/unit/test_input_image_retry.py)和[输入隔离](../tests/unit/test_input_isolation.py)测试按 AIM 的方式传入 `DocumentSource`、原始文件及其 SHA-256，正文使用相对路径。仍会核对图片内容、模型调用次数及恢复状态。
 
 后续修复时应同时验证上述三项行为，并保留对不支持的协议和越界路径的拒绝。切换到 WSL 时，应引用 Linux 文件系统中的实际路径，不能直接把 Windows 盘符字符串当成 Linux 路径使用。

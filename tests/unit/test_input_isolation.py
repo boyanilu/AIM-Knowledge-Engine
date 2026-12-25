@@ -17,6 +17,10 @@ from zleap.sag.operations import (
     ProcessSourceRequest,
 )
 
+# The real SQLite checkpoints and index setup can take several seconds on
+# Windows runners. Time cancellation separately once the target stage is blocked.
+_STAGE_START_TIMEOUT = 30
+
 
 def _legacy_fixture() -> dict:
     return json.loads(
@@ -407,7 +411,7 @@ async def test_cooperative_pause_persists_inflight_zero_event_chunks_and_reuses_
         monkeypatch.setattr(engine._extractor, "extract_from_chunk", generate)
         task = asyncio.create_task(engine.process_source(request, cancellation=token))
         try:
-            await asyncio.wait_for(entered.wait(), timeout=3)
+            await asyncio.wait_for(entered.wait(), timeout=_STAGE_START_TIMEOUT)
             token.cancel()
             # In-flight requests finish after the pause signal has reached the kernel.
             await asyncio.sleep(0.02)
@@ -465,7 +469,7 @@ async def test_pause_deadline_or_parent_cancel_drains_workers_and_releases_lease
         monkeypatch.setattr(engine._extractor, "extract_from_chunk", generate)
         task = asyncio.create_task(engine.process_source(request, cancellation=token))
         try:
-            await asyncio.wait_for(entered.wait(), timeout=3)
+            await asyncio.wait_for(entered.wait(), timeout=_STAGE_START_TIMEOUT)
             task.cancel() if cancel_parent else token.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=1)
@@ -503,7 +507,7 @@ async def test_pause_interrupts_preparation_before_extraction(tmp_path, monkeypa
         monkeypatch.setattr(engine, "parse" if stage == "parse" else "_index_generation", blocked)
         task = asyncio.create_task(engine.process_source(request, cancellation=token))
         try:
-            await asyncio.wait_for(entered.wait(), timeout=3)
+            await asyncio.wait_for(entered.wait(), timeout=_STAGE_START_TIMEOUT)
             token.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=0.3)
@@ -1075,7 +1079,7 @@ async def test_pause_after_commit_starts_returns_actual_persisted_success(tmp_pa
         monkeypatch.setattr(engine._extract_adapter, "commit_prepared_generation", commit)
         task = asyncio.create_task(engine.process_source(request, cancellation=token))
         try:
-            await asyncio.wait_for(entered.wait(), timeout=3)
+            await asyncio.wait_for(entered.wait(), timeout=_STAGE_START_TIMEOUT)
             token.cancel()
             await asyncio.sleep(0.02)
             release.set()

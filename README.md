@@ -1,8 +1,10 @@
 # AIM-Knowledge-Engine
 
+[![CI](https://github.com/boyanilu/AIM-Knowledge-Engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/boyanilu/AIM-Knowledge-Engine/actions/workflows/ci.yml)
+
 基于 [zleap-sag 0.15.0](https://pypi.org/project/zleap-sag/0.15.0/#files) 的独立知识引擎。它可以解析文档、分块、建立索引、抽取事件和实体，并执行向量与图谱检索。默认存储为 SQLite 和 LanceDB。
 
-[中文 API](api.zh-CN.md) · [上游使用说明](README.upstream.md) · [示例](examples/) · [版本记录](CHANGELOG.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+[AIM 接入与验证](docs/aim-compatibility.md) · [中文 API](api.zh-CN.md) · [上游使用说明](README.upstream.md) · [示例](examples/) · [上游版本记录](CHANGELOG.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
 ## 从本仓库安装
 
@@ -14,10 +16,10 @@ uv pip install -e ".[dev]"
 uv pip check
 ```
 
-在 Windows PowerShell 中确认加载的源码位置。
+Windows 和 Linux 均可在仓库根目录确认加载的源码位置。
 
-```powershell
-.\.venv\Scripts\python.exe -c "from zleap import sag; print(sag.__file__)"
+```sh
+uv run --no-sync python -c "from zleap import sag; print(sag.__file__)"
 ```
 
 路径应指向本仓库的 `src/zleap/sag/__init__.py`。在其他项目中使用时，可从本地路径或固定的 Git 提交安装。直接执行 `pip install zleap-sag` 会从包索引安装上游版本。
@@ -30,21 +32,26 @@ uv pip check
 
 两个实现提供相同的包名和导入路径。每个 Python 环境只选择一个来源。使用示例中的模型调用前，请按[上游说明](README.upstream.md)配置模型服务。
 
+在 AIM Knowledge Base 中，可以保留 `zleap-sag==0.15.0` 与 PostgreSQL extra，通过 `[tool.uv.sources]` 指向本仓库的固定提交。参见[安装方式、来源校验与回退](docs/aim-compatibility.md)。
+
 ## Windows 图片路径
 
 Markdown 正文中的 `C:\…`、`C:/…` 图片引用会触发 `unsupported_image_source`。请通过 `FileSource` 加载 Markdown 文件，并把图片放在文档目录内，使用 `![示意图](images/x.png)` 这样的相对路径。详见[问题记录、复现步骤与验证结果](docs/windows-image-paths.md)。
 
 ## 本地验证
 
-以下用例使用本地存储和模拟的模型响应，覆盖分块、索引、抽取和检索。
+完成开发安装后，以下命令在 Windows 和 Linux 上通用。单元测试覆盖真实 SQLite、LanceDB 写入，以及使用模拟模型的分块、索引、抽取和检索。
 
-```powershell
-.\.venv\Scripts\python.exe -X utf8 -m pytest -q tests/unit/test_chunk.py tests/unit/test_offline_pipeline.py tests/unit/test_zero_infra_lifecycle.py
+```sh
+uv run --no-sync python -X utf8 -m pytest -q tests/unit
+uv run --no-sync ruff check src tests scripts
+uv run --no-sync ruff format --check src tests scripts
+uv run --no-sync mypy
 ```
 
-Windows 下部分上游用例依赖 Unix 命名管道、符号链接权限或 LF 换行。两个 SQLite 写入锁测试在校验子进程输出时收到 CRLF，在进入锁行为断言前就会失败。
+运行全部测试可用 `uv run --no-sync python -X utf8 -m pytest -q -rs`。集成测试会读取本仓库根目录的 `.env`。如只做离线验证，可设置 `PYTHON_DOTENV_DISABLED=1` 并清除进程里已有的模型和外部测试服务配置。没有配置外部服务时，相应测试会报告跳过。Windows 缺少创建符号链接的权限时，只跳过该权限相关的用例。
 
-Linux 和 WSL 用户可在独立的 Linux 工作目录中完成安装，使用 `.venv/bin/python -m pytest -q tests/unit` 运行引擎单元测试。集成测试需要另外配置外部服务。
+[CI](.github/workflows/ci.yml) 在 Ubuntu 和 Windows 上从 sdist 构建 wheel 后测试实际安装包。Python 3.11 作业使用 [AIM 锁定的引擎依赖](tests/aim-constraints.txt)，3.12 作业按当前依赖范围解析。测试会用官方 wheel 写入临时库，再由本项目恢复同一操作并对比检索结果。Ubuntu 的 Python 3.12 作业还会使用独立 PostgreSQL 实例检查并发、恢复和 pgvector 跨版本读写。
 
 ## 源码与许可
 
@@ -54,6 +61,6 @@ Linux 和 WSL 用户可在独立的 Linux 工作目录中完成安装，使用 `
 SHA-256  3df4af4018f5b2dcf422a1d9c9734ef7f6c725e25c0c23e219700c27c397d0e9
 ```
 
-初始导入保留上游 `src/`、测试和示例。为兼容分块器调用的 `Tokenizer.encode()`，安装时限制 `tokenizers` 低于 1.0。
+初始导入保留上游 `src/`、测试和示例。用 `git diff fee55b4 -- src` 检查引擎改动。为兼容分块器调用的 `Tokenizer.encode()`，安装时限制 `tokenizers` 低于 1.0。
 
 上游引擎遵循 [MIT 许可](LICENSE)，Copyright (c) 2026 Zleap Team。内置依赖及资源的许可和来源见[第三方声明](THIRD_PARTY_NOTICES.md)。

@@ -42,6 +42,10 @@ jobs:
           python -m pip install uv==0.13.7
           uv venv --python "${{ matrix.python }}"
           uv build --no-sources
+          # Exercise AIM's runtime versions on 3.11 and the current resolver on 3.12.
+          if [[ "${{ matrix.python }}" == "3.11" ]]; then
+            export UV_CONSTRAINT=tests/aim-constraints.txt
+          fi
           wheels=(dist/*.whl)
           uv pip install "${wheels[0]}[dev]"
           uv pip check
@@ -56,15 +60,18 @@ jobs:
         run: >-
           python -m pip download --only-binary=:all: --no-deps
           -d build/upstream zleap-sag==0.15.0
-      - name: Start disposable PostgreSQL for isolation tests
+      - name: Start disposable PostgreSQL and pgvector for recovery and upgrade tests
         if: runner.os == 'Linux' && matrix.python == '3.12'
         run: |
           docker run -d --name sag-isolation -p 127.0.0.1:5432:5432 \
             -e POSTGRES_USER=sag_isolation -e POSTGRES_PASSWORD=local-test-only \
-            postgres:16-bookworm
+            pgvector/pgvector:pg16
           for attempt in {1..60}; do
             if docker exec sag-isolation pg_isready -h 127.0.0.1 -U sag_isolation; then
+              docker exec sag-isolation createdb -U sag_isolation sag_upgrade
+              docker exec sag-isolation psql -U sag_isolation -d sag_upgrade -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector'
               echo "SAG_ISOLATION_TEST_PG_PORT=5432" >> "$GITHUB_ENV"
+              echo "SAG_UPGRADE_PG_PORT=5432" >> "$GITHUB_ENV"
               exit 0
             fi
             sleep 1
@@ -74,4 +81,4 @@ jobs:
       - name: Run unit and integration tests
         env:
           SAG_ISOLATION_TEST_REAL_LEASE: ${{ matrix.python == '3.12' && '1' || '0' }}
-        run: uv run --no-sync python -m pytest -q -rs --tb=short --durations=10 -o faulthandler_timeout=180
+        run: uv run --no-sync python -m pytest -q -rsf --tb=short --durations=10 -o faulthandler_timeout=180

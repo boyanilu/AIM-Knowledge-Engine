@@ -9,18 +9,27 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
 from input_isolation_models import local_models
 
 from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
+from zleap.sag.config import (
+    EmbeddingConfig,
+    JevConfig,
+    LLMConfig,
+    PgVectorConfig,
+    PostgresConnectionConfig,
+    RelationalConfig,
+)
 from zleap.sag.operations import OperationContext, ProcessSourceRequest
 from zleap.sag.pipeline import (
     DocumentSource,
     ExtractionOptions,
     FileSource,
+    MissingSearchCapabilityError,
     SearchOptions,
     SearchOutputOptions,
     SearchRequest,
@@ -30,19 +39,18 @@ from zleap.sag.pipeline import (
 
 # zleap_sag-0.15.0-py3-none-any.whl, also pinned by AIM Knowledge Base.
 UPSTREAM_SHA256 = "089b69aad011b2feade9cd3f382149e3d539d1830574df990e3b235a4c791a10"
-DATA_SOURCE = "11111111-1111-1111-1111-111111111111"
-SOURCE = "22222222-2222-2222-2222-222222222222"
 
 
 def _request(document: Path) -> ProcessSourceRequest:
     content = document.read_bytes()
     digest = hashlib.sha256(content).hexdigest()
+    data_source_id = str(uuid4())
     return ProcessSourceRequest(
         context=OperationContext(
-            operation_id="process-1",
-            idempotency_key="publish-1",
+            operation_id=str(uuid4()),
+            idempotency_key=str(uuid4()),
             request_digest=digest,
-            fence_scope=DATA_SOURCE,
+            fence_scope=data_source_id,
             fence_token=1,
             owner_id="worker",
             lease_seconds=30,
@@ -53,7 +61,7 @@ def _request(document: Path) -> ProcessSourceRequest:
             original_file=FileSource(path=str(document)),
             original_sha256=digest,
             descriptor=SourceDescriptor(
-                data_source_id=DATA_SOURCE, source_id=SOURCE, source_type="article"
+                data_source_id=data_source_id, source_id=str(uuid4()), source_type="article"
             ),
         ),
         extraction_options=ExtractionOptions(
@@ -62,7 +70,21 @@ def _request(document: Path) -> ProcessSourceRequest:
     )
 
 
-async def _snapshot(root: Path, endpoint: str, request: ProcessSourceRequest) -> dict:
+async def _snapshot(root: Path, endpoint: str, request: ProcessSourceRequest, pg_port: str) -> dict:
+    storage = {}
+    if pg_port:
+        # Only use the dedicated database on the disposable loopback service.
+        connection = PostgresConnectionConfig(
+            host="127.0.0.1",
+            port=int(pg_port),
+            user="sag_isolation",
+            password="local-test-only",
+            database="sag_upgrade",
+        )
+        storage = {
+            "relational": RelationalConfig.model_validate(connection.model_dump()),
+            "vector": PgVectorConfig(connection=connection),
+        }
     config = EngineConfig(
         storage_mode="normal",
         data_dir=str(root / "store"),
@@ -70,45 +92,80 @@ async def _snapshot(root: Path, endpoint: str, request: ProcessSourceRequest) ->
         embedding=EmbeddingConfig(
             api_key="local", model="local", base_url=endpoint, schema_dimensions=32
         ),
+        jev=JevConfig(api_key="local", endpoint=f"{endpoint}/jev", max_retries=0),
+        **storage,
     )
-    async with DataEngine(config, data_source_id=DATA_SOURCE) as engine:
+    data_source_id = request.context.fence_scope
+    engine = DataEngine(config, data_source_id=data_source_id)
+    if pg_port:
+        await engine.init_schema()
+    async with engine:
         receipt = await engine.process_source(request)
         assert receipt.status == "succeeded" and receipt.checkpoint == "ready", receipt
         snapshot = {"receipt": receipt.model_dump(mode="json")}
-        for strategy, kind in (("vector", "chunk"), ("pruned_expand_rff", "event")):
-            result = await engine.search(
-                SearchRequest(
-                    query="Acme migration",
-                    scope=SearchScope(data_source_ids=(DATA_SOURCE,), source_ids=(SOURCE,)),
-                    options=SearchOptions(
-                        strategy=strategy,
-                        return_type=kind,
-                        output=SearchOutputOptions(return_graph=kind == "event"),
+        for strategy in ("vector", "full_expand", "pruned_expand_rff", "pruned_expand_jev"):
+            search = SearchRequest(
+                query="Acme migration",
+                scope=SearchScope(
+                    data_source_ids=(data_source_id,),
+                    source_ids=(request.source.descriptor.source_id,),
+                ),
+                options=SearchOptions(
+                    strategy=strategy,
+                    return_type="chunk",
+                    output=SearchOutputOptions(
+                        return_graph=strategy != "vector", include_ranked_candidates=True
                     ),
-                )
+                ),
             )
-            assert result.chunks if kind == "chunk" else result.events
-            # Timings vary across runs. Keep IDs, text, ranking, scores and graph.
-            snapshot[strategy] = result.model_dump(mode="json", exclude={"stats"})
+            if pg_port and strategy != "vector":
+                # The upstream planner requires lexical recall, including for
+                # full_expand's empty-entity fallback. Bare pgvector lacks BM25.
+                with pytest.raises(MissingSearchCapabilityError) as error:
+                    await engine.search(search)
+                assert error.value.code == "missing_search_capability:lexical_search"
+                snapshot[strategy] = error.value.code
+                continue
+            result = await engine.search(search)
+            assert result.stats["strategy"]["resolved"] == strategy
+            assert result.chunks
+            assert result.stats["ranking"]["fallback_reason"] is None
+            ranked = result.stats["ranked_candidates"]
+            if strategy != "vector":
+                assert len(ranked) == 2 and result.graph is not None
+            if strategy == "pruned_expand_jev":
+                assert [item["score"] for item in ranked] == [0.95, 0.25]
+            # Compare both event ordering and the hydrated chunks consumed by AIM.
+            snapshot[strategy] = {
+                "result": result.model_dump(mode="json", exclude={"stats"}),
+                "ranked_candidates": ranked,
+            }
         return snapshot
 
 
 @pytest.mark.integration
-async def test_aim_replays_upstream_store_without_reextraction(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["lancedb", "pgvector"])
+async def test_aim_replays_upstream_store_without_reextraction(
+    tmp_path: Path, backend: str
+) -> None:
     path = os.getenv("SAG_UPSTREAM_WHEEL")
     if not path:
         pytest.skip("set SAG_UPSTREAM_WHEEL to the official 0.15.0 wheel")
+    pg_port = os.getenv("SAG_UPGRADE_PG_PORT", "") if backend == "pgvector" else ""
+    if backend == "pgvector" and not pg_port:
+        pytest.skip("set SAG_UPGRADE_PG_PORT for the disposable sag_upgrade pgvector database")
     wheel = Path(path)
     assert hashlib.sha256(wheel.read_bytes()).hexdigest() == UPSTREAM_SHA256
     upstream = tmp_path / "upstream"
     with ZipFile(wheel) as archive:
         archive.extractall(upstream)
     (tmp_path / "document.md").write_text(
-        "# 迁移记录\n\nAcme Corporation completed the database migration.", encoding="utf-8"
+        "# 迁移记录\n\nAcme Corporation tested a backup and completed the database migration.",
+        encoding="utf-8",
     )
     with local_models(rich=True) as models:
         subprocess.run(
-            [sys.executable, __file__, str(tmp_path), models.base_url],
+            [sys.executable, __file__, str(tmp_path), models.base_url, pg_port],
             env={**os.environ, "PYTHONPATH": str(upstream)},
             check=True,
             timeout=120,
@@ -116,7 +173,7 @@ async def test_aim_replays_upstream_store_without_reextraction(tmp_path: Path) -
         calls = models.calls.copy()
         assert calls
         request = ProcessSourceRequest.model_validate_json((tmp_path / "request.json").read_bytes())
-        actual = await _snapshot(tmp_path, models.base_url, request)
+        actual = await _snapshot(tmp_path, models.base_url, request, pg_port)
         assert models.calls == calls
         assert actual == json.loads((tmp_path / "baseline.json").read_bytes())
 
@@ -129,5 +186,5 @@ if __name__ == "__main__":
     assert Path(zleap.sag.__file__).is_relative_to(root / "upstream")
     request = _request(root / "document.md")
     (root / "request.json").write_text(request.model_dump_json(), encoding="utf-8")
-    baseline = asyncio.run(_snapshot(root, sys.argv[2], request))
+    baseline = asyncio.run(_snapshot(root, sys.argv[2], request, sys.argv[3]))
     (root / "baseline.json").write_text(json.dumps(baseline), encoding="utf-8")

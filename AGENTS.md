@@ -21,5 +21,6 @@ uv run --no-sync python -X utf8 -m pytest -q tests/unit
 ```
 
 - 需要复验安装包或跨版本读写时，按 [CI](.github/workflows/ci.yml) 从 sdist 构建并安装 wheel。用 `scripts/check_install.py` 检查非编辑安装及资源，设置 `SAG_UPSTREAM_WHEEL` 后运行 `tests/integration/test_wheel_upgrade.py`。
+- [AIM 约束文件](tests/aim-constraints.txt) 只用于测试。下游更新锁文件时，比对引擎默认依赖、PostgreSQL 驱动和 PyArrow，并同步文件头记录的下游提交。
 - 使用临时目录和本地模拟模型。外部模型、PostgreSQL 和 Elasticsearch 测试只连接明确指定的测试服务。不要用真实知识库作为测试数据目录。
 - 核实 AIM 兼容性时，从指定提交导出隔离副本，在副本里替换依赖。不要修改下游工作树、锁文件、虚拟环境或数据库，不要把下游代码和凭据提交到本仓库。

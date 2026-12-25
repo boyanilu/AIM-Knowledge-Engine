@@ -80,6 +80,7 @@ dev        = [
   # 原先靠 openai 的传递依赖带入,openai 3.x 起把传输层换成 httpx2,这条线断了,
   # 必须自己声明。源码不用 httpx,所以只进 dev。
   "httpx>=0.28,<1",
+  "packaging>=23",  # scripts/check_install.py 校验构建后的依赖约束
   "pytest>=8",
   "pytest-asyncio>=1",
   "pytest-cov>=7",
@@ -89,11 +90,11 @@ dev        = [
 ]
 
 [project.urls]
-Homepage      = "https://github.com/Zleap-AI/zleap"
-Repository    = "https://github.com/Zleap-AI/zleap"
-Documentation = "https://github.com/Zleap-AI/zleap/tree/main/packages/sag#readme"
-Changelog     = "https://github.com/Zleap-AI/zleap/blob/main/packages/sag/CHANGELOG.md"
-Issues        = "https://github.com/Zleap-AI/zleap/issues"
+Homepage      = "https://github.com/boyanilu/AIM-Knowledge-Engine"
+Repository    = "https://github.com/boyanilu/AIM-Knowledge-Engine"
+Documentation = "https://github.com/boyanilu/AIM-Knowledge-Engine/blob/main/api.zh-CN.md"
+Issues        = "https://github.com/boyanilu/AIM-Knowledge-Engine/issues"
+Upstream      = "https://github.com/Zleap-AI/zleap/tree/main/packages/sag"
 
 # ── 版本:单一来源 ─────────────────────────────────────────────
 [tool.hatch.version]
@@ -137,7 +138,7 @@ follow_imports = "silent"          # 只对下面 files 严格,穿透到 vendore
 namespace_packages = true
 explicit_package_bases = true
 mypy_path = "src"
-files = ["src/zleap/sag"]
+files = ["src/zleap/sag", "scripts/check_install.py"]
 check_untyped_defs = true
 # ToolGood.Words 是带超大生成数据的第三方源码，作为不可修改的供应商边界处理。
 exclude = ['src/zleap/sag/modules/guard/toolgood_words/ToolGood\.Words\..*\.py']

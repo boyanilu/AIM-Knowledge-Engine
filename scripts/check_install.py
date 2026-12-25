@@ -7,6 +7,9 @@ import ast
 from importlib.metadata import distribution
 from pathlib import Path
 
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+
 import zleap.sag
 
 
@@ -16,9 +19,26 @@ def check_package() -> None:
         raise SystemExit(f"Unexpected AIM engine version: {dist.version}, {zleap.sag.__version__}")
     if "postgres" not in dist.metadata.get_all("Provides-Extra", []):
         raise SystemExit("Missing zleap-sag[postgres]")
+    # The upstream wheel has the same name, version and initial runtime files.
+    # A stale PKG-INFO can also silently drop this fork's tokenizer constraint.
+    requirements = [Requirement(item) for item in dist.requires or []]
+    runtime = {r.name: r.specifier for r in requirements if r.marker is None}
+    if runtime.get("tokenizers") != SpecifierSet(">=0.22,<1"):
+        raise SystemExit(
+            "Expected AIM's tokenizers>=0.22,<1. Check the package source and PKG-INFO."
+        )
+    licenses = {
+        "LICENSE",
+        "LICENSES/Qwen3-8B.txt",
+        "LICENSES/ToolGood.Words.txt",
+        "THIRD_PARTY_NOTICES.md",
+    }
+    if not licenses.issubset(dist.metadata.get_all("License-File", [])):
+        raise SystemExit("Missing bundled license files or third-party notices")
     source = Path(__file__).resolve().parents[1] / "src" / "zleap" / "sag"
     installed = Path(zleap.sag.__file__).resolve().parent
-    if installed == source or installed != Path(dist.locate_file("zleap/sag")).resolve():
+    location = Path(str(dist.locate_file("zleap/sag"))).resolve()
+    if installed == source or installed != location:
         raise SystemExit(f"Expected a non-editable installation, got {installed}")
 
     def files(root: Path) -> set[Path]:
@@ -45,9 +65,8 @@ def check_aim_imports(api: Path) -> None:
     imports: dict[str, set[str]] = {}
     for package in ("sag_api", "sag_agent"):
         for path in (api / package).rglob("*.py"):
-            for node in ast.walk(
-                ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-            ):
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+            for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and not node.level and node.module:
                     if node.module == "zleap.sag" or node.module.startswith("zleap.sag."):
                         imports.setdefault(node.module, set()).update(n.name for n in node.names)
