@@ -63,20 +63,16 @@ async def test_original_larger_than_request_budget_can_be_parsed(tmp_path, monke
 
 
 async def test_images_above_aggregate_budget_keep_per_image_limits(tmp_path, monkeypatch):
-    request, config, image = _image_processing_request(tmp_path)
+    paths = [tmp_path / f"image-{i}.png" for i in range(4)]
+    content = "\n\n".join(f"![image {i}]({path.name})" for i, path in enumerate(paths))
+    request, config, image = _image_processing_request(tmp_path, content=content)
     png = image.read_bytes()
     expected = set()
-    references = []
-    for i in range(4):
+    for i, path in enumerate(paths):
         data = png + bytes([i]) * (9 * 1024 * 1024 - len(png))
-        path = tmp_path / f"image-{i}.png"
         path.write_bytes(data)
         expected.add(hashlib.sha256(data).hexdigest())
-        references.append(f"![image {i}]({path})")
     config.image_processing.max_concurrency = 1
-    request = request.model_copy(
-        update={"source": request.source.model_copy(update={"content": "\n\n".join(references)})}
-    )
     assert len(request.model_dump_json().encode()) < 32 * 1024 * 1024
     seen = set()
     async with DataEngine(config, data_source_id=request.context.fence_scope) as engine:
@@ -147,21 +143,16 @@ async def test_parsed_snapshot_resumes_without_original_input(tmp_path, monkeypa
 
 
 async def test_evicted_image_is_revalidated_before_model_use(tmp_path, monkeypatch):
-    request, config, image = _image_processing_request(tmp_path)
-    png = image.read_bytes()
     first = tmp_path / "first.png"
     second = tmp_path / "second.png"
+    request, config, image = _image_processing_request(
+        tmp_path, content=f"![first]({first.name})\n\n![second]({second.name})"
+    )
+    png = image.read_bytes()
     first.write_bytes(png + b"a" * (1024 - len(png)))
     second.write_bytes(png + b"b" * (1024 - len(png)))
     config.vlm.max_image_bytes = 1536
     config.image_processing.max_concurrency = 1
-    request = request.model_copy(
-        update={
-            "source": request.source.model_copy(
-                update={"content": f"![first]({first})\n\n![second]({second})"}
-            )
-        }
-    )
     changed = png + b"changed"
     seen = []
     async with DataEngine(config, data_source_id=request.context.fence_scope) as engine:

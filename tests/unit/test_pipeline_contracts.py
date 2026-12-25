@@ -263,8 +263,13 @@ async def test_office_format_requires_an_injected_converter(tmp_path) -> None:
 async def test_non_regular_file_reaches_custom_converter(tmp_path) -> None:
     # A FIFO/device path is not path.is_file(), but a custom converter owns the read
     # and must still be invoked instead of being rejected up front.
-    fifo = tmp_path / "stream.csv"
-    os.mkfifo(fifo)
+    stream = tmp_path / "stream.csv"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(stream)
+    else:
+        # Windows has no mkfifo. A directory also exists but is not a regular file.
+        stream.mkdir()
+    assert stream.exists() and not stream.is_file()
 
     class StreamReader:
         def __init__(self) -> None:
@@ -279,7 +284,7 @@ async def test_non_regular_file_reaches_custom_converter(tmp_path) -> None:
     registry = SourceReaderRegistry()
     registry.register("stream", reader)
     parsed = await ParseStage().run(
-        FileSource(path=str(fifo)),
+        FileSource(path=str(stream)),
         ParseOptions(converter="stream"),
         context=PipelineContext(source_readers=registry),
     )

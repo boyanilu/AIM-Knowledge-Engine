@@ -118,13 +118,22 @@ def test_sanitize_image_src_removes_remote_secrets_only() -> None:
     )
 
 
-async def test_fetcher_loads_absolute_path(tmp_path: Path) -> None:
+async def test_fetcher_native_absolute_path(tmp_path: Path) -> None:
     image = tmp_path / "outside" / "x.png"
     image.parent.mkdir()
     image.write_bytes(_png())
     markdown = tmp_path / "docs" / "doc.md"
     markdown.parent.mkdir()
     fetcher = ImageFetcher(max_bytes=100_000)
+
+    if image.drive:
+        # 0.15.0 treats a drive letter as a URL scheme. Keep this limitation
+        # explicit until the engine deliberately changes its path policy.
+        for reference in (str(image), image.as_posix()):
+            with pytest.raises(ImageLoadError) as captured:
+                await fetcher.fetch(reference, source_path=markdown)
+            assert captured.value.code == "unsupported_image_source"
+        return
 
     loaded = await fetcher.fetch(str(image), source_path=markdown)
 

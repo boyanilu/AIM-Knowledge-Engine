@@ -10,7 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class LocalModels:
-    def __init__(self):
+    def __init__(self, *, rich=False):
+        self.rich = rich
         self.calls: list[str] = []
         self.lock = threading.Lock()
         self.block_at: int | None = None
@@ -67,6 +68,13 @@ class LocalModels:
                 ]
             },
         }
+        if self.rich:
+            result["data"]["items"][0].update(
+                reason="The first item records the completed migration.",
+                references=[1],
+                summary="Acme completed a migration.",
+                children=[],
+            )
         return {
             "id": f"chat-{signature[:8]}",
             "object": "chat.completion",
@@ -84,8 +92,8 @@ class LocalModels:
 
 
 @contextmanager
-def local_models():
-    models = LocalModels()
+def local_models(*, rich=False):
+    models = LocalModels(rich=rich)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):

@@ -574,20 +574,30 @@ async def test_resume_checks_actual_extraction_wire_before_writes(tmp_path, monk
         assert await engine._operations().execution(request.context.operation_id) == before
 
 
-def _image_processing_request(tmp_path):
+def _image_processing_request(tmp_path, *, content=None):
+    import hashlib
+
     from PIL import Image
 
     from zleap.sag.config import VLMConfig
-    from zleap.sag.pipeline import ArticleSource
+    from zleap.sag.pipeline import DocumentSource, FileSource
 
     image = tmp_path / "diagram.png"
     Image.new("RGB", (64, 64), "red").save(image)
+    # Match AIM's canonical document + original file. Relative references work
+    # on both platforms, including when the absolute file path has a drive.
+    if content is None:
+        content = f"# Durable facts\n\n![diagram]({image.name})\n\n" + "fact " * 40
+    original = tmp_path / "document.md"
+    original.write_bytes(content.encode("utf-8"))
     request = _processing_request()
     request = ProcessSourceRequest.model_validate(
         {
             **request.model_dump(mode="json"),
-            "source": ArticleSource(
-                content=f"# Durable facts\n\n![diagram]({image})\n\n" + "fact " * 40,
+            "source": DocumentSource(
+                content=content,
+                original_file=FileSource(path=str(original)),
+                original_sha256=hashlib.sha256(original.read_bytes()).hexdigest(),
                 descriptor=request.source.descriptor,
             ).model_dump(mode="json"),
         }

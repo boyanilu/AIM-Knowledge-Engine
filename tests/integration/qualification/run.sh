@@ -3,10 +3,9 @@ set -euo pipefail
 
 readonly qualification_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 readonly package_dir="$(CDPATH= cd -- "$qualification_dir/../../.." && pwd)"
-readonly repository_dir="$(CDPATH= cd -- "$package_dir/../.." && pwd)"
 readonly compose_file="$qualification_dir/compose.yaml"
 readonly project_name="zleap-sag-qualification-${PPID}-$$"
-readonly qualification_python="${SAG_QUALIFICATION_PYTHON:-$repository_dir/.venv/bin/python}"
+readonly qualification_python="${SAG_QUALIFICATION_PYTHON:-$package_dir/.venv/bin/python}"
 readonly -a compose=(docker compose --project-name "$project_name" --file "$compose_file")
 
 cleanup() {

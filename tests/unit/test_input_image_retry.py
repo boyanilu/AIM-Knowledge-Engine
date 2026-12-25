@@ -13,18 +13,13 @@ from zleap.sag.modules.load.images.fetcher import ImageLoadError
 async def test_evicted_image_reread_failure_allows_same_operation_retry(
     tmp_path, monkeypatch, failure_code
 ):
-    request, config, first = _image_processing_request(tmp_path)
+    request, config, first = _image_processing_request(
+        tmp_path, content="![first](diagram.png)\n\n![second](other.png)"
+    )
     png = first.read_bytes()
     first.write_bytes(png + b"0" * (400 - len(png)))
     second = tmp_path / "other.png"
     second.write_bytes(png + b"1" * (400 - len(png)))
-    request = request.model_copy(
-        update={
-            "source": request.source.model_copy(
-                update={"content": f"![first]({first})\n\n![second]({second})"}
-            )
-        }
-    )
     config.vlm.max_image_bytes = 512
     config.image_processing.max_concurrency = 1
 
@@ -35,7 +30,7 @@ async def test_evicted_image_reread_failure_allows_same_operation_retry(
 
         async def unavailable_once(src, *, source_path):
             reads[src] = reads.get(src, 0) + 1
-            if src == str(first) and reads[src] == 2:
+            if src == first.name and reads[src] == 2:
                 # Preflight succeeds; only the evicted image's second read fails.
                 raise ImageLoadError(
                     "temporary image transport failure", stage="parse", code=failure_code

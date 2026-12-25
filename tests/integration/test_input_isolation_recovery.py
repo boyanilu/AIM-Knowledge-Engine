@@ -39,7 +39,7 @@ async def processing_env(tmp_path, request):
     relational = None
     if request.param == "postgres":
         port = os.getenv("SAG_ISOLATION_TEST_PG_PORT")
-        if port is None:
+        if not port:
             pytest.skip("disposable PostgreSQL endpoint not explicitly configured")
         relational = RelationalConfig(
             provider="postgres",
@@ -238,7 +238,7 @@ asyncio.run(main())
 
 
 @pytest.mark.parametrize("kill_at", ["successful_chunk", "extract_prepared"])
-async def test_sigkill_keeps_successful_work_and_b_does_not_invalidate_a(
+async def test_killed_worker_keeps_successful_work_and_b_does_not_invalidate_a(
     processing_env, tmp_path, kill_at
 ):
     import json
@@ -295,7 +295,9 @@ async def test_sigkill_keeps_successful_work_and_b_does_not_invalidate_a(
             saved_ids = set(paused.extraction_progress["succeeded_chunk_ids"])
             assert saved_ids
             process.kill()
-            assert await asyncio.to_thread(process.wait, timeout=5) == -9
+            # Popen.kill uses TerminateProcess(..., 1) on Windows and SIGKILL on POSIX.
+            expected_exit = 1 if os.name == "nt" else -9
+            assert await asyncio.to_thread(process.wait, timeout=5) == expected_exit
             models.release.set()
             # An unrelated input completes while A's old lease still exists.
             b = _processing_request(engine)
@@ -715,7 +717,7 @@ async def isolated_engine(tmp_path, request):
     relational = None
     if request.param == "postgres":
         port = os.getenv("SAG_ISOLATION_TEST_PG_PORT")
-        if port is None:
+        if not port:
             pytest.skip("disposable PostgreSQL endpoint not explicitly configured")
         relational = RelationalConfig(
             provider="postgres",

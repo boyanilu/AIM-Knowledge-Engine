@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2025]
+        python: ["3.11", "3.12"]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      PYTHON_DOTENV_DISABLED: "1"
+      SAG_UPSTREAM_WHEEL: build/upstream/zleap_sag-0.15.0-py3-none-any.whl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build sdist and install its wheel
+        run: |
+          python -m pip install uv==0.13.7
+          uv venv --python "${{ matrix.python }}"
+          uv build --no-sources
+          wheels=(dist/*.whl)
+          uv pip install "${wheels[0]}[dev]"
+          uv pip check
+          uv run --no-sync python -I scripts/check_install.py
+      - name: Lint and type check
+        if: runner.os == 'Linux' && matrix.python == '3.12'
+        run: |
+          uv run --no-sync ruff check src tests scripts
+          uv run --no-sync ruff format --check src tests scripts
+          uv run --no-sync mypy
+      - name: Download official wheel for upgrade test
+        run: >-
+          python -m pip download --only-binary=:all: --no-deps
+          -d build/upstream zleap-sag==0.15.0
+      - name: Start disposable PostgreSQL for isolation tests
+        if: runner.os == 'Linux' && matrix.python == '3.12'
+        run: |
+          docker run -d --name sag-isolation -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=sag_isolation -e POSTGRES_PASSWORD=local-test-only \
+            postgres:16-bookworm
+          for attempt in {1..60}; do
+            if docker exec sag-isolation pg_isready -h 127.0.0.1 -U sag_isolation; then
+              echo "SAG_ISOLATION_TEST_PG_PORT=5432" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs sag-isolation
+          exit 1
+      - name: Run unit and integration tests
+        env:
+          SAG_ISOLATION_TEST_REAL_LEASE: ${{ matrix.python == '3.12' && '1' || '0' }}
+        run: uv run --no-sync python -m pytest -q -rs --tb=short --durations=10 -o faulthandler_timeout=180

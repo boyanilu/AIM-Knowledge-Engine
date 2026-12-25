@@ -160,10 +160,12 @@ async def test_non_sqlite_guard_is_a_no_op(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-_CHILD = """
+_CHILD = r"""
 import asyncio
 import sys
 from zleap.sag._sqlite_write_guard import sqlite_write_guard
+
+sys.stdout.reconfigure(newline="\n")
 
 async def run():
     print("READY", flush=True)

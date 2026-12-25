@@ -84,7 +84,7 @@ dev        = [
   "pytest-asyncio>=1",
   "pytest-cov>=7",
   "ruff==0.16.4",
-  "mypy>=1.11",
+  "mypy==2.4.1",  # 2.5.0 将 _PROVIDERS 中不同种类的工厂都推断成关系库工厂
   "pre-commit>=3.6",
 ]
 
@@ -151,8 +151,9 @@ follow_imports_for_stubs = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-markers = ["integration: needs live mysql/es (deselect with -m 'not integration')"]
+markers = ["integration: cross-process, storage, or live model tests"]
 
 [tool.coverage.run]
 source = ["zleap.sag"]
