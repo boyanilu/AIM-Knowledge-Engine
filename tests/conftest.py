@@ -16,7 +16,7 @@ def committed_receipt():
             # SAG 0.15.0 builds the receipt before commit. When the assigned
             # timestamp equals the existing value, SQLAlchemy can emit
             # updated_time=CURRENT_TIMESTAMP and SQLite may tick at flush.
-            from zleap.sag.db.clock import database_utcnow
+            from aimlab.sag.db.clock import database_utcnow
 
             async with engine._session_factory() as session:
                 assert session.get_bind().dialect.name == "sqlite"

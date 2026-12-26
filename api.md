@@ -1,8 +1,8 @@
-# zleap-sag API Reference
+# aimlab-sag API Reference
 
-> Distribution `zleap-sag` · import `zleap.sag` · Python ≥ 3.11 · MIT
+> Distribution `aimlab-sag` · import `aimlab.sag` · Python ≥ 3.11 · MIT
 
-This is the complete API reference for `zleap-sag`. For getting started, configuration
+This is the complete API reference for `aimlab-sag`. For getting started, configuration
 overview, and per-backend deployment, see
 [`packages/sag/README.md`](README.md); runnable end-to-end scripts live in
 [`packages/sag/examples/`](examples/).
@@ -12,12 +12,12 @@ overview, and per-backend deployment, see
 1. [Overview](#1-overview)
 2. [Quick start](#2-quick-start)
 3. [DataEngine method reference](#3-dataengine-method-reference)
-4. [Configuration (`zleap.sag.config`)](#4-configuration-zleapsagconfig)
-5. [Storage composition (`zleap.sag.storage`)](#5-storage-composition-zleapsagstorage)
-6. [Five-stage options (`zleap.sag.pipeline.options`)](#6-five-stage-options-zleapsagpipelineoptions)
-7. [Contracts and return objects (`zleap.sag.pipeline.contracts`)](#7-contracts-and-return-objects-zleapsagpipelinecontracts)
-8. [Exception hierarchy (`zleap.sag.exceptions`)](#8-exception-hierarchy-zleapsagexceptions)
-9. [External component mode (`zleap.sag.pipeline.ports`)](#9-external-component-mode-zleapsagpipelineports)
+4. [Configuration (`aimlab.sag.config`)](#4-configuration-aimlabsagconfig)
+5. [Storage composition (`aimlab.sag.storage`)](#5-storage-composition-aimlabsagstorage)
+6. [Five-stage options (`aimlab.sag.pipeline.options`)](#6-five-stage-options-aimlabsagpipelineoptions)
+7. [Contracts and return objects (`aimlab.sag.pipeline.contracts`)](#7-contracts-and-return-objects-aimlabsagpipelinecontracts)
+8. [Exception hierarchy (`aimlab.sag.exceptions`)](#8-exception-hierarchy-aimlabsagexceptions)
+9. [External component mode (`aimlab.sag.pipeline.ports`)](#9-external-component-mode-aimlabsagpipelineports)
 10. [Full examples](#10-full-examples)
 
 ---
@@ -27,7 +27,7 @@ overview, and per-backend deployment, see
 ### Top-level exports
 
 ```python
-from zleap.sag import (
+from aimlab.sag import (
     DataEngine,
     EngineCapabilities,
     EngineConfig,
@@ -53,17 +53,17 @@ Import details on demand from submodules (keeping the top level slim):
 
 | Module | Contents |
 | --- | --- |
-| `zleap.sag.config` | All configuration sub-models (`LLMConfig` / `EmbeddingConfig` / storage configs, …) |
-| `zleap.sag.operations` | Durable process/delete requests, operation identity, status, checkpoints, and results |
-| `zleap.sag.queries` | Stable paged-search request/result contracts |
-| `zleap.sag.records` | Portable source/chunk/evidence/outline/graph read contracts |
-| `zleap.sag.maintenance` | Bounded cleanup and retention contracts |
-| `zleap.sag.status` | Capabilities, schema status, and health contracts |
-| `zleap.sag.observability` | Engine operation/search observer events |
-| `zleap.sag.pipeline` | Options, contracts, and stages for the explicit five-stage pipeline (`SearchRequest` / `ChunkSetRef` / `EventSetRef` / `ExtractionOptions`, …) |
-| `zleap.sag.guard` | Content-guard protocol, normalized verdicts, policy, configuration, and provider registry |
-| `zleap.sag.storage` | Storage composition entry points (`build_storage` / `StorageResources`) and vector adapter types |
-| `zleap.sag.exceptions` | Exception hierarchy (all derived from `SagError`) |
+| `aimlab.sag.config` | All configuration sub-models (`LLMConfig` / `EmbeddingConfig` / storage configs, …) |
+| `aimlab.sag.operations` | Durable process/delete requests, operation identity, status, checkpoints, and results |
+| `aimlab.sag.queries` | Stable paged-search request/result contracts |
+| `aimlab.sag.records` | Portable source/chunk/evidence/outline/graph read contracts |
+| `aimlab.sag.maintenance` | Bounded cleanup and retention contracts |
+| `aimlab.sag.status` | Capabilities, schema status, and health contracts |
+| `aimlab.sag.observability` | Engine operation/search observer events |
+| `aimlab.sag.pipeline` | Options, contracts, and stages for the explicit five-stage pipeline (`SearchRequest` / `ChunkSetRef` / `EventSetRef` / `ExtractionOptions`, …) |
+| `aimlab.sag.guard` | Content-guard protocol, normalized verdicts, policy, configuration, and provider registry |
+| `aimlab.sag.storage` | Storage composition entry points (`build_storage` / `StorageResources`) and vector adapter types |
+| `aimlab.sag.exceptions` | Exception hierarchy (all derived from `SagError`) |
 
 ### The five-stage pipeline
 
@@ -105,9 +105,9 @@ Zero-infrastructure (SQLite + LanceDB, no services to run):
 
 ```python
 import asyncio
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import LLMConfig, EmbeddingConfig
-from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import LLMConfig, EmbeddingConfig
+from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
 
 async def main():
@@ -208,10 +208,10 @@ async with engine:
 Reads and normalizes a source **without writing any storage**. `source` is any variant of
 the `SourceInput` union: `TextSource` / `FileSource` / `ArticleSource` /
 `ConversationSource` / `RecordingSource` / `ExternalSource` (see
-[Contracts and return objects](#7-contracts-and-return-objects-zleapsagpipelinecontracts)).
+[Contracts and return objects](#7-contracts-and-return-objects-aimlabsagpipelinecontracts)).
 
 `FileSource` supports Markdown, HTML, and plain text in the core install. Install
-`zleap-sag[tables]` to automatically convert `.csv` and `.xlsx` files with MarkItDown. The
+`aimlab-sag[tables]` to automatically convert `.csv` and `.xlsx` files with MarkItDown. The
 normalized `ParsedDocument` records `original_format`, `normalized_format`, `converter`, and
 `converter_version`; an explicit non-built-in `ParseOptions.converter` still resolves through
 the injected `SourceReaderRegistry`. Conversion runs without storage and does not require
@@ -228,7 +228,7 @@ repeats the header after token-based splitting, and marks an unsplittable over-l
 its heading-only behavior and does not split a heading block around tables.
 
 ```python
-from zleap.sag.pipeline import ChunkOptions, TextSource, SourceDescriptor, SourceType
+from aimlab.sag.pipeline import ChunkOptions, TextSource, SourceDescriptor, SourceType
 
 parsed = await engine.parse(
     TextSource(text="...", descriptor=SourceDescriptor(source_type=SourceType.TEXT))
@@ -251,7 +251,7 @@ Persists source/chunk relations, then independently upserts chunk vectors. Requi
 Runs LLM extraction over an **explicit** persisted reference → events + entities. There is no
 implicit "last ingest" state. `target` can be the return value of `ingest()` or a
 `PersistedChunkSelector` (select persisted chunks by `source_ids` / `chunk_ids`). On failure
-raises `ExtractionBatchFailure` (see [Exceptions](#8-exception-hierarchy-zleapsagexceptions)).
+raises `ExtractionBatchFailure` (see [Exceptions](#8-exception-hierarchy-aimlabsagexceptions)).
 
 #### `async load_events(event_ref: EventSetRef) -> tuple[EventDetail, ...]`
 
@@ -318,12 +318,12 @@ a distributed transaction:
 
 | Method | Public contract | Guarantee |
 | --- | --- | --- |
-| `process_source(request)` | `zleap.sag.operations.ProcessSourceRequest` | Fenced operation, lease, checkpoints, generation switch, exact replay |
+| `process_source(request)` | `aimlab.sag.operations.ProcessSourceRequest` | Fenced operation, lease, checkpoints, generation switch, exact replay |
 | `get_operation_status(operation_id)` | `OperationResult \| None` | Reads durable terminal/in-flight state after an uncertain response |
 | `delete_source(request)` | `DeleteSourceRequest` | Hides first, then resumes vector/relation cleanup under the same operation |
 | `delete_data_source(request)` | `DeleteDataSourceRequest` | Namespace-wide hidden/resumable deletion while retaining the fence ledger |
-| `search_page(query)` | `zleap.sag.queries.SearchPageRequest` | Signed request-bound cursor, TTL, stable snapshot, revision invalidation |
-| `maintain(policy)` | `zleap.sag.maintenance.MaintenancePolicy` | One bounded, repeatable cleanup/retention pass |
+| `search_page(query)` | `aimlab.sag.queries.SearchPageRequest` | Signed request-bound cursor, TTL, stable snapshot, revision invalidation |
+| `maintain(policy)` | `aimlab.sag.maintenance.MaintenancePolicy` | One bounded, repeatable cleanup/retention pass |
 
 `OperationContext` carries caller-owned operation/idempotency IDs, a canonical request digest,
 namespace fence scope/token, owner, lease, and optional deadline. `process_source` accepts only
@@ -332,7 +332,7 @@ as a terminal `OperationResult`; retry only when `retryable=True`, using the exa
 payload. A different identity or payload conflicts instead of silently reprocessing.
 
 Portable read APIs are `source_state`, `read_chunk`, `read_evidence`, `read_outline`, and
-`read_graph` from `zleap.sag.records`. `capabilities`, `schema_status`, and `health(deep=True)` expose
+`read_graph` from `aimlab.sag.records`. `capabilities`, `schema_status`, and `health(deep=True)` expose
 machine-readable readiness without provider objects. Hosts remain responsible for users,
 authorization, jobs, and source documents; SAG owns only its derived state and operation ledger.
 
@@ -353,12 +353,12 @@ composed and observed).
 
 External component mode entry — the host supplies `IndexAdapter` / `ExtractAdapter` /
 `SearchAdapter` implementations (see
-[External component mode](#9-external-component-mode-zleapsagpipelineports)). Requires a
+[External component mode](#9-external-component-mode-aimlabsagpipelineports)). Requires a
 non-null `components.validate_contract`.
 
 ---
 
-## 4. Configuration (`zleap.sag.config`)
+## 4. Configuration (`aimlab.sag.config`)
 
 All configuration sub-models are pydantic `BaseModel`s. `EngineConfig` is the single
 top-level config; storage and AI settings are injected as its fields.
@@ -435,14 +435,14 @@ config = EngineConfig.from_env(env_file=".env")  # os.environ takes precedence o
 > Note: `from_env()` and parameter injection are **alternatives, not layered**. A plain
 > `EngineConfig(...)` never reads the environment.
 
-### Content guard plugins (`zleap.sag.guard`)
+### Content guard plugins (`aimlab.sag.guard`)
 
 The guard is disabled by default. Enable the packaged ToolGood.Words provider explicitly:
 
 ```python
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.guard import GuardConfig, GuardPolicy
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.guard import GuardConfig, GuardPolicy
 
 config = EngineConfig(
     storage_mode="normal",
@@ -524,7 +524,7 @@ The provider boundary is `ContentGuard`:
 
 ```python
 from collections.abc import Sequence
-from zleap.sag.guard import (
+from aimlab.sag.guard import (
     GuardCapability,
     GuardLevel,
     GuardText,
@@ -569,13 +569,13 @@ config = EngineConfig(
 Register a name only when your own configuration layer must select it by string:
 
 ```python
-from zleap.sag import guard
+from aimlab.sag import guard
 
 guard.register("my_moderation", lambda cfg: MyModerationGuard(cfg.options))
 config = EngineConfig(..., guard=GuardConfig(provider="my_moderation"))
 ```
 
-Registration must happen before `DataEngine.start()`. `zleap.sag.guard.build()` is also
+Registration must happen before `DataEngine.start()`. `aimlab.sag.guard.build()` is also
 available to external `PipelineComponents` compositions; `DataEngine.from_components()`
 does not automatically decorate a host-provided search adapter.
 
@@ -789,15 +789,15 @@ explicitly configured, which keeps OpenAI-compatible services without that exten
 
 ---
 
-## 5. Storage composition (`zleap.sag.storage`)
+## 5. Storage composition (`aimlab.sag.storage`)
 
 Host applications can build a `StorageResources` **once** at their own composition root and
 manage the relational and vector lifecycle explicitly (equal connection params only mean a
 single physical database; the two runtimes/pools stay independent).
 
 ```python
-from zleap.sag import EngineConfig
-from zleap.sag.storage import build_storage, StorageResources
+from aimlab.sag import EngineConfig
+from aimlab.sag.storage import build_storage, StorageResources
 
 config = EngineConfig(storage_mode="normal", llm=..., embedding=...)
 resources: StorageResources = build_storage(config)  # reads relational/vector from config
@@ -831,7 +831,7 @@ Returned by `DataEngine.resources` — the full backend-adapter container for on
 
 ### 5.3 Storage adapter protocols
 
-The adapters are `typing.Protocol`s (`zleap.sag.core.adapters`); a backend qualifies by
+The adapters are `typing.Protocol`s (`aimlab.sag.core.adapters`); a backend qualifies by
 matching the method surface.
 
 `VectorStore`:
@@ -887,7 +887,7 @@ Provider-neutral vector read/write records, for implementing your own vector bac
 
 ---
 
-## 6. Five-stage options (`zleap.sag.pipeline.options`)
+## 6. Five-stage options (`aimlab.sag.pipeline.options`)
 
 All options are immutable pydantic models (`frozen=True, extra="forbid"`). Fields are listed
 with defaults and value ranges.
@@ -941,7 +941,7 @@ class ExtractionOptions(BaseModel):
     max_retries: int = 5  # max validation-repair generations per chunk
     timezone: str = "Asia/Shanghai"
     enable_article_summary: bool = (
-        False  # requires pip install "zleap-sag[summary]"; text/article only
+        False  # requires aimlab-sag[summary]; text/article only
     )
     enable_parent_summary: bool = False
     parent_summary_token_budget: int = 18_000
@@ -1181,7 +1181,7 @@ zero-value shape (`graph=None`, empty ref tuples). Non-output categories
 
 ---
 
-## 7. Contracts and return objects (`zleap.sag.pipeline.contracts`)
+## 7. Contracts and return objects (`aimlab.sag.pipeline.contracts`)
 
 ### Source input (the `SourceInput` discriminated union)
 
@@ -1339,7 +1339,7 @@ All search contracts are immutable with `extra="forbid"` and can be serialized d
 
 ---
 
-## 8. Exception hierarchy (`zleap.sag.exceptions`)
+## 8. Exception hierarchy (`aimlab.sag.exceptions`)
 
 Catch `SagError` at the boundary to cover every engine exception:
 
@@ -1377,13 +1377,13 @@ SagError
     └── PermissionError
 ```
 
-> `zleap.sag.pipeline.errors` additionally holds stage-level exceptions (`ParseError`,
+> `aimlab.sag.pipeline.errors` additionally holds stage-level exceptions (`ParseError`,
 > `ChunkingError`, `IndexError`, `ExtractionError`, `ExtractionBatchFailure` (`.failures`),
 > `SearchError`, `UnknownSearchStrategyError`, `MissingSearchCapabilityError`, …), all
 > deriving from `SagError` or `PipelineError`. Catching `SagError` at the boundary is enough.
 
 ```python
-from zleap.sag.exceptions import SagError
+from aimlab.sag.exceptions import SagError
 
 try:
     result = await engine.search(request)
@@ -1393,14 +1393,14 @@ except SagError as exc:
 
 ---
 
-## 9. External component mode (`zleap.sag.pipeline.ports`)
+## 9. External component mode (`aimlab.sag.pipeline.ports`)
 
 By default `DataEngine(config)` uses the built-in adapters. A host can replace parts of the
 pipeline with its own implementations, composed through `PipelineComponents`:
 
 ```python
-from zleap.sag.pipeline import PipelineComponents
-from zleap.sag.engine import DataEngine
+from aimlab.sag.pipeline import PipelineComponents
+from aimlab.sag.engine import DataEngine
 
 components = PipelineComponents(
     index_adapter=my_index_adapter,  # IndexAdapter
@@ -1414,8 +1414,8 @@ components = PipelineComponents(
 engine = DataEngine.from_components(config=config, components=components)
 ```
 
-Port protocols (`typing.Protocol`, defined in `zleap.sag.pipeline.ports`, **not** exported
-from the `zleap.sag.pipeline` top level):
+Port protocols (`typing.Protocol`, defined in `aimlab.sag.pipeline.ports`, **not** exported
+from the `aimlab.sag.pipeline` top level):
 
 | Protocol | Method signature |
 | --- | --- |
@@ -1440,8 +1440,8 @@ See [Quick start](#2-quick-start) (identical to `examples/01_quickstart.py`).
 
 ```python
 import asyncio
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
 
 async def main():
@@ -1464,8 +1464,8 @@ asyncio.run(main())
 ### 10.3 Custom entity types
 
 ```python
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
 
 config = EngineConfig(
     storage_mode="normal",
@@ -1478,8 +1478,8 @@ config = EngineConfig(
 ### 10.4 Production backends (MySQL + Elasticsearch)
 
 ```python
-from zleap.sag import DataEngine
-from zleap.sag.config import (
+from aimlab.sag import DataEngine
+from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EmbeddingConfig,
     EngineConfig,
@@ -1509,7 +1509,7 @@ Single-database PostgreSQL (pgvector) / OceanBase configs are shown in
 ### 10.5 Extraction options and atomic batches
 
 ```python
-from zleap.sag.pipeline import ExtractionLimits, ExtractionOptions
+from aimlab.sag.pipeline import ExtractionLimits, ExtractionOptions
 
 event_ref = await engine.extract(
     chunk_ref,
@@ -1531,7 +1531,7 @@ print(event_ref.event_count, event_ref.entity_count)
 ### 10.6 Search options orchestration
 
 ```python
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     GraphSearchOptions,
     RankingOptions,
     SearchOptions,
@@ -1554,8 +1554,8 @@ if result.graph is not None:
 ### 10.7 Error handling
 
 ```python
-from zleap.sag.exceptions import SagError
-from zleap.sag.pipeline import SearchRequest
+from aimlab.sag.exceptions import SagError
+from aimlab.sag.pipeline import SearchRequest
 
 try:
     result = await engine.search(request)
@@ -1567,7 +1567,7 @@ except SagError as exc:
 
 ```python
 import json
-from zleap.sag.pipeline import SearchScope
+from aimlab.sag.pipeline import SearchScope
 
 # extract stage: write a manifest
 event_ref = await engine.extract(chunk_ref)

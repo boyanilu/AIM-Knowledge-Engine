@@ -6,11 +6,11 @@ from types import SimpleNamespace
 import jsonschema
 import pytest
 
-from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-from zleap.sag.core.ai.litellm_client import LiteLLMClient
-from zleap.sag.core.ai.models import LLMMessage, LLMProvider, LLMResponse, LLMRole, ModelConfig
-from zleap.sag.exceptions import LLMStructuredOutputError
-from zleap.sag.modules.extract.schema import (
+from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+from aimlab.sag.core.ai.litellm_client import LiteLLMClient
+from aimlab.sag.core.ai.models import LLMMessage, LLMProvider, LLMResponse, LLMRole, ModelConfig
+from aimlab.sag.exceptions import LLMStructuredOutputError
+from aimlab.sag.modules.extract.schema import (
     ExtractedEvent,
     FullExtractedEvent,
     extraction_response_schema,
@@ -279,7 +279,7 @@ async def test_litellm_extraction_request_requires_all_event_fields(monkeypatch,
         )
 
     monkeypatch.setattr(
-        "zleap.sag.core.ai.litellm_client._load_litellm",
+        "aimlab.sag.core.ai.litellm_client._load_litellm",
         lambda: SimpleNamespace(acompletion=complete),
     )
     client = LiteLLMClient(_model_config())

@@ -15,8 +15,8 @@ from pathlib import Path
 from sqlalchemy.dialects import mysql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-import zleap.sag.db.models  # noqa: F401  注册全部 ORM 表到 Base.metadata
-from zleap.sag.db.base import Base
+import aimlab.sag.db.models  # noqa: F401  注册全部 ORM 表到 Base.metadata
+from aimlab.sag.db.base import Base
 
 _SNAPSHOT = Path(__file__).parent / "mysql_schema.snapshot.sql"
 

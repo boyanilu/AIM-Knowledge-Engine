@@ -14,11 +14,11 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from zleap.sag.core.adapters.capabilities import Capability, has_capability
-from zleap.sag.core.adapters.defaults import ParadeDBVectorStoreAdapter, PgVectorStoreAdapter
-from zleap.sag.core.storage import paradedb_store as pdb
-from zleap.sag.core.storage.paradedb_store import ParadeDBStore
-from zleap.sag.core.storage.pgvector_store import PgVectorStore
+from aimlab.sag.core.adapters.capabilities import Capability, has_capability
+from aimlab.sag.core.adapters.defaults import ParadeDBVectorStoreAdapter, PgVectorStoreAdapter
+from aimlab.sag.core.storage import paradedb_store as pdb
+from aimlab.sag.core.storage.paradedb_store import ParadeDBStore
+from aimlab.sag.core.storage.pgvector_store import PgVectorStore
 
 
 def test_tokenizer_selection_by_language() -> None:

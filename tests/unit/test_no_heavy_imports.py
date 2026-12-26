@@ -23,16 +23,16 @@ class _Blocker:
 sys.meta_path.insert(0, _Blocker())
 
 # DataEngine.start() 惰性导入的整条链
-import zleap.sag
-import zleap.sag.core.storage
-import zleap.sag.modules.search.executors
-import zleap.sag.modules.search.vector
-import zleap.sag.modules.search.atomic
-import zleap.sag.modules.extract.extractor
-import zleap.sag.modules.load.processor
+import aimlab.sag
+import aimlab.sag.core.storage
+import aimlab.sag.modules.search.executors
+import aimlab.sag.modules.search.vector
+import aimlab.sag.modules.search.atomic
+import aimlab.sag.modules.extract.extractor
+import aimlab.sag.modules.load.processor
 
-from zleap.sag.config import EmbeddingConfig, EngineConfig, LLMConfig
-from zleap.sag.core.resources import build_container
+from aimlab.sag.config import EmbeddingConfig, EngineConfig, LLMConfig
+from aimlab.sag.core.resources import build_container
 
 config = EngineConfig(
     storage_mode="normal",
@@ -46,8 +46,8 @@ assert type(store).__name__ == "LanceDBVectorStore", type(store).__name__
 for mod in ("elasticsearch", "elasticsearch_dsl", "aiomysql", "sumy", "nltk", "jieba"):
     assert mod not in sys.modules, mod + " was imported on the default path"
 
-assert "zleap.sag.guard.providers.toolgood" not in sys.modules
-assert "zleap.sag.modules.guard.toolgood_words" not in sys.modules
+assert "aimlab.sag.guard.providers.toolgood" not in sys.modules
+assert "aimlab.sag.modules.guard.toolgood_words" not in sys.modules
 
 print("OK")
 """

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from zleap.sag.core.prompt.manager import PromptManager
-from zleap.sag.exceptions import PromptError
+from aimlab.sag.core.prompt.manager import PromptManager
+from aimlab.sag.exceptions import PromptError
 
 PRODUCTION_TEMPLATES = {
     "rewrite_and_extract_entities": {

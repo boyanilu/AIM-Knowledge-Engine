@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from zleap.sag.modules.load.images.fetcher import (
+from aimlab.sag.modules.load.images.fetcher import (
     ImageFetcher,
     ImageLoadError,
     sanitize_image_src,

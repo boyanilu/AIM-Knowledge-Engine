@@ -6,11 +6,11 @@ import asyncio
 
 import pytest
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.exceptions import ResourceBusyError, StaleFenceError, StorageError
-from zleap.sag.operations import DeleteDataSourceRequest, OperationContext, ProcessSourceRequest
-from zleap.sag.pipeline import ArticleSource, ExtractionOptions, SourceDescriptor
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.exceptions import ResourceBusyError, StaleFenceError, StorageError
+from aimlab.sag.operations import DeleteDataSourceRequest, OperationContext, ProcessSourceRequest
+from aimlab.sag.pipeline import ArticleSource, ExtractionOptions, SourceDescriptor
 
 _RANGE_ID = "11111111-1111-1111-1111-111111111111"
 _SOURCE_ID = "22222222-2222-2222-2222-222222222222"

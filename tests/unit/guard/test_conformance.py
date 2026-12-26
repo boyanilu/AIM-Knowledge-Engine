@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from zleap.sag.config import GuardConfig
-from zleap.sag.guard.providers.toolgood import ToolgoodGuard
+from aimlab.sag.config import GuardConfig
+from aimlab.sag.guard.providers.toolgood import ToolgoodGuard
 
 from .conformance import assert_guard_conformance
 

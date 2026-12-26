@@ -7,8 +7,8 @@
 ## 1. 最小代码接入
 
 ```python
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, ImageProcessingConfig, LLMConfig, VLMConfig
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, ImageProcessingConfig, LLMConfig, VLMConfig
 
 config = EngineConfig(
     storage_mode="normal",

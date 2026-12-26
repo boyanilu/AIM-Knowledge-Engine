@@ -18,18 +18,18 @@ import pytest
 from input_isolation_models import local_models
 from sqlalchemy import select
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
-from zleap.sag.db import SourceEvent
-from zleap.sag.exceptions import StaleFenceError
-from zleap.sag.modules.extract.saver import EventSaver
-from zleap.sag.operations import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
+from aimlab.sag.db import SourceEvent
+from aimlab.sag.exceptions import StaleFenceError
+from aimlab.sag.modules.extract.saver import EventSaver
+from aimlab.sag.operations import (
     DeleteDataSourceRequest,
     DeleteSourceRequest,
     OperationContext,
     ProcessSourceRequest,
 )
-from zleap.sag.pipeline import SourceDescriptor, TextSource
+from aimlab.sag.pipeline import SourceDescriptor, TextSource
 
 pytestmark = pytest.mark.integration
 
@@ -71,7 +71,7 @@ async def processing_env(tmp_path, request):
 
 
 def _processing_request(engine, *, source_id=None, token=1):
-    from zleap.sag.pipeline import ChunkOptions, ExtractionOptions
+    from aimlab.sag.pipeline import ChunkOptions, ExtractionOptions
 
     operation_id = str(uuid4())
     text = "\n\n".join(
@@ -110,7 +110,7 @@ def _processing_request(engine, *, source_id=None, token=1):
 
 
 async def _visible_chunks(engine, request):
-    from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+    from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
     result = await engine.search(
         SearchRequest(
@@ -133,7 +133,7 @@ async def _visible_chunks(engine, request):
 async def test_faulted_candidate_is_hidden_and_replay_obeys_retryability(
     processing_env, monkeypatch, fault, isolated
 ):
-    from zleap.sag.exceptions import StorageError
+    from aimlab.sag.exceptions import StorageError
 
     engine, _, models = processing_env
     request = _processing_request(engine)
@@ -220,8 +220,8 @@ _WORKER = """
 import asyncio
 import sys
 from pathlib import Path
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.operations import ProcessSourceRequest
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.operations import ProcessSourceRequest
 
 async def main():
     config = EngineConfig.model_validate_json(Path(sys.argv[1]).read_text())
@@ -362,8 +362,8 @@ async def test_public_delete_cannot_be_undone_by_late_or_paused_worker(
 ):
     from time import monotonic
 
-    from zleap.sag.db import Entity, EventEntity
-    from zleap.sag.pipeline import CancellationToken
+    from aimlab.sag.db import Entity, EventEntity
+    from aimlab.sag.pipeline import CancellationToken
 
     engine, _, models = processing_env
     published_a = _processing_request(engine)
@@ -548,7 +548,7 @@ async def test_ordinary_inputs_example_uses_only_public_lifecycle(processing_env
 async def test_public_delete_partial_vector_cleanup_is_hidden_and_replayable(
     processing_env, monkeypatch, committed_receipt
 ):
-    from zleap.sag.exceptions import StorageError
+    from aimlab.sag.exceptions import StorageError
 
     engine, _, models = processing_env
     a = _processing_request(engine)
@@ -603,7 +603,7 @@ async def test_public_delete_partial_vector_cleanup_is_hidden_and_replayable(
 @pytest.mark.parametrize("retirement", ["delete", "generation"])
 async def test_shared_entity_reuse_survives_retirement(processing_env, monkeypatch, retirement):
     """A stale orphan selection cannot retire B's newly published shared entity."""
-    from zleap.sag.db import Entity, EventEntity
+    from aimlab.sag.db import Entity, EventEntity
 
     engine, config, models = processing_env
     a = _processing_request(engine)
@@ -785,8 +785,8 @@ async def test_vector_guard_renews_lease_from_write_completion_time(isolated_eng
     """PostgreSQL 的事务起始时间不能充当持锁向量写入结束后的续租时间。"""
     from datetime import timedelta
 
-    from zleap.sag.db import SAGOperation
-    from zleap.sag.db.clock import database_utcnow
+    from aimlab.sag.db import SAGOperation
+    from aimlab.sag.db.clock import database_utcnow
 
     engine = isolated_engine
     request = _request(engine)
@@ -854,8 +854,8 @@ async def test_waiting_heartbeat_cannot_shorten_its_vector_write_lease(
 
     from sqlalchemy import func
 
-    import zleap.sag._operation_store as operation_store_module
-    from zleap.sag.db import SAGOperation
+    import aimlab.sag._operation_store as operation_store_module
+    from aimlab.sag.db import SAGOperation
 
     engine = isolated_engine
     if engine._config.relational.provider != "postgres":
@@ -936,9 +936,9 @@ async def test_slow_vector_write_preserves_other_input_real_lease(isolated_engin
     """真实时间慢写超过 30 秒时，B 续租后仍能保存 checkpoint。"""
     from time import monotonic
 
-    from zleap.sag.db import SAGOperation
-    from zleap.sag.db.clock import database_utcnow
-    from zleap.sag.operations import OperationCheckpoint
+    from aimlab.sag.db import SAGOperation
+    from aimlab.sag.db.clock import database_utcnow
+    from aimlab.sag.operations import OperationCheckpoint
 
     engine = isolated_engine
     store = engine._operations()
@@ -1031,7 +1031,7 @@ async def test_delete_waits_for_physical_vector_write_and_removes_it(
     processing_env, monkeypatch, delete_range
 ):
     """独立续租不放松删除屏障，已进入存储的旧写入仍先结束再清除。"""
-    from zleap.sag.core.adapters.models import Filter, VectorQuery
+    from aimlab.sag.core.adapters.models import Filter, VectorQuery
 
     engine, _, _ = processing_env
     request = _processing_request(engine)
@@ -1200,7 +1200,7 @@ async def test_first_adoption_waits_for_legacy_relation_transaction(isolated_eng
 
 
 async def test_range_relation_delete_cannot_deadlock_new_admission(isolated_engine, monkeypatch):
-    from zleap.sag.exceptions import ResourceBusyError
+    from aimlab.sag.exceptions import ResourceBusyError
 
     engine = isolated_engine
     if engine._config.relational.provider != "postgres":
@@ -1266,8 +1266,8 @@ async def test_default_range_delete_orders_before_expired_lease_admission(
 
     from sqlalchemy import func
 
-    import zleap.sag._operation_store as operation_store_module
-    from zleap.sag.exceptions import ResourceBusyError
+    import aimlab.sag._operation_store as operation_store_module
+    from aimlab.sag.exceptions import ResourceBusyError
 
     engine = isolated_engine
     if engine._config.relational.provider != "postgres":

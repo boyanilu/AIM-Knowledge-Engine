@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from zleap.sag.exceptions import (
+from aimlab.sag.exceptions import (
     ConfigError,
     ErrorCode,
     LLMRateLimitError,
@@ -108,7 +108,7 @@ def test_wrap_normalizes_bare_exception() -> None:
 
 
 def test_missing_capability_error_is_sag_error() -> None:
-    from zleap.sag.core.adapters.capabilities import MissingCapabilityError
+    from aimlab.sag.core.adapters.capabilities import MissingCapabilityError
 
     err = MissingCapabilityError("x", capability="lexical_search", provider="pgvector")
     assert isinstance(err, SagError)
@@ -118,7 +118,7 @@ def test_missing_capability_error_is_sag_error() -> None:
 
 
 def test_extraction_validation_error_uses_the_unified_error_hierarchy() -> None:
-    from zleap.sag.modules.extract.schema import (
+    from aimlab.sag.modules.extract.schema import (
         ExtractionValidationError,
         ExtractionValidationIssue,
     )
@@ -144,7 +144,7 @@ def test_extraction_validation_error_uses_the_unified_error_hierarchy() -> None:
 def test_all_project_error_classes_derive_from_sag_error() -> None:
     """静态扫描项目定义的错误类，防止以后重新引入平行异常层级。"""
 
-    source_root = Path(__file__).resolve().parents[2] / "src" / "zleap" / "sag"
+    source_root = Path(__file__).resolve().parents[2] / "src" / "aimlab" / "sag"
     bases_by_name: dict[str, set[str]] = {}
     locations: dict[str, str] = {}
 
@@ -179,7 +179,7 @@ def test_all_project_error_classes_derive_from_sag_error() -> None:
 def test_public_modules_do_not_explicitly_raise_builtin_errors() -> None:
     """Public SAG code must classify authored failures with SagError subclasses."""
 
-    source_root = Path(__file__).resolve().parents[2] / "src" / "zleap" / "sag"
+    source_root = Path(__file__).resolve().parents[2] / "src" / "aimlab" / "sag"
     public_paths = [
         path for path in source_root.rglob("*.py") if "toolgood_words" not in path.parts
     ]
@@ -224,22 +224,22 @@ def test_public_modules_do_not_explicitly_raise_builtin_errors() -> None:
 @pytest.mark.parametrize(
     "module_name",
     [
-        "zleap.sag",
-        "zleap.sag.pipeline",
-        "zleap.sag.storage",
-        "zleap.sag.guard",
-        "zleap.sag.core.adapters",
-        "zleap.sag.core.ai",
-        "zleap.sag.models",
-        "zleap.sag.modules.extract",
-        "zleap.sag.modules.load",
-        "zleap.sag.modules.search",
+        "aimlab.sag",
+        "aimlab.sag.pipeline",
+        "aimlab.sag.storage",
+        "aimlab.sag.guard",
+        "aimlab.sag.core.adapters",
+        "aimlab.sag.core.ai",
+        "aimlab.sag.models",
+        "aimlab.sag.modules.extract",
+        "aimlab.sag.modules.load",
+        "aimlab.sag.modules.search",
     ],
 )
 def test_all_exported_pydantic_models_use_sag_validation_boundary(module_name: str) -> None:
     from pydantic import BaseModel
 
-    from zleap.sag.validation import SagBaseModel, SagBaseSettings
+    from aimlab.sag.validation import SagBaseModel, SagBaseSettings
 
     module = importlib.import_module(module_name)
     violations: list[str] = []
@@ -254,8 +254,8 @@ def test_all_exported_pydantic_models_use_sag_validation_boundary(module_name: s
 def test_extraction_schema_models_use_sag_validation_boundary() -> None:
     from pydantic import BaseModel
 
-    from zleap.sag.modules.extract import schema
-    from zleap.sag.validation import SagBaseModel
+    from aimlab.sag.modules.extract import schema
+    from aimlab.sag.validation import SagBaseModel
 
     violations = [
         name
@@ -271,8 +271,8 @@ def test_extraction_schema_models_use_sag_validation_boundary() -> None:
 def test_validation_errors_are_aggregated_and_redacted() -> None:
     from pydantic import field_validator
 
-    from zleap.sag.exceptions import ValidationError as SagValidationError
-    from zleap.sag.validation import SagBaseModel
+    from aimlab.sag.exceptions import ValidationError as SagValidationError
+    from aimlab.sag.validation import SagBaseModel
 
     secret = "sk-live-VALIDATION-SECRET"
 
@@ -298,7 +298,7 @@ def test_validation_errors_are_aggregated_and_redacted() -> None:
 def test_settings_source_errors_are_config_errors_and_redacted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from zleap.sag.validation import SagBaseSettings
+    from aimlab.sag.validation import SagBaseSettings
 
     secret = "sk-live-SETTINGS-SECRET"
 
@@ -315,7 +315,7 @@ def test_settings_source_errors_are_config_errors_and_redacted(
 
 
 def test_public_model_validation_is_always_a_sag_error() -> None:
-    from zleap.sag.pipeline import ChunkOptions, SearchRequest, SourceDescriptor
+    from aimlab.sag.pipeline import ChunkOptions, SearchRequest, SourceDescriptor
 
     invalid_constructors = (
         lambda: ChunkOptions(max_tokens=1),
@@ -331,7 +331,7 @@ def test_public_model_validation_is_always_a_sag_error() -> None:
 
 
 def test_public_model_classmethods_and_assignment_use_sag_error() -> None:
-    from zleap.sag.pipeline import ChunkOptions, SourceDescriptor
+    from aimlab.sag.pipeline import ChunkOptions, SourceDescriptor
 
     with pytest.raises(SagError) as invalid_payload:
         SourceDescriptor.model_validate({"source_type": "unknown"})
@@ -344,7 +344,7 @@ def test_public_model_classmethods_and_assignment_use_sag_error() -> None:
 
 
 async def test_async_public_boundary_normalizes_bare_errors() -> None:
-    from zleap.sag.engine import _normalize_errors
+    from aimlab.sag.engine import _normalize_errors
 
     @_normalize_errors("parse")
     async def fail() -> None:
@@ -359,7 +359,7 @@ async def test_async_public_boundary_normalizes_bare_errors() -> None:
 
 
 async def test_public_boundary_enriches_existing_sag_error_operation() -> None:
-    from zleap.sag.engine import _normalize_errors
+    from aimlab.sag.engine import _normalize_errors
 
     original = SagError("structured", code="sag.structured")
 
@@ -375,7 +375,7 @@ async def test_public_boundary_enriches_existing_sag_error_operation() -> None:
 
 
 def test_sync_public_boundary_normalizes_bare_errors() -> None:
-    from zleap.sag.engine import _normalize_sync_errors
+    from aimlab.sag.engine import _normalize_sync_errors
 
     @_normalize_sync_errors("resources")
     def fail() -> None:
@@ -390,7 +390,7 @@ def test_sync_public_boundary_normalizes_bare_errors() -> None:
 
 
 def test_pipeline_error_legacy_kwargs_routed_to_details() -> None:
-    from zleap.sag.pipeline.errors import PipelineError
+    from aimlab.sag.pipeline.errors import PipelineError
 
     err = PipelineError(
         "pipeline failed",
@@ -445,11 +445,11 @@ def test_legacy_subclass_code_not_clobbered_by_base_init() -> None:
     之前赋 self.code 会被覆盖为类级默认(如 "sag.extract"),导致
     _pipeline_adapters.py 的 article_summary_failed 判断永不命中。
     """
-    from zleap.sag.modules.extract.extractor import (
+    from aimlab.sag.modules.extract.extractor import (
         ArticleSummaryBatchError,
         ParentSummaryBatchError,
     )
-    from zleap.sag.modules.extract.processor import ExtractionRetryExhausted
+    from aimlab.sag.modules.extract.processor import ExtractionRetryExhausted
 
     assert ArticleSummaryBatchError(RuntimeError("boom")).code == "article_summary_failed"
 

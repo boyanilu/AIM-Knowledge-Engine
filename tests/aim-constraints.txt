@@ -1,4 +1,4 @@
-# AIM Knowledge Base 76ba32d, apps/api/uv.lock. Constrain SAG's runtime and
+# AIM Knowledge Base be64b05, apps/api/uv.lock. Constrain SAG's runtime and
 # postgres dependencies, plus the Arrow version used by the vector store.
 # Do not install the API's unrelated dependencies or pin engine-only test tools.
 aiohttp==3.14.3

@@ -1,8 +1,8 @@
-# zleap-sag API 参考（中文版）
+# aimlab-sag API 参考（中文版）
 
-> 发行名 `zleap-sag` · import `zleap.sag` · 需要 Python ≥ 3.11 · MIT
+> 发行名 `aimlab-sag` · import `aimlab.sag` · 需要 Python ≥ 3.11 · MIT
 
-这是 `zleap-sag` 的完整接口参考（中文版，与 [`api.md`](api.md) 英文版内容一致）。
+这是 `aimlab-sag` 的完整接口参考（中文版，与 [`api.md`](api.md) 英文版内容一致）。
 入门指南、配置概览与逐库部署见 [`README.md`](README.md)；可运行的端到端脚本见
 [`examples/`](examples/)。
 
@@ -11,12 +11,12 @@
 1. [概览](#1-概览)
 2. [快速开始](#2-快速开始)
 3. [DataEngine 方法参考](#3-dataengine-方法参考)
-4. [配置参考（zleap.sag.config）](#4-配置参考zleapsagconfig)
-5. [存储组合入口（zleap.sag.storage）](#5-存储组合入口zleapsagstorage)
-6. [五阶段选项（zleap.sag.pipeline.options）](#6-五阶段选项zleapsagpipelineoptions)
-7. [契约与返回对象（zleap.sag.pipeline.contracts）](#7-契约与返回对象zleapsagpipelinecontracts)
-8. [异常层次（zleap.sag.exceptions）](#8-异常层次zleapsagexceptions)
-9. [外部组件模式（zleap.sag.pipeline.ports）](#9-外部组件模式zleapsagpipelineports)
+4. [配置参考（aimlab.sag.config）](#4-配置参考aimlabsagconfig)
+5. [存储组合入口（aimlab.sag.storage）](#5-存储组合入口aimlabsagstorage)
+6. [五阶段选项（aimlab.sag.pipeline.options）](#6-五阶段选项aimlabsagpipelineoptions)
+7. [契约与返回对象（aimlab.sag.pipeline.contracts）](#7-契约与返回对象aimlabsagpipelinecontracts)
+8. [异常层次（aimlab.sag.exceptions）](#8-异常层次aimlabsagexceptions)
+9. [外部组件模式（aimlab.sag.pipeline.ports）](#9-外部组件模式aimlabsagpipelineports)
 10. [完整调用示例](#10-完整调用示例)
 
 ---
@@ -26,7 +26,7 @@
 ### 顶层导出
 
 ```python
-from zleap.sag import (
+from aimlab.sag import (
     DataEngine,
     EngineCapabilities,
     EngineConfig,
@@ -52,17 +52,17 @@ from zleap.sag import (
 
 | 模块 | 内容 |
 | --- | --- |
-| `zleap.sag.config` | 全部配置子模型（`LLMConfig` / `EmbeddingConfig` / 存储配置等） |
-| `zleap.sag.operations` | 持久处理/删除请求、操作身份、状态、checkpoint 和结果 |
-| `zleap.sag.queries` | 稳定分页搜索请求和结果合同 |
-| `zleap.sag.records` | 可移植的 source/chunk/evidence/outline/graph 读取合同 |
-| `zleap.sag.maintenance` | 有界清理和保留合同 |
-| `zleap.sag.status` | capabilities、schema 状态和健康合同 |
-| `zleap.sag.observability` | Engine operation/search observer 事件 |
-| `zleap.sag.pipeline` | 显式五阶段流水线的选项、契约与 stage（`SearchRequest` / `ChunkSetRef` / `EventSetRef` / `ExtractionOptions` 等） |
-| `zleap.sag.guard` | 内容审核协议、归一化判定、策略、配置与 provider 注册表 |
-| `zleap.sag.storage` | 存储组合入口（`build_storage` / `StorageResources`）与向量适配器类型 |
-| `zleap.sag.exceptions` | 异常层级（均继承 `SagError`） |
+| `aimlab.sag.config` | 全部配置子模型（`LLMConfig` / `EmbeddingConfig` / 存储配置等） |
+| `aimlab.sag.operations` | 持久处理/删除请求、操作身份、状态、checkpoint 和结果 |
+| `aimlab.sag.queries` | 稳定分页搜索请求和结果合同 |
+| `aimlab.sag.records` | 可移植的 source/chunk/evidence/outline/graph 读取合同 |
+| `aimlab.sag.maintenance` | 有界清理和保留合同 |
+| `aimlab.sag.status` | capabilities、schema 状态和健康合同 |
+| `aimlab.sag.observability` | Engine operation/search observer 事件 |
+| `aimlab.sag.pipeline` | 显式五阶段流水线的选项、契约与 stage（`SearchRequest` / `ChunkSetRef` / `EventSetRef` / `ExtractionOptions` 等） |
+| `aimlab.sag.guard` | 内容审核协议、归一化判定、策略、配置与 provider 注册表 |
+| `aimlab.sag.storage` | 存储组合入口（`build_storage` / `StorageResources`）与向量适配器类型 |
+| `aimlab.sag.exceptions` | 异常层级（均继承 `SagError`） |
 
 ### 五阶段流水线
 
@@ -104,9 +104,9 @@ process_source / delete_source / delete_data_source
 
 ```python
 import asyncio
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import LLMConfig, EmbeddingConfig
-from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import LLMConfig, EmbeddingConfig
+from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
 
 async def main():
@@ -201,9 +201,9 @@ async with engine:
 
 读取并归一化一个源，**不写任何存储**。`source` 为 `SourceInput` 联合类型下的任一变体：
 `TextSource` / `FileSource` / `ArticleSource` / `ConversationSource` / `RecordingSource` /
-`ExternalSource`（见 [契约与返回对象](#7-契约与返回对象zleapsagpipelinecontracts)）。
+`ExternalSource`（见 [契约与返回对象](#7-契约与返回对象aimlabsagpipelinecontracts)）。
 
-核心安装支持 Markdown、HTML 和纯文本。安装 `zleap-sag[tables]` 后，`.csv`、`.xlsx`
+核心安装支持 Markdown、HTML 和纯文本。安装 `aimlab-sag[tables]` 后，`.csv`、`.xlsx`
 会自动通过 MarkItDown 归一化为 Markdown；`ParsedDocument.metadata` 记录
 `original_format`、`normalized_format`、`converter` 和 `converter_version`。显式指定的
 非内建 `ParseOptions.converter` 仍通过注入的 `SourceReaderRegistry` 解析。转换不访问存储，
@@ -219,7 +219,7 @@ async with engine:
 `overlap` 不跨越表格边界；`heading_strict` 继续保持原来的标题块整体切分语义。
 
 ```python
-from zleap.sag.pipeline import ChunkOptions, TextSource, SourceDescriptor, SourceType
+from aimlab.sag.pipeline import ChunkOptions, TextSource, SourceDescriptor, SourceType
 
 parsed = await engine.parse(
     TextSource(text="...", descriptor=SourceDescriptor(source_type=SourceType.TEXT))
@@ -241,7 +241,7 @@ Parse + Chunk 的便捷封装，直接对已有文本切块。
 对**显式的**已持久化引用做 LLM 抽取 → 事件 + 实体。没有"最后一次 ingest"的隐式状态。
 `target` 可以是 `ingest()` 的返回值，也可以是 `PersistedChunkSelector`（按 `source_ids` /
 `chunk_ids` 选择已持久化块）。失败时抛出 `ExtractionBatchFailure`（见
-[异常](#8-异常层次zleapsagexceptions)）。
+[异常](#8-异常层次aimlabsagexceptions)）。
 
 #### `async load_events(event_ref: EventSetRef) -> tuple[EventDetail, ...]`
 
@@ -305,12 +305,12 @@ result = await engine.search(
 
 | 方法 | 公开合同 | 保证 |
 | --- | --- | --- |
-| `process_source(request)` | `zleap.sag.operations.ProcessSourceRequest` | fence、lease、checkpoint、generation 切换和精确重放 |
+| `process_source(request)` | `aimlab.sag.operations.ProcessSourceRequest` | fence、lease、checkpoint、generation 切换和精确重放 |
 | `get_operation_status(operation_id)` | `OperationResult \| None` | 响应不确定后读取持久的执行中/终态结果 |
 | `delete_source(request)` | `DeleteSourceRequest` | 先隐藏，再用同一 operation 可续跑地清理向量和关系 |
 | `delete_data_source(request)` | `DeleteDataSourceRequest` | namespace 全量隐藏和可续跑删除，同时保留 fence 账本 |
-| `search_page(query)` | `zleap.sag.queries.SearchPageRequest` | 签名 cursor、完整请求绑定、TTL、稳定快照和 revision 失效 |
-| `maintain(policy)` | `zleap.sag.maintenance.MaintenancePolicy` | 一次有界、可重复的清理和保留任务 |
+| `search_page(query)` | `aimlab.sag.queries.SearchPageRequest` | 签名 cursor、完整请求绑定、TTL、稳定快照和 revision 失效 |
+| `maintain(policy)` | `aimlab.sag.maintenance.MaintenancePolicy` | 一次有界、可重复的清理和保留任务 |
 
 `OperationContext` 由调用方提供稳定的 operation/idempotency ID、规范请求摘要、namespace fence
 scope/token、owner、lease 和可选 deadline。`process_source` 只接受带调用方 data-source/source ID 的
@@ -318,7 +318,7 @@ scope/token、owner、lease 和可选 deadline。`process_source` 只接受带�
 payload 重试。身份或内容变化会明确冲突，不会静默重做。
 
 可移植读取 API 为 `source_state`、`read_chunk`、`read_evidence`、`read_outline` 和 `read_graph`，其 DTO
-位于 `zleap.sag.records`。`capabilities`、`schema_status` 和 `health(deep=True)` 提供不泄漏 provider
+位于 `aimlab.sag.records`。`capabilities`、`schema_status` 和 `health(deep=True)` 提供不泄漏 provider
 对象的机器可读状态。用户、权限、Job 和原文仍由宿主管理；SAG 只拥有派生状态和 operation 账本。
 
 ### 3.6 高级方法
@@ -336,12 +336,12 @@ payload 重试。身份或内容变化会明确冲突，不会静默重做。
 #### 类方法：`from_components(*, config: EngineConfig, components: PipelineComponents) -> DataEngine`
 
 外部组件模式入口——由宿主提供 `IndexAdapter` / `ExtractAdapter` / `SearchAdapter` 等
-实现（见 [外部组件模式](#9-外部组件模式zleapsagpipelineports)）。需要
+实现（见 [外部组件模式](#9-外部组件模式aimlabsagpipelineports)）。需要
 `components.validate_contract` 非空。
 
 ---
 
-## 4. 配置参考（`zleap.sag.config`）
+## 4. 配置参考（`aimlab.sag.config`）
 
 所有配置子模型都是 pydantic `BaseModel`。`EngineConfig` 是唯一总配置；存储与 AI 配置
 以其字段的形式注入。
@@ -416,14 +416,14 @@ config = EngineConfig.from_env(env_file=".env")  # os.environ 优先于文件
 > 注意：`from_env()` 与参数注入是**二选一**，不会叠加。普通 `EngineConfig(...)` 从不
 > 读取环境变量。
 
-### 内容审核插件（`zleap.sag.guard`）
+### 内容审核插件（`aimlab.sag.guard`）
 
 guard 默认关闭。显式启用包内 ToolGood.Words provider：
 
 ```python
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.guard import GuardConfig, GuardPolicy
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.guard import GuardConfig, GuardPolicy
 
 config = EngineConfig(
     storage_mode="normal",
@@ -502,7 +502,7 @@ provider 边界是 `ContentGuard`：
 
 ```python
 from collections.abc import Sequence
-from zleap.sag.guard import (
+from aimlab.sag.guard import (
     GuardCapability,
     GuardLevel,
     GuardText,
@@ -546,14 +546,14 @@ config = EngineConfig(
 只有需要在宿主自己的配置层用字符串选择 provider 时才注册名字：
 
 ```python
-from zleap.sag import guard
+from aimlab.sag import guard
 
 guard.register("my_moderation", lambda cfg: MyModerationGuard(cfg.options))
 config = EngineConfig(..., guard=GuardConfig(provider="my_moderation"))
 ```
 
 注册必须早于 `DataEngine.start()`。外部 `PipelineComponents` 组合可调用
-`zleap.sag.guard.build()`；`DataEngine.from_components()` 不会自动包装宿主提供的搜索
+`aimlab.sag.guard.build()`；`DataEngine.from_components()` 不会自动包装宿主提供的搜索
 adapter。
 
 内置 ToolGood.Words provider 在 `DataEngine.start()` 期间加载词库。固定词库不按用户或
@@ -762,14 +762,14 @@ profile 默认 `30.0`）。
 
 ---
 
-## 5. 存储组合入口（`zleap.sag.storage`）
+## 5. 存储组合入口（`aimlab.sag.storage`）
 
 宿主应用可以在自己的组合根中**构建一次** `StorageResources`，显式管理关系库与向量库的
 生命周期（相同连接参数只代表物理单库，两侧 runtime/连接池仍独立）。
 
 ```python
-from zleap.sag import EngineConfig
-from zleap.sag.storage import build_storage, StorageResources
+from aimlab.sag import EngineConfig
+from aimlab.sag.storage import build_storage, StorageResources
 
 config = EngineConfig(storage_mode="normal", llm=..., embedding=...)
 resources: StorageResources = build_storage(config)  # 从 config 读取 relational/vector
@@ -803,7 +803,7 @@ await resources.aclose()  # 先关向量，再关关系
 
 ### 5.3 存储适配器接口（Protocol）
 
-适配器是 `typing.Protocol`（定义于 `zleap.sag.core.adapters`）；后端只要方法面匹配即
+适配器是 `typing.Protocol`（定义于 `aimlab.sag.core.adapters`）；后端只要方法面匹配即
 满足。
 
 `VectorStore`：
@@ -858,7 +858,7 @@ provider 无关的向量读写记录，供自研向量后端实现：
 
 ---
 
-## 6. 五阶段选项（`zleap.sag.pipeline.options`）
+## 6. 五阶段选项（`aimlab.sag.pipeline.options`）
 
 所有选项都是不可变 pydantic 模型（`frozen=True, extra="forbid"`）。以下只列字段；
 默认值与取值范围均标注。
@@ -911,7 +911,7 @@ class ExtractionOptions(BaseModel):
     limits: ExtractionLimits = ExtractionLimits()
     max_retries: int = 5  # 每个 chunk 最多验证-修复代数
     timezone: str = "Asia/Shanghai"
-    enable_article_summary: bool = False  # 需 pip install "zleap-sag[summary]"，仅 text/article
+    enable_article_summary: bool = False  # 需 aimlab-sag[summary]，仅 text/article
     enable_parent_summary: bool = False
     parent_summary_token_budget: int = 18_000
     related_events: RelatedEventContextOptions = RelatedEventContextOptions()
@@ -1134,7 +1134,7 @@ WARNING 日志，对应字段保持规范零值形态（`graph=None`、关联 tu
 
 ---
 
-## 7. 契约与返回对象（`zleap.sag.pipeline.contracts`）
+## 7. 契约与返回对象（`aimlab.sag.pipeline.contracts`）
 
 ### 源输入（`SourceInput` 判别联合）
 
@@ -1285,7 +1285,7 @@ chunk hit 的 `metadata` 同样规范：事项派生为 `{"event_ids": [...]}`�
 
 ---
 
-## 8. 异常层次（`zleap.sag.exceptions`）
+## 8. 异常层次（`aimlab.sag.exceptions`）
 
 统一捕获 `SagError` 即可覆盖全部引擎异常：
 
@@ -1323,13 +1323,13 @@ SagError
     └── PermissionError
 ```
 
-> `zleap.sag.pipeline.errors` 下另有 stage 级异常（`ParseError`、`ChunkingError`、
+> `aimlab.sag.pipeline.errors` 下另有 stage 级异常（`ParseError`、`ChunkingError`、
 > `IndexError`、`ExtractionError`、`ExtractionBatchFailure`（`.failures`）、`SearchError`、
 > `UnknownSearchStrategyError`、`MissingSearchCapabilityError` 等），全部继承 `SagError`
 > 或 `PipelineError`。边界处统一捕获 `SagError` 即可。
 
 ```python
-from zleap.sag.exceptions import SagError
+from aimlab.sag.exceptions import SagError
 
 try:
     result = await engine.search(request)
@@ -1339,14 +1339,14 @@ except SagError as exc:
 
 ---
 
-## 9. 外部组件模式（`zleap.sag.pipeline.ports`）
+## 9. 外部组件模式（`aimlab.sag.pipeline.ports`）
 
 默认 `DataEngine(config)` 使用内置适配器。宿主可用自己的组件实现替换部分 stage，通过
 `PipelineComponents` 组合：
 
 ```python
-from zleap.sag.pipeline import PipelineComponents
-from zleap.sag.engine import DataEngine
+from aimlab.sag.pipeline import PipelineComponents
+from aimlab.sag.engine import DataEngine
 
 components = PipelineComponents(
     index_adapter=my_index_adapter,  # IndexAdapter
@@ -1360,8 +1360,8 @@ components = PipelineComponents(
 engine = DataEngine.from_components(config=config, components=components)
 ```
 
-Port 协议（`typing.Protocol`，定义在 `zleap.sag.pipeline.ports`，**未**从
-`zleap.sag.pipeline` 顶层导出）：
+Port 协议（`typing.Protocol`，定义在 `aimlab.sag.pipeline.ports`，**未**从
+`aimlab.sag.pipeline` 顶层导出）：
 
 | 协议 | 方法签名 |
 | --- | --- |
@@ -1386,8 +1386,8 @@ Port 协议（`typing.Protocol`，定义在 `zleap.sag.pipeline.ports`，**未**
 
 ```python
 import asyncio
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
 
 async def main():
@@ -1410,8 +1410,8 @@ asyncio.run(main())
 ### 10.3 自定义实体类型
 
 ```python
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
 
 config = EngineConfig(
     storage_mode="normal",
@@ -1424,8 +1424,8 @@ config = EngineConfig(
 ### 10.4 生产后端（MySQL + Elasticsearch）
 
 ```python
-from zleap.sag import DataEngine
-from zleap.sag.config import (
+from aimlab.sag import DataEngine
+from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EmbeddingConfig,
     EngineConfig,
@@ -1455,7 +1455,7 @@ async with engine:
 ### 10.5 抽取选项与原子批
 
 ```python
-from zleap.sag.pipeline import ExtractionLimits, ExtractionOptions
+from aimlab.sag.pipeline import ExtractionLimits, ExtractionOptions
 
 event_ref = await engine.extract(
     chunk_ref,
@@ -1477,7 +1477,7 @@ print(event_ref.event_count, event_ref.entity_count)
 ### 10.6 搜索选项编排
 
 ```python
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     GraphSearchOptions,
     RankingOptions,
     SearchOptions,
@@ -1500,8 +1500,8 @@ if result.graph is not None:
 ### 10.7 异常处理
 
 ```python
-from zleap.sag.exceptions import SagError
-from zleap.sag.pipeline import SearchRequest
+from aimlab.sag.exceptions import SagError
+from aimlab.sag.pipeline import SearchRequest
 
 try:
     result = await engine.search(request)
@@ -1513,7 +1513,7 @@ except SagError as exc:
 
 ```python
 import json
-from zleap.sag.pipeline import SearchScope
+from aimlab.sag.pipeline import SearchScope
 
 # extract 阶段：写 manifest
 event_ref = await engine.extract(chunk_ref)

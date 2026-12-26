@@ -6,9 +6,9 @@ import io
 import pytest
 from PIL import Image
 
-from zleap.sag.modules.load.images.fetcher import ImageLoadError
-from zleap.sag.modules.load.images.preprocessor import preprocess_image
-from zleap.sag.modules.load.images.types import LoadedImage
+from aimlab.sag.modules.load.images.fetcher import ImageLoadError
+from aimlab.sag.modules.load.images.preprocessor import preprocess_image
+from aimlab.sag.modules.load.images.types import LoadedImage
 
 
 def _loaded(size: tuple[int, int]) -> LoadedImage:

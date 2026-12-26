@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from openpyxl import Workbook as OpenpyxlWorkbook
 
-from zleap.sag.pipeline import SourceReadError
-from zleap.sag.pipeline.spreadsheets import infer_table_structure, read_workbook
+from aimlab.sag.pipeline import SourceReadError
+from aimlab.sag.pipeline.spreadsheets import infer_table_structure, read_workbook
 
 
 def _write_xlsx(path: Path) -> None:

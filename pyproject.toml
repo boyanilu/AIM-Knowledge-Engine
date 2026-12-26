@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "zleap-sag"
+name = "aimlab-sag"
 dynamic = ["version"]
-description = "Local-first memory & knowledge engine for AI agents"
+description = "AIM Knowledge Engine — local-first SAG indexing and retrieval for AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -98,16 +98,16 @@ Upstream      = "https://github.com/Zleap-AI/zleap/tree/main/packages/sag"
 
 # ── 版本:单一来源 ─────────────────────────────────────────────
 [tool.hatch.version]
-path = "src/zleap/sag/__about__.py"
+path = "src/aimlab/sag/__about__.py"
 
 # ── 构建:src-layout 包选择 ────────────────────────────────────
-# packages 指向 src/zleap/sag,hatchling 会连同包内非 .py 资源(prompts/*.yaml、
+# packages 指向 src/aimlab/sag,hatchling 会连同包内非 .py 资源(prompts/*.yaml、
 # tokenizer/assets/*.json)一并打进 wheel；违禁词词库仍按下方资源合同显式包含。
 [tool.hatch.build.targets.wheel]
-packages = ["src/zleap"]
+packages = ["src/aimlab"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"src/zleap/sag/modules/guard/toolgood_words/BannedWords.txt" = "zleap/sag/modules/guard/toolgood_words/BannedWords.txt"
+"src/aimlab/sag/modules/guard/toolgood_words/BannedWords.txt" = "aimlab/sag/modules/guard/toolgood_words/BannedWords.txt"
 
 [tool.hatch.build.targets.sdist]
 exclude = [
@@ -120,7 +120,7 @@ exclude = [
 [tool.ruff]
 line-length = 100
 extend-exclude = [
-  "src/zleap/sag/modules/guard/toolgood_words/ToolGood.Words.*.py",
+  "src/aimlab/sag/modules/guard/toolgood_words/ToolGood.Words.*.py",
 ]
 
 [tool.ruff.lint]
@@ -134,14 +134,14 @@ ignore = ["E501"]
 python_version = "3.11"
 ignore_missing_imports = true
 follow_imports = "silent"          # 只对下面 files 严格,穿透到 vendored 核心时不报错
-# PEP 420 命名空间包:显式声明 src 为包基,避免 zleap.sag 被误当作 sag
+# PEP 420 命名空间包:显式声明 src 为包基,避免 aimlab.sag 被误当作 sag
 namespace_packages = true
 explicit_package_bases = true
 mypy_path = "src"
-files = ["src/zleap/sag", "scripts/check_install.py"]
+files = ["src/aimlab/sag", "scripts/check_install.py"]
 check_untyped_defs = true
 # ToolGood.Words 是带超大生成数据的第三方源码，作为不可修改的供应商边界处理。
-exclude = ['src/zleap/sag/modules/guard/toolgood_words/ToolGood\.Words\..*\.py']
+exclude = ['src/aimlab/sag/modules/guard/toolgood_words/ToolGood\.Words\..*\.py']
 
 # Recent NumPy wheels expose typing syntax newer than the package's minimum
 # Python target. NumPy is a checked dependency boundary, not part of SAG's public types.
@@ -157,5 +157,5 @@ testpaths = ["tests"]
 markers = ["integration: cross-process, storage, or live model tests"]
 
 [tool.coverage.run]
-source = ["zleap.sag"]
+source = ["aimlab.sag"]
 omit = ["*/tests/*"]

@@ -15,8 +15,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from zleap.sag import DataEngine
-from zleap.sag.config import (
+from aimlab.sag import DataEngine
+from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EngineConfig,
     OceanBaseConnectionConfig,
@@ -25,7 +25,7 @@ from zleap.sag.config import (
     PostgresConnectionConfig,
     RelationalConfig,
 )
-from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
 pytestmark = pytest.mark.integration
 

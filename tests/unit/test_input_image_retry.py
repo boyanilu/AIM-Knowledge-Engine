@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 from test_input_isolation import _image_analysis_response, _image_processing_request
 
-from zleap.sag import DataEngine
-from zleap.sag.modules.load.images.fetcher import ImageLoadError
+from aimlab.sag import DataEngine
+from aimlab.sag.modules.load.images.fetcher import ImageLoadError
 
 
 @pytest.mark.parametrize("failure_code", ["image_fetch_timeout", "image_fetch_failed"])

@@ -4,9 +4,9 @@ import asyncio
 
 import pytest
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
+from aimlab.sag.pipeline import (
     CancellationToken,
     ChunkSetRef,
     ChunkStep,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from zleap.sag.observability import (
+from aimlab.sag.observability import (
     EngineEvent,
     OperationEvent,
     SearchEvent,
@@ -51,6 +51,6 @@ async def test_async_engine_observer_is_awaited_for_both_event_families() -> Non
 
 
 def test_custom_search_strategy_is_collapsed_before_observation() -> None:
-    from zleap.sag.observability import SearchStrategyMetric
+    from aimlab.sag.observability import SearchStrategyMetric
 
     assert SearchStrategyMetric.from_strategy("tenant-defined-strategy") == "custom"

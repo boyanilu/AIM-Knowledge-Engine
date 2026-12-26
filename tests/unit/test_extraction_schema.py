@@ -5,8 +5,8 @@ import json
 import jsonschema
 import pytest
 
-from zleap.sag.exceptions import InvalidInputError, SagError
-from zleap.sag.modules.extract.schema import (
+from aimlab.sag.exceptions import InvalidInputError, SagError
+from aimlab.sag.modules.extract.schema import (
     ExtractionValidationError,
     extraction_response_schema,
     response_to_dict,
@@ -49,7 +49,7 @@ def _validate(payload: dict, **overrides):
 
 
 def test_direct_extraction_model_validation_uses_sag_error_boundary() -> None:
-    from zleap.sag.modules.extract.schema import ExtractionResponse
+    from aimlab.sag.modules.extract.schema import ExtractionResponse
 
     with pytest.raises(SagError) as caught:
         ExtractionResponse(type="response", data={"items": [{"title": "secret-token"}]})
@@ -446,7 +446,7 @@ def test_minimal_contract_still_forbids_reason_and_references() -> None:
 def test_drop_event_isolates_schema_and_semantic_failures(mode, bad_first, bad_fields):
     from copy import deepcopy
 
-    from zleap.sag.modules.extract.schema import ExtractionValidationReport
+    from aimlab.sag.modules.extract.schema import ExtractionValidationReport
 
     fields = {"reason": "reason", "references": [2]} if mode == "rich" else {}
     good = _event(title="survivor", **fields)
@@ -498,7 +498,7 @@ def test_drop_filters_entities_before_truncation_and_honors_zero_minimum():
 
 
 def test_drop_nested_nodes_promotes_children_without_losing_siblings():
-    from zleap.sag.modules.extract.schema import ExtractionValidationReport
+    from aimlab.sag.modules.extract.schema import ExtractionValidationReport
 
     report = ExtractionValidationReport()
     result = _validate(
@@ -542,7 +542,7 @@ def test_drop_depth_uses_original_tree_and_model_invalid_parent_promotes():
 
 
 def test_drop_all_bad_is_distinguishable_from_empty_and_samples_are_bounded():
-    from zleap.sag.modules.extract.schema import ExtractionValidationReport
+    from aimlab.sag.modules.extract.schema import ExtractionValidationReport
 
     for items, seen in [([], 0), ([_event(content="")] * 25, 25), ([None, 123], 2)]:
         report = ExtractionValidationReport()

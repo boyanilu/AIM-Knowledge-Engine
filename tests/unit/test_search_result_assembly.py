@@ -15,16 +15,16 @@ from typing import Any
 
 import pytest
 
-from zleap.sag.modules.search.assembly import ResultHydrator, SearchResultBuilder
-from zleap.sag.modules.search.catalog import builtin_executor_specs
-from zleap.sag.modules.search.orchestrator import SearchOrchestrator
-from zleap.sag.modules.search.planning import SearchPlanResolver
-from zleap.sag.modules.search.registry import (
+from aimlab.sag.modules.search.assembly import ResultHydrator, SearchResultBuilder
+from aimlab.sag.modules.search.catalog import builtin_executor_specs
+from aimlab.sag.modules.search.orchestrator import SearchOrchestrator
+from aimlab.sag.modules.search.planning import SearchPlanResolver
+from aimlab.sag.modules.search.registry import (
     SearchExecutorRegistry,
     SearchExecutorSpec,
     SearchProfileRegistry,
 )
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     SearchHit,
     SearchOptions,
     SearchOutputOptions,
@@ -396,7 +396,7 @@ async def test_unsupported_refs_option_is_ignored_with_warning(
         )
     )
     orchestrator = SearchOrchestrator(profiles=profiles, executors=executors)
-    with caplog.at_level("WARNING", logger="zleap.sag.search.registry"):
+    with caplog.at_level("WARNING", logger="aimlab.sag.search.registry"):
         result = await orchestrator.search(
             SearchRequest(
                 query="q",

@@ -44,8 +44,8 @@ import sys
 import time
 from pathlib import Path
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.pipeline import (
     GraphSearchOptions,
     RankingOptions,
     SearchOptions,
@@ -55,7 +55,7 @@ from zleap.sag.pipeline import (
     SearchScope,
 )
 
-# 默认日志系统不挂 zleap.sag.* 子树（utils/logger.py 只配 pipeline logger），
+# 默认日志系统不挂 aimlab.sag.* 子树（utils/logger.py 只配 pipeline logger），
 # 这里给 root 加 INFO handler，让 production.py 的 [PRODUCTION] 日志能露出。
 logging.basicConfig(
     level=logging.INFO,

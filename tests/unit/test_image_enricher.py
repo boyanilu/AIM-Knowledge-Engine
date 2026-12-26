@@ -9,12 +9,12 @@ from typing import Any
 
 from PIL import Image
 
-from zleap.sag.config import ImageProcessingConfig
-from zleap.sag.core.ai.models import LLMRole
-from zleap.sag.modules.load.images.analyzer import BuiltinImageEnricher
-from zleap.sag.modules.load.images.fetcher import ImageLoadError
-from zleap.sag.modules.load.images.types import LoadedImage
-from zleap.sag.pipeline import CancellationToken, ParsedBlock
+from aimlab.sag.config import ImageProcessingConfig
+from aimlab.sag.core.ai.models import LLMRole
+from aimlab.sag.modules.load.images.analyzer import BuiltinImageEnricher
+from aimlab.sag.modules.load.images.fetcher import ImageLoadError
+from aimlab.sag.modules.load.images.types import LoadedImage
+from aimlab.sag.pipeline import CancellationToken, ParsedBlock
 
 
 def _loaded(
@@ -264,7 +264,7 @@ async def test_failure_logs_do_not_expose_signed_url_or_image_payload(
     fetcher = _Fetcher(error=ImageLoadError("no", stage="parse", code="image_download_failed"))
     enricher = _enricher(_VLM(), fetcher)
 
-    with caplog.at_level(logging.WARNING, logger="zleap.sag.load.images"):
+    with caplog.at_level(logging.WARNING, logger="aimlab.sag.load.images"):
         (block,) = await enricher.enrich_many(
             (_block(f"https://example.com/x.png?token={secret}"),),
             source_path=None,
@@ -278,7 +278,7 @@ async def test_failure_logs_do_not_expose_signed_url_or_image_payload(
 
 def test_image_prompt_retains_legacy_business_requirements() -> None:
     prompt = (
-        Path(__file__).parents[2] / "src" / "zleap" / "sag" / "prompts" / "image_analysis.yaml"
+        Path(__file__).parents[2] / "src" / "aimlab" / "sag" / "prompts" / "image_analysis.yaml"
     ).read_text(encoding="utf-8")
     for phrase in ("物体识别", "场景理解", "OCR提取", "逻辑推理", "除OCR内容外"):
         assert phrase in prompt

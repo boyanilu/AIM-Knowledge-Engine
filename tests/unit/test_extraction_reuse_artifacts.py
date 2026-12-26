@@ -3,21 +3,21 @@ from types import SimpleNamespace
 
 import pytest
 
-from zleap.sag._reuse_artifacts import decode_artifact
-from zleap.sag._source_reuse import extraction_fingerprint
-from zleap.sag.core.adapters.models import ModelReuseIdentity
-from zleap.sag.modules.extract import parser
-from zleap.sag.modules.extract.artifacts import PreparedExtractionInput
-from zleap.sag.operations import SourceImageIdentity
+from aimlab.sag._reuse_artifacts import decode_artifact
+from aimlab.sag._source_reuse import extraction_fingerprint
+from aimlab.sag.core.adapters.models import ModelReuseIdentity
+from aimlab.sag.modules.extract import parser
+from aimlab.sag.modules.extract.artifacts import PreparedExtractionInput
+from aimlab.sag.operations import SourceImageIdentity
 
 
 def test_canonical_pass_rebinds_recovery_halves_and_removes_reason():
     assert hasattr(parser.ResultParser, "bind_artifact"), "missing canonical binder"
-    from zleap.sag.modules.extract.artifacts import (
+    from aimlab.sag.modules.extract.artifacts import (
         CanonicalExtractionOutput,
         ExtractionPassArtifact,
     )
-    from zleap.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
+    from aimlab.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
 
     output = CanonicalExtractionOutput.from_validated(
         {

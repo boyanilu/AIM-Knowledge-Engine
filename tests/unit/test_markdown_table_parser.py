@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from zleap.sag.modules.load.chunking import BlockType, MarkdownBlockParser, MarkdownInputNormalizer
+from aimlab.sag.modules.load.chunking import BlockType, MarkdownBlockParser, MarkdownInputNormalizer
 
 
 def _parse(content: str):

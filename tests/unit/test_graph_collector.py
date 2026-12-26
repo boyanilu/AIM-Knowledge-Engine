@@ -5,8 +5,8 @@ from typing import Any
 
 import pytest
 
-from zleap.sag.modules.search.graph import GraphCollector, GraphOutput
-from zleap.sag.modules.search.tracker import Tracker
+from aimlab.sag.modules.search.graph import GraphCollector, GraphOutput
+from aimlab.sag.modules.search.tracker import Tracker
 
 
 class _FakeEntities:
@@ -310,7 +310,7 @@ def test_chunk_build_without_final_chunk_ids_raises() -> None:
     collector = GraphCollector(enabled=True, entities=_FakeEntities(), events=_FakeEvents())
     collector.record_query("Who funded Acme?", scope_fingerprint="scope")
     # 漏传 final_chunk_ids（None，区别于空列表 []）是调用方契约违例，直接报错而非静默空图。
-    from zleap.sag.exceptions import InvalidInputError
+    from aimlab.sag.exceptions import InvalidInputError
 
     with pytest.raises(InvalidInputError):
         asyncio.run(

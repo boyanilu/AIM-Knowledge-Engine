@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from zleap.sag.exceptions import ValidationError
-from zleap.sag.pipeline import (
+from aimlab.sag.exceptions import ValidationError
+from aimlab.sag.pipeline import (
     ExtractionExecutionOptions,
     ExtractionLimits,
     ExtractionOptions,

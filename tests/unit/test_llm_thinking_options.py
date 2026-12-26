@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from zleap.sag.core.ai.litellm_client import LiteLLMClient
-from zleap.sag.core.ai.llm import OpenAIClient
-from zleap.sag.core.ai.models import LLMMessage, LLMProvider, LLMRole, ModelConfig
-from zleap.sag.core.ai.request_options import chat_completion_request_options
+from aimlab.sag.core.ai.litellm_client import LiteLLMClient
+from aimlab.sag.core.ai.llm import OpenAIClient
+from aimlab.sag.core.ai.models import LLMMessage, LLMProvider, LLMRole, ModelConfig
+from aimlab.sag.core.ai.request_options import chat_completion_request_options
 
 
 def _config(*, model: str, enable_think: bool) -> ModelConfig:

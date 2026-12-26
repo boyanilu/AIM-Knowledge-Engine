@@ -16,11 +16,11 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from zleap.sag import DataEngine
-from zleap.sag.config import EngineConfig
-from zleap.sag.db import SourceEvent
-from zleap.sag.operations import OperationContext, ProcessSourceRequest
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine
+from aimlab.sag.config import EngineConfig
+from aimlab.sag.db import SourceEvent
+from aimlab.sag.operations import OperationContext, ProcessSourceRequest
+from aimlab.sag.pipeline import (
     CancellationToken,
     ChunkOptions,
     ExtractionOptions,

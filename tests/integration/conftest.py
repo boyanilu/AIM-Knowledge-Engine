@@ -40,7 +40,7 @@ def pytest_collection_modifyitems(config, items) -> None:
 
 @pytest.fixture(scope="session")
 def llm_config():
-    from zleap.sag.config import LLMConfig
+    from aimlab.sag.config import LLMConfig
 
     return LLMConfig(
         api_key=os.environ["OPENAI_API_KEY"],
@@ -51,7 +51,7 @@ def llm_config():
 
 @pytest.fixture(scope="session")
 def embedding_config():
-    from zleap.sag.config import EmbeddingConfig
+    from aimlab.sag.config import EmbeddingConfig
 
     return EmbeddingConfig(
         model=os.environ["EMBEDDING_MODEL"],

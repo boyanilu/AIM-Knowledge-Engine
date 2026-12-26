@@ -7,13 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from zleap.sag.config import EmbeddingConfig, EngineConfig, LLMConfig, VLMConfig
-from zleap.sag.core import resources
-from zleap.sag.core.adapters import defaults, registry
-from zleap.sag.core.ai.image_messages import image_part_from_file, user_message_with_images
-from zleap.sag.core.ai.llm import OpenAIClient, _preview
-from zleap.sag.core.ai.models import LLMMessage, LLMRole
-from zleap.sag.exceptions import ConfigError, ValidationError
+from aimlab.sag.config import EmbeddingConfig, EngineConfig, LLMConfig, VLMConfig
+from aimlab.sag.core import resources
+from aimlab.sag.core.adapters import defaults, registry
+from aimlab.sag.core.ai.image_messages import image_part_from_file, user_message_with_images
+from aimlab.sag.core.ai.llm import OpenAIClient, _preview
+from aimlab.sag.core.ai.models import LLMMessage, LLMRole
+from aimlab.sag.exceptions import ConfigError, ValidationError
 
 # 1x1 透明 PNG
 _PNG = base64.b64decode(

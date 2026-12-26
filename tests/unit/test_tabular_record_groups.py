@@ -5,7 +5,7 @@ from pathlib import Path
 
 from openpyxl import Workbook
 
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     ChunkOptions,
     ChunkStage,
     DocumentSource,

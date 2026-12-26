@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from zleap.sag.exceptions import PromptError
-from zleap.sag.modules.extract.prompts import (
+from aimlab.sag.exceptions import PromptError
+from aimlab.sag.modules.extract.prompts import (
     ExtractionPromptComposer,
     ExtractionPromptRegistry,
     ExtractionPromptRole,
@@ -15,13 +15,13 @@ from zleap.sag.modules.extract.prompts import (
     prompt_role_for_source_type,
     select_mode_blocks,
 )
-from zleap.sag.modules.extract.schema import (
+from aimlab.sag.modules.extract.schema import (
     ExtractionValidationError,
     ExtractionValidationIssue,
     validate_extraction_response,
 )
 
-PROMPTS_DIR = Path(__file__).parents[2] / "src" / "zleap" / "sag" / "prompts"
+PROMPTS_DIR = Path(__file__).parents[2] / "src" / "aimlab" / "sag" / "prompts"
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])

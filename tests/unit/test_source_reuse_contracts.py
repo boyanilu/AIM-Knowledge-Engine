@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from zleap.sag import operations
-from zleap.sag._operation_store import _payload_digest, _semantic_payload
-from zleap.sag.exceptions import ValidationError
+from aimlab.sag import operations
+from aimlab.sag._operation_store import _payload_digest, _semantic_payload
+from aimlab.sag.exceptions import ValidationError
 
 
 def test_public_reuse_contract_and_legacy_bytes():

@@ -3,12 +3,12 @@
 同一条 ingest → extract → search 管线,靠环境变量 ``SAG_BACKEND`` 选后端;切换只改配置,
 业务代码不变。三种可选:
 
-    mysql_es    MySQL(关系)+ Elasticsearch(向量/全文)   pip install "zleap-sag[mysql,es]"
-    postgres    单个 PostgreSQL(关系 + pgvector 向量)      pip install "zleap-sag[postgres]"
-    oceanbase   单个 OceanBase(SQL + 向量,V4.3.3+)         pip install "zleap-sag[mysql]"
+    mysql_es    MySQL(关系)+ Elasticsearch(向量/全文)   python -m pip install ".[mysql,es]"
+    postgres    单个 PostgreSQL(关系 + pgvector 向量)      python -m pip install ".[postgres]"
+    oceanbase   单个 OceanBase(SQL + 向量,V4.3.3+)         python -m pip install ".[mysql]"
 
 准备:
-    make up                                   # 仓库根,起 mysql/es/pgvector/oceanbase
+    # 在仓库根目录安装上方对应的 extra，并准备好相应的数据库服务。
     export OPENAI_API_KEY=sk-... LLM_MODEL=... EMBEDDING_MODEL=...   # 见 01_quickstart
     SAG_BACKEND=mysql_es python examples/02_production_backends.py
 
@@ -21,8 +21,8 @@ import asyncio
 import os
 from pathlib import Path
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EmbeddingConfig,
     LLMConfig,
@@ -32,7 +32,7 @@ from zleap.sag.config import (
     PostgresConnectionConfig,
     RelationalConfig,
 )
-from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
 SAMPLE = str(Path(__file__).parent / "sample_article.md")
 BACKEND = os.environ.get("SAG_BACKEND", "mysql_es")

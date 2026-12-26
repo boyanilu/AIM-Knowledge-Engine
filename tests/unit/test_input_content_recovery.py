@@ -15,9 +15,9 @@ from test_input_isolation import (
     _processing_request,
 )
 
-from zleap.sag import DataEngine
-from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-from zleap.sag.pipeline import DocumentSource, FileSource
+from aimlab.sag import DataEngine
+from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+from aimlab.sag.pipeline import DocumentSource, FileSource
 
 
 def _pause_after_parse(monkeypatch, engine):

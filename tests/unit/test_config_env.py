@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from zleap.sag.config import (
+from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EmbeddingConfig,
     EngineConfig,
@@ -19,7 +19,7 @@ from zleap.sag.config import (
     RelationalConfig,
     RerankConfig,
 )
-from zleap.sag.exceptions import ConfigError, ValidationError
+from aimlab.sag.exceptions import ConfigError, ValidationError
 
 
 @pytest.mark.parametrize(
@@ -621,7 +621,7 @@ def test_from_env_structured_output_mode_defaults_to_json_schema(clean_env) -> N
 
 
 async def test_factory_uses_explicit_structured_output_mode() -> None:
-    from zleap.sag.core.ai.factory import create_llm_client
+    from aimlab.sag.core.ai.factory import create_llm_client
 
     client = await create_llm_client(
         model_config={

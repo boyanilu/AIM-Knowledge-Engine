@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from zleap.sag.modules.load.chunking import (
+from aimlab.sag.modules.load.chunking import (
     BlockType,
     InputDocument,
     MarkdownArticleSectionBuilder,
@@ -12,8 +12,8 @@ from zleap.sag.modules.load.chunking import (
     MarkdownTableChunker,
     StructuredBlock,
 )
-from zleap.sag.modules.load.chunking.tokenizer import TokenizerTokenEstimator
-from zleap.sag.pipeline.parse import _HTMLToMarkdown
+from aimlab.sag.modules.load.chunking.tokenizer import TokenizerTokenEstimator
+from aimlab.sag.pipeline.parse import _HTMLToMarkdown
 
 
 def _to_markdown(html: str) -> str:
