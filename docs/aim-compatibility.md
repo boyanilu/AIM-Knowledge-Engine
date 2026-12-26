@@ -11,7 +11,7 @@
 zleap-sag = { git = "https://github.com/boyanilu/AIM-Knowledge-Engine.git", rev = "95c186cb9db24681f2f5228a3ba6ff3a88fd97c0" }
 ```
 
-在副本的 `apps/api` 下执行以下命令。第一次同步会更新副本中的锁文件。私有仓库需要本机 Git 凭据具备读取权限。
+在副本的 `apps/api` 下执行以下命令。第一次同步会更新副本中的锁文件。引擎仓库已公开，接入时应固定到经过验证的完整提交哈希。
 
 ```sh
 uv sync --python 3.12 --extra dev --extra postgres

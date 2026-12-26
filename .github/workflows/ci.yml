@@ -2,18 +2,46 @@ name: CI
 
 on:
   push:
+    branches: [main, dev]
   pull_request:
+    # A PR can be retargeted without changing its commits.
+    types: [opened, reopened, synchronize, edited]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  routing:
+    name: PR routing
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Check the target branch and release source
+        shell: bash
+        env:
+          HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+        run: |
+          if [[ "$GITHUB_BASE_REF" == "dev" ]]; then
+            exit 0
+          fi
+          if [[ "$GITHUB_BASE_REF" == "main" && "$GITHUB_HEAD_REF" == "dev" &&
+                -n "$HEAD_REPOSITORY_ID" && "$HEAD_REPOSITORY_ID" == "$GITHUB_REPOSITORY_ID" ]]; then
+            exit 0
+          fi
+          echo "::error::Open changes against dev. Only this repository's dev branch can target main."
+          exit 1
+
   test:
+    needs: routing
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.routing.result == 'success') }}
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
