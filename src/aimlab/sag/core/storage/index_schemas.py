@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias, TypeGuard
 
 from aimlab.sag.exceptions import InvalidInputError
 
@@ -11,6 +11,17 @@ StorageMode = Literal["normal", "lite"]
 LITE_SOURCE_CHUNK_VECTOR_DIMENSIONS = 1024
 LITE_EVENT_ENTITY_VECTOR_DIMENSIONS = 128
 LITE_RELATION_VECTOR_INDEXES = frozenset({"entity_vectors", "event_entity_vectors"})
+
+VectorValue: TypeAlias = list[int | float] | tuple[int | float, ...]
+
+
+def is_vector(value: object, *, declared: bool = False) -> TypeGuard[VectorValue]:
+    """Use the length heuristic only for fields without a declared embedding type."""
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) > (0 if declared else 8)
+        and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value)
+    )
 
 
 @dataclass(frozen=True)

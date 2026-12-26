@@ -14,11 +14,13 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from typing import Any, TypeAlias, TypeGuard
+from typing import Any
 
 from sqlalchemy import bindparam, text
 
 from aimlab.sag._safe_error import safe_error_type
+from aimlab.sag.core.storage.index_schemas import VectorValue
+from aimlab.sag.core.storage.index_schemas import is_vector as _is_vector
 from aimlab.sag.exceptions import ConfigError, StorageModeError
 from aimlab.sag.utils import get_logger
 
@@ -41,23 +43,12 @@ def _table_ident(index: str) -> str:
     return _ident(index)
 
 
-VectorValue: TypeAlias = list[int | float] | tuple[int | float, ...]
-
-
-def _is_vector(value: object) -> TypeGuard[VectorValue]:
-    return (
-        isinstance(value, (list, tuple))
-        and len(value) > 8
-        and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value)
-    )
-
-
 def _vec_literal(vec: VectorValue) -> str:
     return "[" + ",".join(repr(float(x)) for x in vec) + "]"
 
 
-def _col_type(value: Any) -> str:
-    if _is_vector(value):
+def _col_type(value: Any, *, declared: bool = False) -> str:
+    if _is_vector(value, declared=declared):
         return f"vector({len(value)})"
     if isinstance(value, bool):
         return "boolean"
@@ -148,7 +139,8 @@ class PgVectorStore:
 
         actual = {str(name): str(type_name).lower() for name, type_name in rows}
         vector_dimensions: set[int] = set()
-        for field in INDEX_SCHEMAS[index].vector_fields:
+        vector_fields = INDEX_SCHEMAS[index].vector_fields
+        for field in vector_fields:
             type_name = actual.get(field, "")
             match = re.fullmatch(r"vector\((\d+)\)", type_name)
             if match:
@@ -161,7 +153,10 @@ class PgVectorStore:
         expected_document = declared_schema_document(index, dimensions)
         expected = {"id": "text"}
         expected.update(
-            {_ident(field): _col_type(value).lower() for field, value in expected_document.items()}
+            {
+                _ident(field): _col_type(value, declared=field in vector_fields).lower()
+                for field, value in expected_document.items()
+            }
         )
         diffs: list[str] = []
         for field, expected_type in expected.items():
@@ -173,7 +168,7 @@ class PgVectorStore:
         # 存量表可能保留旧列（如已下线的 is_delete）；合同只约束当前声明字段，不拒绝列超集。
 
         index_defs = "\n".join(str(row[0]).lower() for row in index_rows)
-        for field in INDEX_SCHEMAS[index].vector_fields:
+        for field in vector_fields:
             has_hnsw = any(
                 " using hnsw " in definition
                 and "vector_cosine_ops" in definition
@@ -218,12 +213,14 @@ class PgVectorStore:
         if index in INDEX_SCHEMAS and index not in MODE_INDEX_NAMES[mode]:
             raise StorageError(f"storage_mode={mode} 禁止访问向量表 {index}")
         schema_document = document
+        vector_fields: tuple[str, ...] = ()
         if index in INDEX_SCHEMAS:
+            vector_fields = INDEX_SCHEMAS[index].vector_fields
             dimensions = next(
                 (
                     len(value)
-                    for field in INDEX_SCHEMAS[index].vector_fields
-                    if _is_vector(value := document.get(field))
+                    for field in vector_fields
+                    if _is_vector(value := document.get(field), declared=True)
                 ),
                 self._embedding_dimensions,
             )
@@ -266,12 +263,12 @@ class PgVectorStore:
                     raise StorageSchemaMismatchError(
                         f"pgvector 表 {table} 已存在但缺少字段 {col}；包不会执行 ALTER"
                     )
+                declared = field in vector_fields
+                sql_type = _col_type(value, declared=declared)
                 await conn.execute(
-                    text(
-                        f'ALTER TABLE "{table}" ADD COLUMN IF NOT EXISTS "{col}" {_col_type(value)}'
-                    )
+                    text(f'ALTER TABLE "{table}" ADD COLUMN IF NOT EXISTS "{col}" {sql_type}')
                 )
-                if _is_vector(value) and len(value) <= _HNSW_MAX_DIMENSIONS:
+                if _is_vector(value, declared=declared) and len(value) <= _HNSW_MAX_DIMENSIONS:
                     await conn.execute(
                         text(
                             f'CREATE INDEX IF NOT EXISTS "{table}_{col}_hnsw" ON "{table}" '
@@ -325,10 +322,13 @@ class PgVectorStore:
         return n
 
     async def _write(self, index: str, rows: list[tuple[str, dict[str, Any]]]) -> None:
+        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
+
         if not rows:
             return
         await self._ensure_table(index, rows[0][1])
         table = _table_ident(index)
+        vector_fields = INDEX_SCHEMAS[index].vector_fields if index in INDEX_SCHEMAS else ()
         import json
 
         async with self._engine().begin() as conn:
@@ -341,7 +341,7 @@ class PgVectorStore:
                         continue
                     col = _ident(field)
                     cols.append(f'"{col}"')
-                    if _is_vector(value):
+                    if _is_vector(value, declared=field in vector_fields):
                         placeholders.append(f"(:{col})::vector")
                         params[col] = _vec_literal(value)
                     elif isinstance(value, (list, dict)):

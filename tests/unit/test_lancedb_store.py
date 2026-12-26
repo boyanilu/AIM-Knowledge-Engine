@@ -36,6 +36,24 @@ def store(tmp_path) -> LanceDBStore:
     return LanceDBStore(str(tmp_path / "lancedb"))
 
 
+@pytest.mark.parametrize("dimensions", [1, 8])
+async def test_short_declared_embeddings_survive_reopen(tmp_path, store, dimensions):
+    vector = [1.0] * dimensions
+    index = "entity_vectors"
+    await store.create_declared_table(index, dimensions)
+    await store.index_document(index, {"vector": vector}, "match")
+    await store.close()
+
+    reopened = LanceDBStore(str(tmp_path / "lancedb"))
+    try:
+        await reopened.validate_declared_table(index, dimensions)
+        hits = await reopened.vector_search(index, "vector", vector)
+        assert [hit["id"] for hit in hits] == ["match"]
+        assert hits[0]["_score"] == pytest.approx(1.0)
+    finally:
+        await reopened.close()
+
+
 @pytest.fixture
 def vector_store(store: LanceDBStore):
     """Use the public VectorStore adapter at repository boundaries."""

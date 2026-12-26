@@ -19,7 +19,7 @@ import json
 import re
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
-from typing import Any, TypeAlias, TypeGuard
+from typing import Any
 
 # 顶层导入(而非惰性):lancedb + pyarrow 的原生库首次冷加载可达数秒,放在模块导入期完成,
 # 避免落入 start() 健康检查 ping 的超时窗口内(冷装机首启曾因此误判连接失败)。
@@ -28,6 +28,7 @@ from lancedb.query import ColumnOrdering
 
 from aimlab.sag._safe_error import safe_error_type
 from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS, cosine_distance_to_score
+from aimlab.sag.core.storage.index_schemas import is_vector as _is_vector
 from aimlab.sag.exceptions import StateError, StorageModeError
 from aimlab.sag.utils import get_logger
 
@@ -35,8 +36,6 @@ logger = get_logger("storage.lancedb")
 
 _IDENT = re.compile(r"[^a-zA-Z0-9_]")
 
-# 未在 INDEX_SCHEMAS 声明的索引/字段,向量列的判定启发(与 pgvector 一致)
-_MIN_VECTOR_LEN = 8
 # 批量 get 的单次 IN 列表上限:再大会让 SQL 谓词本身成为瓶颈
 _GET_MANY_CHUNK = 1000
 # 保留期必须显式固定，不能依赖 LanceDB 未来版本可能变化的默认值。
@@ -53,17 +52,6 @@ def _is_stale_snapshot_error(error: Exception) -> bool:
 def _ident(name: str) -> str:
     """把索引/字段名规整为安全标识符。"""
     return _IDENT.sub("_", name)
-
-
-VectorValue: TypeAlias = list[int | float] | tuple[int | float, ...]
-
-
-def _is_vector(value: object) -> TypeGuard[VectorValue]:
-    return (
-        isinstance(value, (list, tuple))
-        and len(value) > _MIN_VECTOR_LEN
-        and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value)
-    )
 
 
 def _sql_str(value: Any) -> str:
@@ -254,7 +242,7 @@ class LanceDBStore:
                 for document in batch:
                     for name in decl.vector_fields:
                         value = document.get(name)
-                        if _is_vector(value):
+                        if _is_vector(value, declared=True):
                             dimensions = len(value)
                             break
                     if dimensions is not None:
@@ -286,12 +274,12 @@ class LanceDBStore:
         def _vector_dim(name: str) -> int:
             for doc in batch:
                 v = doc.get(name)
-                if _is_vector(v):
+                if _is_vector(v, declared=True):
                     return len(v)
             # 该向量列在首批中缺失:借同批其它向量列的维度(同一 embedding 模型)
             for doc in batch:
-                for v in doc.values():
-                    if _is_vector(v):
+                for field, v in doc.items():
+                    if _is_vector(v, declared=decl is not None and field in decl.vector_fields):
                         return len(v)
             return self._embedding_dimensions or 1024
 
@@ -356,7 +344,7 @@ class LanceDBStore:
             if value is None:
                 row[name] = None
             elif pa.types.is_fixed_size_list(ftype):
-                row[name] = [float(x) for x in value] if _is_vector(value) else None
+                row[name] = [float(x) for x in value] if _is_vector(value, declared=True) else None
             elif pa.types.is_list(ftype):
                 row[name] = [str(x) for x in value] if isinstance(value, (list, tuple)) else None
             elif pa.types.is_boolean(ftype):

@@ -13,7 +13,7 @@ from aimlab.sag.exceptions import StorageSchemaMismatchError
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("dimensions", [2000, 2001, 2560])
+@pytest.mark.parametrize("dimensions", [1, 8, 2000, 2001, 2560])
 async def test_full_precision_pgvector_search(monkeypatch, dimensions: int) -> None:
     port = os.getenv("SAG_UPGRADE_PG_PORT")
     if not port:
@@ -32,7 +32,8 @@ async def test_full_precision_pgvector_search(monkeypatch, dimensions: int) -> N
         await store.create_declared_table(index, dimensions)
         query = [0.0] * (dimensions - 1) + [1.0]
         await store.index_document(index, {"vector": query}, "match")
-        await store.index_document(index, {"vector": list(reversed(query))}, "other")
+        other = [-1.0] if dimensions == 1 else list(reversed(query))
+        await store.index_document(index, {"vector": other}, "other")
 
         reopened = pgvector_store.PgVectorStore(runtime=runtime)
         await reopened.validate_declared_table(index)
@@ -40,7 +41,9 @@ async def test_full_precision_pgvector_search(monkeypatch, dimensions: int) -> N
             await reopened.validate_declared_table(index, dimensions + 1)
         hits = await reopened.vector_search(index, "vector", query)
         assert [hit["id"] for hit in hits] == ["match", "other"]
-        assert [hit["_score"] for hit in hits] == pytest.approx([1.0, 0.5])
+        assert [hit["_score"] for hit in hits] == pytest.approx(
+            [1.0, 0.0 if dimensions == 1 else 0.5]
+        )
 
         if dimensions == 2000:
             async with engine.begin() as conn:

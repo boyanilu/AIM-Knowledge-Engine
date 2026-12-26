@@ -805,6 +805,14 @@ def test_boolean_sequences_are_not_misclassified_as_vectors() -> None:
     assert is_pgvector_vector([0.0] * 16) is True
 
 
+def test_short_pgvector_embeddings_require_a_declared_vector_field() -> None:
+    from aimlab.sag.core.storage.pgvector_store import _col_type
+
+    assert _col_type([0.25] * 8, declared=True) == "vector(8)"
+    assert _col_type([0.25] * 8) == "jsonb"
+    assert _col_type([True], declared=True) == "jsonb"
+
+
 async def test_vector_concurrent_create_is_rescanned_and_validated() -> None:
     from aimlab.sag.core.storage.schema import prepare_vector_schema
 

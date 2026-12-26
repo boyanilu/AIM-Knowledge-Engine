@@ -48,12 +48,13 @@ def _llm() -> LLMConfig:
 
 
 def _embedding() -> EmbeddingConfig:
+    request = os.getenv("EMBEDDING_REQUEST_DIMENSIONS", "").strip()
     return EmbeddingConfig(
         model=os.environ.get("EMBEDDING_MODEL", "bge-large-en-v1.5"),
         base_url=os.getenv("EMBEDDING_BASE_URL"),
         api_key=os.getenv("EMBEDDING_API_KEY"),
         schema_dimensions=int(os.environ["EMBEDDING_SCHEMA_DIMENSIONS"]),
-        request_dimensions=os.getenv("EMBEDDING_REQUEST_DIMENSIONS") or None,
+        request_dimensions=None if request.lower() in {"", "none", "null"} else int(request),
     )
 
 
