@@ -30,7 +30,7 @@ uv run --no-sync python -c "import aimlab.sag as sag; print(sag.__version__, sag
 | `aimlab-sag` | 依赖声明和安装元数据 |
 | `aimlab.sag` | Python 导入路径，例如 `from aimlab.sag import DataEngine, EngineConfig` |
 
-迁移 Python 调用方时，请将导入路径统一改为 `aimlab.sag`。本包不提供旧命名空间的别名。`SAG_` 环境变量、独立引擎的默认数据目录 `./.zleap/` 和存储格式保持不变。AIM Knowledge Base 使用平台锁定的引擎源码，参见[安装方式、来源校验与回退](docs/aim-compatibility.md)。
+引擎从 `aimlab-sag 0.0.1` 起独立编号。迁移 Python 调用方时，请将导入路径统一改为 `aimlab.sag`。本包不提供旧命名空间的别名。`SAG_` 环境变量、独立引擎的默认数据目录 `./.zleap/` 和存储格式保持不变。AIM Knowledge Base 使用平台锁定的引擎源码，参见[安装方式、来源校验与回退](docs/aim-compatibility.md)。
 
 ## Windows 图片路径
 

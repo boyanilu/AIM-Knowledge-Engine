@@ -1,6 +1,6 @@
 # 在 AIM Knowledge Base 中验证引擎替换
 
-平台使用本仓库构建的 `aimlab-sag 0.15.0`，导入路径为 `aimlab.sag`。迁移独立调用方时，同步更新依赖、Python 导入、动态导入和发行包元数据查询。新旧引擎使用相同的版本号，校验时还要核对包名和来源。
+平台使用本仓库构建的 `aimlab-sag 0.0.1`，导入路径为 `aimlab.sag`。迁移独立调用方时，同步更新依赖、Python 导入、动态导入和发行包元数据查询。AIM 引擎从 0.0.1 开始独立编号。旧包的版本号仅用于追溯上游基线，迁移时请同时核对发行名、版本和来源。
 
 ## 使用平台锁定的引擎
 
@@ -26,7 +26,7 @@ uv run --no-sync python -c "import aimlab.sag as sag; from importlib.metadata im
 在引擎仓库根目录运行 `uv build --no-sources`。在已按上文同步的知识库副本中，将以下路径替换为实际 wheel 路径。
 
 ```sh
-uv pip install --no-deps --reinstall /path/to/aimlab_sag-0.15.0-py3-none-any.whl
+uv pip install --no-deps --reinstall /path/to/aimlab_sag-0.0.1-py3-none-any.whl
 uv pip check
 ```
 
@@ -56,6 +56,8 @@ uv run --no-sync python -X utf8 -m pytest -q tests/test_document_durable_process
 | `multi` | `full_expand` |
 | `multi_es_fast` | `pruned_expand_rff` |
 | `multi_jev` | `pruned_expand_jev` |
+
+**pgvector 的向量维度。** 在 [pgvector 的 HNSW 维度上限](https://github.com/pgvector/pgvector#hnsw)内，最多 2,000 维的 `vector` 列继续创建和校验余弦索引。更宽的向量（如 AIM 的 2,560 维）保留原有浮点精度和余弦分数，使用精确扫描。数据量较大时查询可能更慢。字段和维度校验对两种情况都生效。
 
 **存储后端会影响可用策略。** 默认 LanceDB 支持上述四种策略。单独的 pgvector 缺少 BM25 能力，官方 0.15.0 和本仓库均可执行 `vector`。其余三种默认策略在引擎层都会返回 `missing_search_capability:lexical_search`，包括可能需要实体名词法召回的 `full_expand`。平台开启 `search_fallback_vector` 时，`multi` 遇到该错误可回退到 `vector`。`multi_es_fast` 会按可用配置回退，`multi_jev` 会拒绝执行。排查时应同时检查实际存储、`requested_strategy`、`effective_strategy` 和 `fallback_used`。
 

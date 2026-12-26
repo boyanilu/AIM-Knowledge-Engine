@@ -127,7 +127,7 @@ async def test_fetcher_native_absolute_path(tmp_path: Path) -> None:
     fetcher = ImageFetcher(max_bytes=100_000)
 
     if image.drive:
-        # 0.15.0 treats a drive letter as a URL scheme. Keep this limitation
+        # The parser treats a drive letter as a URL scheme. Keep this limitation
         # explicit until the engine deliberately changes its path policy.
         for reference in (str(image), image.as_posix()):
             with pytest.raises(ImageLoadError) as captured:

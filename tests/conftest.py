@@ -13,7 +13,7 @@ def committed_receipt():
         stored = await engine.get_operation_status(receipt.operation_id)
         assert stored is not None
         if stored.updated_at != receipt.updated_at:
-            # SAG 0.15.0 builds the receipt before commit. When the assigned
+            # The engine builds the receipt before commit. When the assigned
             # timestamp equals the existing value, SQLAlchemy can emit
             # updated_time=CURRENT_TIMESTAMP and SQLite may tick at flush.
             from aimlab.sag.db.clock import database_utcnow

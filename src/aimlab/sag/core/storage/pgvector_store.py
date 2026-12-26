@@ -2,7 +2,7 @@
 
 设计:
 - 使用向量侧专属 PostgreSQL ``SqlRuntime``；即使物理同库也不复用关系连接池。
-- 每个逻辑 collection 映射为一张表,列从写入文档自动推断(向量列 → ``vector(N)`` + HNSW 索引;
+- 每个逻辑 collection 映射为一张表,列从写入文档自动推断(向量列 → ``vector(N)``,支持时建 HNSW 索引;
   标量 → text/bigint/double/boolean;其它 → jsonb)。
 - kNN:``ORDER BY col <=> :q::vector``(cosine),``_score = 1 - 距离``;filter_query(ES bool/term/terms)
   翻译为 SQL WHERE(``_id`` → 主键 ``id`` 列)。
@@ -25,6 +25,10 @@ from aimlab.sag.utils import get_logger
 logger = get_logger("storage.pgvector")
 
 _IDENT = re.compile(r"[^a-zA-Z0-9_]")
+
+# pgvector limits HNSW on full-precision vector columns to 2,000 dimensions.
+# Wider vectors use the same cosine query with an exact scan, without lossy casts.
+_HNSW_MAX_DIMENSIONS = 2_000
 
 
 def _ident(name: str) -> str:
@@ -176,7 +180,7 @@ class PgVectorStore:
                 and re.search(rf"[\"(]{re.escape(field)}[\" )]", definition)
                 for definition in index_defs.splitlines()
             )
-            if not has_hnsw:
+            if dimensions <= _HNSW_MAX_DIMENSIONS and not has_hnsw:
                 diffs.append(f"{table}.{field}: 缺少 cosine HNSW 索引")
         if diffs:
             raise StorageSchemaMismatchError(
@@ -267,7 +271,7 @@ class PgVectorStore:
                         f'ALTER TABLE "{table}" ADD COLUMN IF NOT EXISTS "{col}" {_col_type(value)}'
                     )
                 )
-                if _is_vector(value):
+                if _is_vector(value) and len(value) <= _HNSW_MAX_DIMENSIONS:
                     await conn.execute(
                         text(
                             f'CREATE INDEX IF NOT EXISTS "{table}_{col}_hnsw" ON "{table}" '

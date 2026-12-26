@@ -16,7 +16,7 @@ import aimlab.sag
 
 def check_package() -> None:
     dist = distribution("aimlab-sag")
-    if dist.version != aimlab.sag.__version__ or dist.version != "0.15.0":
+    if dist.version != aimlab.sag.__version__:
         raise SystemExit(f"Unexpected AIM engine version: {dist.version}, {aimlab.sag.__version__}")
     if "postgres" not in dist.metadata.get_all("Provides-Extra", []):
         raise SystemExit("Missing aimlab-sag[postgres]")
