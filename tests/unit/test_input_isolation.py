@@ -17,9 +17,8 @@ from aimlab.sag.operations import (
     ProcessSourceRequest,
 )
 
-# The real SQLite checkpoints and index setup can take several seconds on
-# Windows runners. Time cancellation separately once the target stage is blocked.
-_STAGE_START_TIMEOUT = 30
+# Real SQLite setup and checkpoint commits can take seconds on Windows runners.
+_STORAGE_TIMEOUT = 30
 
 
 def _legacy_fixture() -> dict:
@@ -411,7 +410,7 @@ async def test_cooperative_pause_persists_inflight_zero_event_chunks_and_reuses_
         monkeypatch.setattr(engine._extractor, "extract_from_chunk", generate)
         task = asyncio.create_task(engine.process_source(request, cancellation=token))
         try:
-            await asyncio.wait_for(entered.wait(), timeout=_STAGE_START_TIMEOUT)
+            await asyncio.wait_for(entered.wait(), timeout=_STORAGE_TIMEOUT)
             token.cancel()
             # In-flight requests finish after the pause signal has reached the kernel.
             await asyncio.sleep(0.02)
@@ -439,6 +438,27 @@ async def test_cooperative_pause_persists_inflight_zero_event_chunks_and_reuses_
         assert result.status == "succeeded"
         assert len(calls) == len(progress["target_chunk_ids"])
         assert set(Counter(calls).values()) == {1}
+
+
+async def _check_cancellation(monkeypatch, store, task, cancel, *, timeout):
+    """Time the interrupt up to the real lease release, then wait for the durable result."""
+    import asyncio
+
+    releasing = asyncio.Event()
+    fail = store.fail
+
+    async def record_release(*args, **kwargs):
+        if kwargs.get("code") == "cancelled":
+            releasing.set()
+        return await fail(*args, **kwargs)
+
+    monkeypatch.setattr(store, "fail", record_release)
+    cancel()
+    # A timeout on the task itself would send a second cancellation during
+    # SQLite commit. The caller also verifies the persisted lease and workers.
+    await asyncio.wait_for(releasing.wait(), timeout=timeout)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=_STORAGE_TIMEOUT)
 
 
 @pytest.mark.parametrize("cancel_parent", [False, True])
@@ -469,10 +489,14 @@ async def test_pause_deadline_or_parent_cancel_drains_workers_and_releases_lease
         monkeypatch.setattr(engine._extractor, "extract_from_chunk", generate)
         task = asyncio.create_task(engine.process_source(request, cancellation=token))
         try:
-            await asyncio.wait_for(entered.wait(), timeout=_STAGE_START_TIMEOUT)
-            task.cancel() if cancel_parent else token.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=1)
+            await asyncio.wait_for(entered.wait(), timeout=_STORAGE_TIMEOUT)
+            await _check_cancellation(
+                monkeypatch,
+                engine._operations(),
+                task,
+                task.cancel if cancel_parent else token.cancel,
+                timeout=1,
+            )
         finally:
             if not task.done():
                 task.cancel()
@@ -507,10 +531,10 @@ async def test_pause_interrupts_preparation_before_extraction(tmp_path, monkeypa
         monkeypatch.setattr(engine, "parse" if stage == "parse" else "_index_generation", blocked)
         task = asyncio.create_task(engine.process_source(request, cancellation=token))
         try:
-            await asyncio.wait_for(entered.wait(), timeout=_STAGE_START_TIMEOUT)
-            token.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=0.3)
+            await asyncio.wait_for(entered.wait(), timeout=_STORAGE_TIMEOUT)
+            await _check_cancellation(
+                monkeypatch, engine._operations(), task, token.cancel, timeout=0.3
+            )
         finally:
             if not task.done():
                 task.cancel()
@@ -1030,10 +1054,8 @@ async def test_pause_while_waiting_for_mutation_slot_releases_lease(tmp_path, mo
         async with engine._governor.slot(RuntimeResource.MUTATION):
             task = asyncio.create_task(engine.process_source(request, cancellation=token))
             try:
-                await asyncio.wait_for(claimed.wait(), timeout=_STAGE_START_TIMEOUT)
-                token.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(task, 0.3)
+                await asyncio.wait_for(claimed.wait(), timeout=_STORAGE_TIMEOUT)
+                await _check_cancellation(monkeypatch, store, task, token.cancel, timeout=0.3)
             finally:
                 if not task.done():
                     task.cancel()
@@ -1081,7 +1103,7 @@ async def test_pause_after_commit_starts_returns_actual_persisted_success(
         monkeypatch.setattr(engine._extract_adapter, "commit_prepared_generation", commit)
         task = asyncio.create_task(engine.process_source(request, cancellation=token))
         try:
-            await asyncio.wait_for(entered.wait(), timeout=_STAGE_START_TIMEOUT)
+            await asyncio.wait_for(entered.wait(), timeout=_STORAGE_TIMEOUT)
             token.cancel()
             await asyncio.sleep(0.02)
             release.set()
