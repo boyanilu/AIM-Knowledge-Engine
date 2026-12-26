@@ -361,7 +361,7 @@ def _sample_file(tmp_path) -> str:
 
 
 async def test_durable_process_source_replays_exact_terminal_result(
-    stub_ai, monkeypatch, tmp_path
+    stub_ai, monkeypatch, tmp_path, committed_receipt
 ) -> None:
     from sqlalchemy import select
 
@@ -407,6 +407,7 @@ async def test_durable_process_source_replays_exact_terminal_result(
         ),
     ) as engine:
         first = await engine.process_source(request, observer=stage_events.append)
+        committed = await committed_receipt(engine, first)
         replay = await engine.process_source(request)
         status = await engine.get_operation_status(request.context.operation_id)
 
@@ -419,8 +420,8 @@ async def test_durable_process_source_replays_exact_terminal_result(
         assert first.result is not None
         assert first.result["chunk_ref"]["chunk_ids"]
         assert first.result["event_ref"]["event_ids"]
-        assert replay == first
-        assert status == first
+        assert replay == committed
+        assert status == committed
         assert first.attempts == 1
         assert [event.kind for event in operation_events] == [
             "started",
@@ -581,6 +582,7 @@ async def test_durable_process_source_replays_exact_terminal_result(
 async def test_operation_status_and_store_mutations_are_namespace_scoped(
     stub_ai,
     tmp_path,
+    committed_receipt,
 ) -> None:
     namespace_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     namespace_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -611,6 +613,7 @@ async def test_operation_status_and_store_mutations_are_namespace_scoped(
     async with DataEngine(config, data_source_id=namespace_b) as engine_b:
         completed = await engine_b.process_source(request)
         assert completed.status == "succeeded"
+        committed = await committed_receipt(engine_b, completed)
 
     async with DataEngine(config, data_source_id=namespace_a) as engine_a:
         assert await engine_a.get_operation_status(operation_id) is None
@@ -624,7 +627,7 @@ async def test_operation_status_and_store_mutations_are_namespace_scoped(
             )
 
     async with DataEngine(config, data_source_id=namespace_b) as engine_b:
-        assert await engine_b.get_operation_status(operation_id) == completed
+        assert await engine_b.get_operation_status(operation_id) == committed
 
 
 async def test_durable_process_retry_reuses_prepared_llm_output(
@@ -707,7 +710,7 @@ _CANCEL_WINDOWS = (
 
 
 async def test_process_cancel_between_side_effect_and_checkpoint_recovers_exactly(
-    stub_ai, monkeypatch, tmp_path
+    stub_ai, monkeypatch, tmp_path, committed_receipt
 ) -> None:
     """硬超时取消落在「副作用已生效、检查点未提交」窗口后仍能精确恢复。
 
@@ -842,8 +845,9 @@ async def test_process_cancel_between_side_effect_and_checkpoint_recovers_exactl
             assert recovered.result["chunk_ref"]["chunk_ids"]
             assert recovered.result["event_ref"]["event_ids"]
 
+            committed = await committed_receipt(engine, recovered)
             replay = await engine.process_source(request)
-            assert replay == recovered
+            assert replay == committed
 
             assert parses == expected_parses, (
                 f"target={cancelled_target} 解析执行 {parses} 次，"
@@ -1368,6 +1372,7 @@ async def test_durable_source_and_namespace_delete_are_replayable(
     stub_ai,
     monkeypatch,
     tmp_path,
+    committed_receipt,
 ) -> None:
     monkeypatch.setattr(operation_store_module, "_DELETE_BATCH_SIZE", 1)
     data_source_id = "55555555-5555-5555-5555-555555555555"
@@ -1405,12 +1410,13 @@ async def test_durable_source_and_namespace_delete_are_replayable(
             source_id=source_id,
         )
         deleted = await engine.delete_source(source_delete)
+        committed = await committed_receipt(engine, deleted)
         replay = await engine.delete_source(source_delete)
         assert deleted.status == "succeeded"
         assert deleted.result is not None
         assert deleted.result["existed"] is True
         assert deleted.result["deleted_chunks"] == indexed.chunk_count
-        assert replay == deleted
+        assert replay == committed
         assert await engine.read_chunk(source_id, indexed.chunk_ids[0]) is None
 
         namespace_delete = DeleteDataSourceRequest(
@@ -1429,7 +1435,8 @@ async def test_durable_source_and_namespace_delete_are_replayable(
         assert namespace_result.status == "succeeded"
         assert namespace_result.result is not None
         assert namespace_result.result["target"] == "data_source"
-        assert await engine.delete_data_source(namespace_delete) == namespace_result
+        committed = await committed_receipt(engine, namespace_result)
+        assert await engine.delete_data_source(namespace_delete) == committed
         with pytest.raises(StaleFenceError):
             await engine.delete_source(source_delete)
 

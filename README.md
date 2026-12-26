@@ -4,7 +4,7 @@
 
 基于 [zleap-sag 0.15.0](https://pypi.org/project/zleap-sag/0.15.0/#files) 的独立知识引擎。它可以解析文档、分块、建立索引、抽取事件和实体，并执行向量与图谱检索。默认存储为 SQLite 和 LanceDB。
 
-[AIM 接入与验证](docs/aim-compatibility.md) · [中文 API](api.zh-CN.md) · [上游使用说明](README.upstream.md) · [示例](examples/) · [上游版本记录](CHANGELOG.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+[AIM 接入与验证](docs/aim-compatibility.md) · [参与贡献](CONTRIBUTING.md) · [中文 API](api.zh-CN.md) · [上游使用说明](README.upstream.md) · [示例](examples/) · [上游版本记录](CHANGELOG.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
 ## 从本仓库安装
 
@@ -37,6 +37,10 @@ uv run --no-sync python -c "from zleap import sag; print(sag.__file__)"
 ## Windows 图片路径
 
 Markdown 正文中的 `C:\…`、`C:/…` 图片引用会触发 `unsupported_image_source`。请通过 `FileSource` 加载 Markdown 文件，并把图片放在文档目录内，使用 `![示意图](images/x.png)` 这样的相对路径。详见[问题记录、复现步骤与验证结果](docs/windows-image-paths.md)。
+
+## 提交改动
+
+从最新的 `dev` 创建工作分支，将功能、修复和文档 PR 提交到 `dev`。发布时由维护者从本仓库的 `dev` 向 `main` 提交 PR。请勿直接推送到这两个分支。分支命令、Fork 流程和合并要求见[贡献指南](CONTRIBUTING.md)。
 
 ## 本地验证
 

@@ -11,7 +11,7 @@
 zleap-sag = { git = "https://github.com/boyanilu/AIM-Knowledge-Engine.git", rev = "95c186cb9db24681f2f5228a3ba6ff3a88fd97c0" }
 ```
 
-在副本的 `apps/api` 下执行以下命令。第一次同步会更新副本中的锁文件。私有仓库需要本机 Git 凭据具备读取权限。
+在副本的 `apps/api` 下执行以下命令。第一次同步会更新副本中的锁文件。引擎仓库已公开，接入时应固定到经过验证的完整提交哈希。
 
 ```sh
 uv sync --python 3.12 --extra dev --extra postgres
@@ -38,6 +38,8 @@ uv pip check
 在本次验证的知识库版本中，API Dockerfile 使用 pip 读取依赖列表，无法应用 `[tool.uv.sources]`。构建镜像时应把 wheel 放入构建上下文，并在安装业务依赖后显式安装此 wheel，或在 pip 的依赖列表中指定该 wheel。即使包名与版本相同，也要在镜像中核对安装来源。
 
 ## 复验
+
+**SQLite 回执时间。** 官方 0.15.0 和本仓库都可能在提交事务前生成处理或删除回执。若提交恰好跨秒，首次回执的 `updated_at` 可能早于落库时间。验证幂等性时，先用 `get_operation_status` 读取已提交状态，核对首次回执的其余字段，再将重放回执与已提交状态逐字段比较，包括 `updated_at`。
 
 从引擎仓库根目录，用已安装候选包的 Python 执行以下检查。脚本会校验安装元数据、许可声明和依赖约束，比较包内文件和 `src/zleap/sag`，并解析指定 API 源码中的 SAG 导入，不启动应用。
 

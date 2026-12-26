@@ -546,7 +546,7 @@ async def test_ordinary_inputs_example_uses_only_public_lifecycle(processing_env
 
 
 async def test_public_delete_partial_vector_cleanup_is_hidden_and_replayable(
-    processing_env, monkeypatch
+    processing_env, monkeypatch, committed_receipt
 ):
     from zleap.sag.exceptions import StorageError
 
@@ -592,7 +592,8 @@ async def test_public_delete_partial_vector_cleanup_is_hidden_and_replayable(
     calls = len(models.calls)
     deleted = await engine.delete_source(deletion)
     assert deleted.status == "succeeded", deleted.failure_message
-    assert await engine.delete_source(deletion) == deleted
+    committed = await committed_receipt(engine, deleted)
+    assert await engine.delete_source(deletion) == committed
     assert len(models.calls) == calls
     assert not await _visible_chunks(engine, a)
     assert await _visible_chunks(engine, b) == set(ready_b.result["chunk_ref"]["chunk_ids"])

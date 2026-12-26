@@ -2,6 +2,12 @@
 
 本仓库维护 AIM Knowledge Base 使用的 SAG 引擎。上游基线为 `zleap-sag 0.15.0`，首次导入提交为 `fee55b4`。用 `git diff fee55b4 -- src` 查看引擎差异。
 
+## 分支与 PR
+
+- 按[贡献指南](CONTRIBUTING.md)从最新的 `dev` 建工作分支，日常 PR 以 `dev` 为目标。仅维护者可以从本仓库的 `dev` 向 `main` 提交发布 PR。不要直接推送到 `dev` 或 `main`。
+- 推送前核对远端、目标分支和提交差异。用英文写 PR 标题和摘要，按[模板](.github/pull_request_template.md)说明 AIM 兼容性、测试结果和未验证项。等 CI 通过且维护者同意后再合并。
+- 修改 CI 作业名称或矩阵时，同步核对 GitHub 上 `main` 的必需检查，避免新 PR 一直等待已移除的作业。
+
 ## 兼容性
 
 - 保持发行名称 `zleap-sag`、导入路径 `zleap.sag` 和 `postgres` extra。版本只在 `src/zleap/sag/__about__.py` 定义。AIM API 和桌面打包脚本都会检查版本，升级前要协调下游。

@@ -65,7 +65,9 @@ async def engine(tmp_path, monkeypatch):
         yield instance, ready.result["chunk_ref"]["chunk_ids"]
 
 
-async def test_new_range_delete_can_finish_after_permanent_failure(engine, monkeypatch):
+async def test_new_range_delete_can_finish_after_permanent_failure(
+    engine, monkeypatch, committed_receipt
+):
     instance, chunk_ids = engine
     deletion = DeleteDataSourceRequest(context=_context("delete", 2), data_source_id=_RANGE_ID)
     vector = instance.resources.vector
@@ -99,7 +101,8 @@ async def test_new_range_delete_can_finish_after_permanent_failure(engine, monke
     )
     deleted = await instance.delete_data_source(replacement)
     assert deleted.status == "succeeded", deleted.failure_message
-    assert await instance.delete_data_source(replacement) == deleted
+    committed = await committed_receipt(instance, deleted)
+    assert await instance.delete_data_source(replacement) == committed
     for chunk_id in chunk_ids:
         assert await instance.read_chunk(_SOURCE_ID, chunk_id) is None
     assert pending_vectors
