@@ -186,6 +186,11 @@ from `async with`.
 created automatically by `start()`. It only creates completely missing tables and never
 alters or migrates an existing table.
 
+For a new server database, set `EmbeddingConfig.schema_dimensions` or
+`EMBEDDING_SCHEMA_DIMENSIONS` to the model's output width before creating the vector tables.
+pgvector uses cosine HNSW indexes up to 2,000 dimensions. Wider vectors retain full
+precision and use exact search. See the [production example](examples/02_production_backends.py).
+
 ```python
 engine = DataEngine(config)
 await engine.init_schema()  # production backends: call once before start()
@@ -417,6 +422,8 @@ variables take precedence; unprefixed names fall back.**
 | `SAG_VECTOR_OB_HOST` / `OCEANBASE_VECTOR_HOST`, etc. | OceanBase Vector connection |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL` | LLM key/endpoint (embedding falls back to them when unset) |
 | `LLM_MODEL`, `EMBEDDING_MODEL` | Model names |
+| `EMBEDDING_SCHEMA_DIMENSIONS` | Vector column width and expected response dimensions |
+| `EMBEDDING_REQUEST_DIMENSIONS` | Optional output width for models that support the request parameter |
 | `LLM_STRUCTURED_OUTPUT_MODE` | LLM structured-output mode, `json_schema` (default) \| `json_object` \| `prompt_only` |
 | `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL` | Separate embedding gateway (optional) |
 

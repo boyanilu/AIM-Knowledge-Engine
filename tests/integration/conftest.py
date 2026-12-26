@@ -57,4 +57,6 @@ def embedding_config():
         model=os.environ["EMBEDDING_MODEL"],
         base_url=os.getenv("EMBEDDING_BASE_URL"),
         api_key=os.getenv("EMBEDDING_API_KEY"),
+        schema_dimensions=os.getenv("EMBEDDING_SCHEMA_DIMENSIONS") or None,
+        request_dimensions=os.getenv("EMBEDDING_REQUEST_DIMENSIONS") or None,
     )

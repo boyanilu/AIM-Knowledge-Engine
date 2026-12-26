@@ -4,7 +4,8 @@
 单库 PostgreSQL(pgvector)、单库 OceanBase(SQL+向量)。后端连不上则该用例 skip。连接默认值对齐仓库根 docker-compose.yml,
 一般 ``make up`` 后无需额外配置(可用 DB_*/PG_*/OB_*/ES_HOSTS 覆盖)。
 
-需要真机 LLM/Embedding(见 conftest.py);未配置则整体 skip。
+需要真机 LLM/Embedding(见 conftest.py)。首次创建服务端向量表时，将
+EMBEDDING_SCHEMA_DIMENSIONS 设置为模型实际输出的向量维度。
 """
 
 from __future__ import annotations
@@ -184,7 +185,6 @@ async def test_pipeline_on_backend(
     backend_id, builder, pings, has_bm25, llm_config, embedding_config, tmp_path
 ) -> None:
     """建表 → 灌文档 → 抽取事件/实体 → 多策略检索,断言真实结果。"""
-    del has_bm25  # 保留后端能力描述；当前用例通过统一搜索入口验证。
     if pings and not _all_reachable(pings):
         pytest.skip(f"后端 {backend_id} 不可达(未起服务?)")
 
@@ -216,15 +216,19 @@ async def test_pipeline_on_backend(
 
         strategies = ["vector", "atomic", "full_expand"]
         for strategy in strategies:
+            # Bare pgvector and OceanBase cannot run lexical entity recall.
+            fallback = "vector" if strategy == "full_expand" and not has_bm25 else None
             res = await engine.search(
                 SearchRequest(
                     query="Who founded Acme?",
                     scope=SearchScope(data_source_ids=(ing.data_source_id,)),
                     options=SearchOptions(
                         strategy=strategy,
+                        fallback_strategy=fallback,
                         top_k=5,
                         return_type="chunk",
                     ),
                 )
             )
+            assert res.stats["strategy"]["resolved"] == (fallback or strategy)
             assert len(res.chunks) > 0, f"{backend_id}/{strategy} 应有召回"

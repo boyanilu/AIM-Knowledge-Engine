@@ -180,6 +180,8 @@ class DataEngine:
 显式调用一次**（本地 SQLite 由 `start()` 自动完成）。只创建完全缺失的表，绝不改动或
 迁移已存在的表。
 
+首次建库时，通过 `EmbeddingConfig.schema_dimensions` 或 `EMBEDDING_SCHEMA_DIMENSIONS` 指定模型实际输出的向量维度，供引擎创建向量表。pgvector 对 2,000 维以内的 `vector` 列使用余弦 HNSW 索引，更高维度使用保留原精度的精确检索。示例见 [生产后端](examples/02_production_backends.py)。
+
 ```python
 engine = DataEngine(config)
 await engine.init_schema()  # 生产后端：start() 之前调一次
@@ -399,6 +401,8 @@ class EngineConfig(BaseModel):
 | `SAG_VECTOR_OB_HOST` / `OCEANBASE_VECTOR_HOST` 等 | OceanBase Vector 连接 |
 | `OPENAI_API_KEY`、`OPENAI_BASE_URL` | LLM 密钥/端点（embedding 留空时回退复用） |
 | `LLM_MODEL`、`EMBEDDING_MODEL` | 模型名 |
+| `EMBEDDING_SCHEMA_DIMENSIONS` | 向量表维度和响应校验维度 |
+| `EMBEDDING_REQUEST_DIMENSIONS` | 可选，仅在模型支持指定输出维度时传入 |
 | `LLM_STRUCTURED_OUTPUT_MODE` | LLM 结构化输出模式，`json_schema`(默认) \| `json_object` \| `prompt_only` |
 | `EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL` | embedding 独立网关（可选） |
 
