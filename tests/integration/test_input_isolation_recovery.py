@@ -231,6 +231,7 @@ async def main():
             Path(sys.argv[3]).write_text(event.checkpoint)
             await asyncio.Event().wait()
     async with DataEngine(config, data_source_id=request.context.fence_scope, observer=observer) as engine:
+        Path(sys.argv[3] + ".ready").touch()
         result = await engine.process_source(request)
         Path(sys.argv[3] + '.result').write_text(result.model_dump_json())
 asyncio.run(main())
@@ -271,6 +272,18 @@ async def test_killed_worker_keeps_successful_work_and_b_does_not_invalidate_a(
             stderr=output,
         )
         try:
+            # A cold Windows interpreter may spend longer than a lease just importing
+            # the engine. Start the checkpoint deadline only when the worker is ready.
+            ready = marker.with_suffix(".ready")
+            startup_deadline = monotonic() + 90
+            while not ready.exists():
+                assert process.poll() is None, (tmp_path / "worker.log").read_text()
+                if monotonic() >= startup_deadline:
+                    pytest.fail(
+                        "worker startup timed out: " + (tmp_path / "worker.log").read_text()
+                    )
+                await asyncio.sleep(0.05)
+
             deadline = monotonic() + 30
             paused = None
             while monotonic() < deadline:
