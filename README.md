@@ -32,6 +32,24 @@ uv run --no-sync python -c "import aimlab.sag as sag; print(sag.__version__, sag
 
 引擎从 `aimlab-sag 0.0.1` 起独立编号。迁移 Python 调用方时，请将导入路径统一改为 `aimlab.sag`。本包不提供旧命名空间的别名。`SAG_` 环境变量、独立引擎的默认数据目录 `./.zleap/` 和存储格式保持不变。AIM Knowledge Base 使用平台锁定的引擎源码，参见[安装方式、来源校验与回退](docs/aim-compatibility.md)。
 
+## 多模态向量与图片检索
+
+从 `0.0.2` 起，引擎可以调用 `qwen3-vl-embedding`，还可以直接读写 AIM 的图片索引。使用 DashScope 时安装 `uv pip install ".[multimodal]"`，同时使用 PostgreSQL 时安装 `uv pip install ".[multimodal,postgres]"`。已启用的 AIM 平台按自身锁文件安装。
+
+下面的示例在已配置该模型的 `config` 上检索已入库的图片。`data_source_id` 限定信源，`publications` 传入应用已授权的发布版本。空元组不返回任何图片，省略这个参数会在该信源的全部版本中查找。
+
+```python
+from aimlab.sag import DataEngine
+
+
+async def find_diagram(config, source_id, publications, png_bytes):
+    async with DataEngine(config, data_source_id=source_id) as engine:
+        vector = await engine.embed(text="装配示意图", image=png_bytes, mime_type="image/png")
+        return await engine.search_images(vector, publications=tuple(publications), top_k=3)
+```
+
+只传 `text` 可以用文字搜图，只传 `image` 和对应的 `mime_type` 可以用图搜图。图片向量由调用方显式写入。`aimlab.sag.multimodal.ImageIndex.open(config.vector)` 提供同步的批量写入、回读校验、检索、删除及旧库复制操作。在异步服务中请放到工作线程。参见[读写示例](tests/unit/test_multimodal_engine.py)与[旧图片库升级说明](docs/aim-compatibility.md#图片向量升级)。
+
 ## Windows 图片路径
 
 Markdown 正文中的 `C:\…`、`C:/…` 图片引用会触发 `unsupported_image_source`。请通过 `FileSource` 加载 Markdown 文件，并把图片放在文档目录内，使用 `![示意图](images/x.png)` 这样的相对路径。详见[问题记录、复现步骤与验证结果](docs/windows-image-paths.md)。

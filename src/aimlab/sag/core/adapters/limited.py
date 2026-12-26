@@ -102,6 +102,16 @@ class LimitedEmbeddingAdapter:
             async with self._governor.slot(RuntimeResource.EMBEDDING):
                 return await self.inner.batch_generate(texts)
 
+    async def generate_multimodal(self, item: dict[str, str]) -> list[float]:
+        from aimlab.sag.exceptions import ConfigError
+
+        generate = getattr(self.inner, "generate_multimodal", None)
+        if not callable(generate):
+            raise ConfigError("The configured embedding provider does not support images")
+        with measure_embedding_call():
+            async with self._governor.slot(RuntimeResource.EMBEDDING):
+                return await generate(item)
+
     async def close(self) -> None:
         await _close(self.inner)
 

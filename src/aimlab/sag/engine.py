@@ -1147,6 +1147,50 @@ class DataEngine:
             )
         return await self._event_loader.load_events(event_ref)
 
+    @_normalize_errors("embed")
+    async def embed(
+        self, *, text: str = "", image: bytes | None = None, mime_type: str = "image/jpeg"
+    ) -> list[float]:
+        """Encode text, image bytes, or one joint input using this engine's embedding adapter."""
+        self._require_started()
+        if self._resources is None:
+            raise StateError("Embedding resources unavailable")
+        adapter = self._resources.embedding
+        if image is None:
+            if not text.strip():
+                raise InvalidInputError("Provide text or image bytes to embed")
+            return await adapter.generate(text)
+        from aimlab.sag.multimodal import embedding_input
+
+        method = getattr(adapter, "generate_multimodal", None)
+        if not callable(method):
+            raise ConfigError("The configured embedding provider does not support images")
+        return await method(embedding_input(text=text, image=image, mime_type=mime_type))
+
+    @_normalize_errors("search_images")
+    async def search_images(
+        self, vector: list[float], *, top_k: int = 3, publications: tuple[str, ...] | None = None
+    ) -> list[dict[str, Any]]:
+        """Search only the bound data source, optionally limited to published revisions."""
+        from aimlab.sag.config import LanceDBVectorConfig, PgVectorConfig
+        from aimlab.sag.multimodal import ImageIndex, ImageScope
+
+        self._require_started()
+        source = self._data_source_id
+        if not source:
+            raise InvalidInputError("Image search requires a bound data_source_id")
+        config = self._config.vector
+        if not isinstance(config, (LanceDBVectorConfig, PgVectorConfig)):
+            raise ConfigError("Image search needs LanceDB or pgvector")
+        scope = ImageScope(
+            source_ids=(source,),
+            publications_by_source={source: publications} if publications is not None else None,
+        )
+        async with self._governor.slot(RuntimeResource.SEARCH):
+            return await asyncio.to_thread(
+                ImageIndex.open(config).search, vector, scope=scope, top_k=top_k
+            )
+
     @_normalize_errors("search")
     async def search(
         self,
