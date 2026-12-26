@@ -131,7 +131,7 @@ async def _visible_chunks(engine, request):
 )
 @pytest.mark.parametrize("isolated", [False, True])
 async def test_faulted_candidate_is_hidden_and_replay_obeys_retryability(
-    processing_env, monkeypatch, fault, isolated
+    processing_env, monkeypatch, committed_receipt, fault, isolated
 ):
     from aimlab.sag.exceptions import StorageError
 
@@ -197,12 +197,13 @@ async def test_faulted_candidate_is_hidden_and_replay_obeys_retryability(
         assert not await _visible_chunks(engine, request)
         return
     assert resumed.status == "succeeded", resumed.failure_message
+    committed = await committed_receipt(engine, resumed)
     if fault != "partial_vector":
         assert len(models.calls) == calls_before_resume
     assert resumed.result["event_ref"]["event_ids"]
     assert await _visible_chunks(engine, request) == set(resumed.result["chunk_ref"]["chunk_ids"])
     calls_after_resume = len(models.calls)
-    assert await engine.process_source(request) == resumed
+    assert await engine.process_source(request) == committed
     assert len(models.calls) == calls_after_resume
     async with engine._session_factory() as session:
         events = (
@@ -240,7 +241,7 @@ asyncio.run(main())
 
 @pytest.mark.parametrize("kill_at", ["successful_chunk", "extract_prepared"])
 async def test_killed_worker_keeps_successful_work_and_b_does_not_invalidate_a(
-    processing_env, tmp_path, kill_at
+    processing_env, tmp_path, committed_receipt, kill_at
 ):
     import json
     import subprocess
@@ -338,6 +339,7 @@ async def test_killed_worker_keeps_successful_work_and_b_does_not_invalidate_a(
             assert saved_ids <= set(interrupted.extraction_progress["succeeded_chunk_ids"])
             resumed = await engine.process_source(request)
             assert resumed.status == "succeeded", resumed.failure_message
+            committed = await committed_receipt(engine, resumed)
             assert resumed.attempts == 2
             assert Counter(models.calls)[first_signature] == calls_before_resume[first_signature]
             if kill_at == "extract_prepared":
@@ -347,7 +349,7 @@ async def test_killed_worker_keeps_successful_work_and_b_does_not_invalidate_a(
             assert await _visible_chunks(engine, request) == set(
                 resumed.result["chunk_ref"]["chunk_ids"]
             )
-            assert await engine.process_source(request) == resumed
+            assert await engine.process_source(request) == committed
             (tmp_path / "result.json").write_text(
                 json.dumps(
                     {
@@ -371,7 +373,7 @@ async def test_killed_worker_keeps_successful_work_and_b_does_not_invalidate_a(
 @pytest.mark.parametrize("paused", [False, True])
 @pytest.mark.parametrize("delete_range", [False, True])
 async def test_public_delete_cannot_be_undone_by_late_or_paused_worker(
-    processing_env, paused, delete_range
+    processing_env, committed_receipt, paused, delete_range
 ):
     from time import monotonic
 
@@ -469,6 +471,7 @@ async def test_public_delete_cannot_be_undone_by_late_or_paused_worker(
             )
         )
         assert deleted.status == "succeeded", deleted.failure_message
+        committed_delete = await committed_receipt(engine, deleted)
         if not paused:
             token.cancel()
             models.release.set()
@@ -529,7 +532,7 @@ async def test_public_delete_cannot_be_undone_by_late_or_paused_worker(
                 )
             )
         )
-        assert replay_delete == deleted
+        assert replay_delete == committed_delete
     finally:
         token.cancel()
         models.release.set()

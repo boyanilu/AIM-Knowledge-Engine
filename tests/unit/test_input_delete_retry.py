@@ -82,7 +82,8 @@ async def test_new_range_delete_can_finish_after_permanent_failure(
     failed = await instance.delete_data_source(deletion)
     assert failed.status == "failed" and failed.retryable is False
     assert failed.checkpoint == "delete_hidden"
-    assert await instance.delete_data_source(deletion) == failed
+    committed_failure = await committed_receipt(instance, failed)
+    assert await instance.delete_data_source(deletion) == committed_failure
     with pytest.raises(ResourceBusyError):
         await instance.process_source(_processing_request("blocked-writer"))
     for token in (1, 2):
@@ -93,7 +94,7 @@ async def test_new_range_delete_can_finish_after_permanent_failure(
                     data_source_id=_RANGE_ID,
                 )
             )
-    assert await instance.delete_data_source(deletion) == failed
+    assert await instance.delete_data_source(deletion) == committed_failure
 
     monkeypatch.setattr(vector, "delete", original_delete)
     replacement = DeleteDataSourceRequest(

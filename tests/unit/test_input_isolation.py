@@ -1050,7 +1050,9 @@ async def test_pause_while_waiting_for_mutation_slot_releases_lease(tmp_path, mo
         assert engine._governor.snapshot()[RuntimeResource.MUTATION].active == 0
 
 
-async def test_pause_after_commit_starts_returns_actual_persisted_success(tmp_path, monkeypatch):
+async def test_pause_after_commit_starts_returns_actual_persisted_success(
+    tmp_path, monkeypatch, committed_receipt
+):
     import asyncio
 
     from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
@@ -1091,8 +1093,8 @@ async def test_pause_after_commit_starts_returns_actual_persisted_success(tmp_pa
             await asyncio.gather(task, return_exceptions=True)
         assert result.status == "succeeded"
         assert result.checkpoint == "ready"
-        assert await engine.get_operation_status(request.context.operation_id) == result
-        assert await engine.process_source(request) == result
+        committed = await committed_receipt(engine, result)
+        assert await engine.process_source(request) == committed
 
 
 async def test_isolated_execution_binds_embedding_before_mutable_config_changes(
