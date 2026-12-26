@@ -10,8 +10,8 @@
 
 ## 兼容性
 
-- 保持发行名称 `zleap-sag`、导入路径 `zleap.sag` 和 `postgres` extra。版本只在 `src/zleap/sag/__about__.py` 定义。AIM API 和桌面打包脚本都会检查版本，升级前要协调下游。
-- 入口在 `src/zleap/sag/engine.py`。操作和检索契约见 `operations.py` 与 `pipeline/`，存储实现在 `core/storage/`，分块、抽取和检索在 `modules/`。AIM 也会直接导入部分内部模块，移动或重命名前检查下游调用。
+- 使用发行名称 `aimlab-sag`、导入路径 `aimlab.sag` 和 `postgres` extra。版本只在 `src/aimlab/sag/__about__.py` 定义。更新前协调 AIM API、桌面打包和 DSH 内嵌运行时的依赖及版本检查。仅在跨版本测试中用上游 wheel 创建旧库。
+- 入口在 `src/aimlab/sag/engine.py`。操作和检索契约见 `operations.py` 与 `pipeline/`，存储实现在 `core/storage/`，分块、抽取和检索在 `modules/`。AIM 也会直接导入部分内部模块，移动或重命名前检查下游调用。
 - 调整持久化、分块、索引或排序时，验证旧库可读、断点可恢复、重复请求幂等、来源隔离和检索排序。为有意的行为变化添加回归测试并说明影响。
 - 保留上游许可证、第三方声明和资源。归档的 `PKG-INFO.upstream` 不参与构建，不要改回 `PKG-INFO`。
 

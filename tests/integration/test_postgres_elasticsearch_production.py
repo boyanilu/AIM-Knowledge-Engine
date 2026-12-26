@@ -23,17 +23,17 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EmbeddingConfig,
     LLMConfig,
     RelationalConfig,
 )
-from zleap.sag.exceptions import CursorExpiredError, OperationConflictError
-from zleap.sag.maintenance import MaintenancePolicy
-from zleap.sag.observability import EngineEvent, OperationEvent, OperationEventKind
-from zleap.sag.operations import (
+from aimlab.sag.exceptions import CursorExpiredError, OperationConflictError
+from aimlab.sag.maintenance import MaintenancePolicy
+from aimlab.sag.observability import EngineEvent, OperationEvent, OperationEventKind
+from aimlab.sag.operations import (
     DeleteDataSourceRequest,
     DeleteSourceRequest,
     OperationCheckpoint,
@@ -41,7 +41,7 @@ from zleap.sag.operations import (
     OperationResult,
     ProcessSourceRequest,
 )
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     ArticleSource,
     ChunkOptions,
     ChunkSetRef,
@@ -52,7 +52,7 @@ from zleap.sag.pipeline import (
     SourceDescriptor,
     SourceType,
 )
-from zleap.sag.queries import SearchPageRequest
+from aimlab.sag.queries import SearchPageRequest
 
 pytestmark = pytest.mark.integration
 
@@ -328,8 +328,8 @@ async def _chat_with_schema(
 def _install_deterministic_ai(
     set_attribute: Callable[[object, str, object], None],
 ) -> None:
-    from zleap.sag.core.adapters.defaults import OpenAIEmbeddingAdapter
-    from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+    from aimlab.sag.core.adapters.defaults import OpenAIEmbeddingAdapter
+    from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
 
     set_attribute(OpenAIEmbeddingAdapter, "_get", _get_adapter_embedding)
     set_attribute(BaseLLMClient, "chat_with_schema", _chat_with_schema)
@@ -937,7 +937,7 @@ async def test_provider_outages_are_bounded_and_recoverable(
 ) -> None:
     """Exercise real storage outages and a model-provider failure at durable boundaries."""
     del deterministic_ai, provisioned_storage
-    from zleap.sag.exceptions import LLMTimeoutError
+    from aimlab.sag.exceptions import LLMTimeoutError
 
     run_id = uuid4().hex[:12]
     namespace_id = f"failure-{run_id}"

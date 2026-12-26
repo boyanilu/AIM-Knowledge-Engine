@@ -6,8 +6,8 @@
 
 from __future__ import annotations
 
-from zleap.sag.core.storage import oceanbase_store as ob
-from zleap.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+from aimlab.sag.core.storage import oceanbase_store as ob
+from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
 
 VEC = [0.1 * i for i in range(16)]  # 长度 16 > 8 → 判定为向量
 
@@ -125,7 +125,7 @@ def test_extract_match_multi_and_nested() -> None:
 
 
 def test_registry_and_capabilities() -> None:
-    from zleap.sag.core.adapters import Capability, defaults, registry
+    from aimlab.sag.core.adapters import Capability, defaults, registry
 
     store = registry.create_vector_store("oceanbase")
     assert isinstance(store, defaults.OceanBaseVectorStoreAdapter)
@@ -137,7 +137,7 @@ def test_registry_and_capabilities() -> None:
 
 def test_legacy_vector_client_getter_is_removed() -> None:
     """M6 完成后不得再暴露兼容向量客户端 getter。"""
-    import zleap.sag.core.storage as storage
+    import aimlab.sag.core.storage as storage
 
     assert not hasattr(storage, "get_vector_client")
     assert not hasattr(storage, "get_es_client")

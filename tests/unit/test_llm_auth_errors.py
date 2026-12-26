@@ -8,12 +8,12 @@ import httpx
 import openai
 import pytest
 
-from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-from zleap.sag.core.ai.embedding import EmbeddingClient
-from zleap.sag.core.ai.llm import OpenAIClient
-from zleap.sag.core.ai.models import LLMMessage, LLMProvider, LLMRole, ModelConfig
-from zleap.sag.core.ai.request_errors import translate_llm_provider_error
-from zleap.sag.exceptions import (
+from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+from aimlab.sag.core.ai.embedding import EmbeddingClient
+from aimlab.sag.core.ai.llm import OpenAIClient
+from aimlab.sag.core.ai.models import LLMMessage, LLMProvider, LLMRole, ModelConfig
+from aimlab.sag.core.ai.request_errors import translate_llm_provider_error
+from aimlab.sag.exceptions import (
     AIAuthError,
     AIError,
     LLMAuthError,
@@ -26,7 +26,7 @@ from zleap.sag.exceptions import (
     LLMRetryExhaustedError,
     LLMTransientError,
 )
-from zleap.sag.utils import get_logger
+from aimlab.sag.utils import get_logger
 
 _LITELLM_LOGGER = get_logger("ai.litellm")
 
@@ -246,7 +246,7 @@ def test_litellm_error_translation_logs_original_request_error(
 ) -> None:
     error = _openai_status_error(openai.BadRequestError, 400, body=body)
 
-    with caplog.at_level("ERROR", logger="zleap.sag.ai.litellm"):
+    with caplog.at_level("ERROR", logger="aimlab.sag.ai.litellm"):
         translated = _translate_litellm(error, label="litellm调用失败")
 
     assert isinstance(translated, expected_type)
@@ -268,7 +268,7 @@ def test_litellm_error_translation_summarizes_undecoded_binary_body(
     garbage = "\x1f\x8b\x08" + "".join(chr(index % 32) for index in range(4096))
     error = _openai_status_error(openai.BadRequestError, 400, body={"raw": garbage})
 
-    with caplog.at_level("ERROR", logger="zleap.sag.ai.litellm"):
+    with caplog.at_level("ERROR", logger="aimlab.sag.ai.litellm"):
         translated = _translate_litellm(error, label="litellm调用失败")
 
     assert garbage not in str(translated)

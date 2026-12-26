@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from zleap.sag.guard import GuardLevel, GuardPolicy, GuardText, GuardVerdict
+from aimlab.sag.guard import GuardLevel, GuardPolicy, GuardText, GuardVerdict
 
 
 def test_review_policy_can_pass_or_block() -> None:

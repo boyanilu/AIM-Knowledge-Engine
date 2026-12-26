@@ -5,10 +5,10 @@ from typing import Any
 
 import pytest
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.exceptions import SagError
-from zleap.sag.pipeline import SourceDescriptor
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.exceptions import SagError
+from aimlab.sag.pipeline import SourceDescriptor
 
 
 def _engine() -> DataEngine:

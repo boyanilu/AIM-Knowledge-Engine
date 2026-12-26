@@ -6,9 +6,9 @@ import asyncio
 import os
 from pathlib import Path
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.pipeline import ExtractionLimits, ExtractionOptions
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.pipeline import ExtractionLimits, ExtractionOptions
 
 SAMPLE = str(Path(__file__).parent / "sample_article.md")
 

@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.exceptions import OperationConflictError, ResourceBusyError, StaleFenceError
-from zleap.sag.operations import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.exceptions import OperationConflictError, ResourceBusyError, StaleFenceError
+from aimlab.sag.operations import (
     DeleteDataSourceRequest,
     DeleteSourceRequest,
     OperationCheckpoint,
@@ -59,7 +59,7 @@ async def test_resume_rejects_changed_semantics_before_writes(tmp_path, monkeypa
     import asyncio
     from unittest.mock import AsyncMock
 
-    from zleap.sag.pipeline import ArticleSource
+    from aimlab.sag.pipeline import ArticleSource
 
     request = _request()
     request = request.model_copy(
@@ -109,8 +109,8 @@ async def test_resume_rejects_changed_persisted_chunks_before_writes(
 
     from sqlalchemy import delete, update
 
-    from zleap.sag.db import SourceChunk
-    from zleap.sag.pipeline import ArticleSource
+    from aimlab.sag.db import SourceChunk
+    from aimlab.sag.pipeline import ArticleSource
 
     request = _request()
     request = request.model_copy(
@@ -160,7 +160,7 @@ async def test_resume_rejects_changed_persisted_chunks_before_writes(
 async def test_resume_allows_same_semantics_and_operational_changes(tmp_path, monkeypatch, changed):
     import asyncio
 
-    from zleap.sag.pipeline import ArticleSource
+    from aimlab.sag.pipeline import ArticleSource
 
     request = _request()
     request = request.model_copy(
@@ -210,7 +210,7 @@ async def test_resume_rechecks_actual_file_before_writes(tmp_path, monkeypatch, 
     import hashlib
     from unittest.mock import AsyncMock
 
-    from zleap.sag.pipeline import DocumentSource, FileSource
+    from aimlab.sag.pipeline import DocumentSource, FileSource
 
     artifact = tmp_path / "input.md"
     artifact.write_text("# durable payload", encoding="utf-8")
@@ -296,7 +296,7 @@ async def test_concurrent_admission_revalidates_resume_semantics(tmp_path, monke
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from zleap.sag.db import SAGOperation
+    from aimlab.sag.db import SAGOperation
 
     request = _request()
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
@@ -357,7 +357,7 @@ async def _pause(store, request) -> None:
 
 
 def _processing_request():
-    from zleap.sag.pipeline import ArticleSource
+    from aimlab.sag.pipeline import ArticleSource
 
     request = _request()
     request = request.model_copy(
@@ -388,9 +388,9 @@ async def test_cooperative_pause_persists_inflight_zero_event_chunks_and_reuses_
     import asyncio
     from collections import Counter
 
-    from zleap.sag.modules.extract.extractor import ChunkExtractionSuccess
-    from zleap.sag.modules.extract.processor import ExtractionGenerationStats
-    from zleap.sag.pipeline import CancellationToken
+    from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
+    from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
+    from aimlab.sag.pipeline import CancellationToken
 
     request = _processing_request()
     token = CancellationToken()
@@ -447,8 +447,8 @@ async def test_pause_deadline_or_parent_cancel_drains_workers_and_releases_lease
 ):
     import asyncio
 
-    import zleap.sag.modules.extract.extractor as extractor_module
-    from zleap.sag.pipeline import CancellationToken
+    import aimlab.sag.modules.extract.extractor as extractor_module
+    from aimlab.sag.pipeline import CancellationToken
 
     monkeypatch.setattr(extractor_module, "_PAUSE_DRAIN_SECONDS", 0.03)
     request = _processing_request()
@@ -489,7 +489,7 @@ async def test_pause_deadline_or_parent_cancel_drains_workers_and_releases_lease
 async def test_pause_interrupts_preparation_before_extraction(tmp_path, monkeypatch, stage):
     import asyncio
 
-    from zleap.sag.pipeline import CancellationToken
+    from aimlab.sag.pipeline import CancellationToken
 
     request = _processing_request()
     token = CancellationToken()
@@ -528,8 +528,8 @@ async def test_resume_checks_actual_extraction_wire_before_writes(tmp_path, monk
 
     from sqlalchemy import update
 
-    from zleap.sag.db import ArticleSection
-    from zleap.sag.modules.extract import processor
+    from aimlab.sag.db import ArticleSection
+    from aimlab.sag.modules.extract import processor
 
     request = _processing_request()
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
@@ -583,8 +583,8 @@ def _image_processing_request(tmp_path, *, content=None):
 
     from PIL import Image
 
-    from zleap.sag.config import VLMConfig
-    from zleap.sag.pipeline import DocumentSource, FileSource
+    from aimlab.sag.config import VLMConfig
+    from aimlab.sag.pipeline import DocumentSource, FileSource
 
     image = tmp_path / "diagram.png"
     Image.new("RGB", (64, 64), "red").save(image)
@@ -621,7 +621,7 @@ async def test_resume_checks_actual_images_before_writes_and_models(tmp_path, mo
 
     from PIL import Image
 
-    from zleap.sag.modules.load.images import analyzer
+    from aimlab.sag.modules.load.images import analyzer
 
     request, config, image = _image_processing_request(tmp_path)
     async with DataEngine(config, data_source_id=request.context.fence_scope) as engine:
@@ -712,9 +712,9 @@ async def test_image_bytes_are_bound_before_durable_admission(tmp_path, monkeypa
 async def test_resume_with_article_summary_keeps_successful_chunks(tmp_path, monkeypatch):
     import asyncio
 
-    from zleap.sag.modules.extract.extractor import ChunkExtractionSuccess
-    from zleap.sag.modules.extract.processor import ExtractionGenerationStats
-    from zleap.sag.modules.extract.summarizer import ArticleSummary, SumyArticleSummarizer
+    from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
+    from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
+    from aimlab.sag.modules.extract.summarizer import ArticleSummary, SumyArticleSummarizer
 
     request = _processing_request()
     request = ProcessSourceRequest.model_validate(
@@ -773,10 +773,10 @@ async def test_resume_with_article_summary_keeps_successful_chunks(tmp_path, mon
 
 
 async def test_article_summary_cannot_commit_after_input_invalidation(tmp_path, monkeypatch):
-    from zleap.sag.db import Article
-    from zleap.sag.modules.extract.extractor import ChunkExtractionSuccess
-    from zleap.sag.modules.extract.processor import ExtractionGenerationStats
-    from zleap.sag.modules.extract.summarizer import ArticleSummary, SumyArticleSummarizer
+    from aimlab.sag.db import Article
+    from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
+    from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
+    from aimlab.sag.modules.extract.summarizer import ArticleSummary, SumyArticleSummarizer
 
     request = _processing_request()
     request = ProcessSourceRequest.model_validate(
@@ -851,9 +851,9 @@ async def test_resume_rejects_missing_or_malformed_stage_artifacts_before_admiss
 
     from sqlalchemy import update
 
-    from zleap.sag.db import SAGOperation
-    from zleap.sag.modules.extract.extractor import ChunkExtractionSuccess
-    from zleap.sag.modules.extract.processor import ExtractionGenerationStats
+    from aimlab.sag.db import SAGOperation
+    from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
+    from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
 
     request = _processing_request()
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
@@ -909,7 +909,7 @@ async def test_resume_rejects_missing_or_malformed_stage_artifacts_before_admiss
 
 
 async def test_input_capacity_rejection_precedes_operation_writes(tmp_path, monkeypatch):
-    from zleap.sag.pipeline import ParseError
+    from aimlab.sag.pipeline import ParseError
 
     request = _processing_request()
     request = ProcessSourceRequest.model_validate(
@@ -935,9 +935,9 @@ async def test_pause_before_prepared_commit_preserves_batch_and_skips_models_on_
 ):
     import asyncio
 
-    from zleap.sag.modules.extract.extractor import ChunkExtractionSuccess
-    from zleap.sag.modules.extract.processor import ExtractionGenerationStats
-    from zleap.sag.pipeline import CancellationToken
+    from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
+    from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
+    from aimlab.sag.pipeline import CancellationToken
 
     request = _processing_request()
     token = CancellationToken()
@@ -978,10 +978,10 @@ async def test_pause_before_prepared_commit_preserves_batch_and_skips_models_on_
 async def test_one_mutation_slot_can_complete_a_cancellable_operation(
     tmp_path, monkeypatch, isolated
 ):
-    from zleap.sag.modules.extract.extractor import ChunkExtractionSuccess
-    from zleap.sag.modules.extract.processor import ExtractionGenerationStats
-    from zleap.sag.pipeline import CancellationToken
-    from zleap.sag.runtime import RuntimeResource
+    from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
+    from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
+    from aimlab.sag.pipeline import CancellationToken
+    from aimlab.sag.runtime import RuntimeResource
 
     request = _processing_request()
     if not isolated:
@@ -1009,8 +1009,8 @@ async def test_one_mutation_slot_can_complete_a_cancellable_operation(
 async def test_pause_while_waiting_for_mutation_slot_releases_lease(tmp_path, monkeypatch):
     import asyncio
 
-    from zleap.sag.pipeline import CancellationToken
-    from zleap.sag.runtime import RuntimeResource
+    from aimlab.sag.pipeline import CancellationToken
+    from aimlab.sag.runtime import RuntimeResource
 
     request = _processing_request()
     config = _config(tmp_path)
@@ -1050,12 +1050,14 @@ async def test_pause_while_waiting_for_mutation_slot_releases_lease(tmp_path, mo
         assert engine._governor.snapshot()[RuntimeResource.MUTATION].active == 0
 
 
-async def test_pause_after_commit_starts_returns_actual_persisted_success(tmp_path, monkeypatch):
+async def test_pause_after_commit_starts_returns_actual_persisted_success(
+    tmp_path, monkeypatch, committed_receipt
+):
     import asyncio
 
-    from zleap.sag.modules.extract.extractor import ChunkExtractionSuccess
-    from zleap.sag.modules.extract.processor import ExtractionGenerationStats
-    from zleap.sag.pipeline import CancellationToken
+    from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
+    from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
+    from aimlab.sag.pipeline import CancellationToken
 
     request = _processing_request()
     token = CancellationToken()
@@ -1091,8 +1093,8 @@ async def test_pause_after_commit_starts_returns_actual_persisted_success(tmp_pa
             await asyncio.gather(task, return_exceptions=True)
         assert result.status == "succeeded"
         assert result.checkpoint == "ready"
-        assert await engine.get_operation_status(request.context.operation_id) == result
-        assert await engine.process_source(request) == result
+        committed = await committed_receipt(engine, result)
+        assert await engine.process_source(request) == committed
 
 
 async def test_isolated_execution_binds_embedding_before_mutable_config_changes(
@@ -1100,9 +1102,9 @@ async def test_isolated_execution_binds_embedding_before_mutable_config_changes(
 ):
     from types import SimpleNamespace
 
-    from zleap.sag.core.ai.embedding import EmbeddingClient
-    from zleap.sag.modules.extract.extractor import ChunkExtractionSuccess
-    from zleap.sag.modules.extract.processor import ExtractionGenerationStats
+    from aimlab.sag.core.ai.embedding import EmbeddingClient
+    from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
+    from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
 
     config = _config(tmp_path)
     request = _processing_request()
@@ -1207,7 +1209,7 @@ async def test_isolated_range_rejects_legacy_mutation(tmp_path) -> None:
 async def test_first_input_creates_only_input_fence_and_delete_epoch(tmp_path) -> None:
     from sqlalchemy import select
 
-    from zleap.sag.db import SAGFence
+    from aimlab.sag.db import SAGFence
 
     request = _request()
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
@@ -1358,8 +1360,8 @@ async def test_expired_input_lease_rejects_old_worker_writes(tmp_path):
 
     from sqlalchemy import update
 
-    from zleap.sag.db import SAGOperation
-    from zleap.sag.db.clock import database_utcnow
+    from aimlab.sag.db import SAGOperation
+    from aimlab.sag.db.clock import database_utcnow
 
     request = _request()
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
@@ -1395,8 +1397,8 @@ async def test_input_delete_rejects_old_execution_after_lease_takeover(tmp_path)
 
     from sqlalchemy import update
 
-    from zleap.sag.db import SAGOperation
-    from zleap.sag.db.clock import database_utcnow
+    from aimlab.sag.db import SAGOperation
+    from aimlab.sag.db.clock import database_utcnow
 
     request = _request()
     deletion = DeleteSourceRequest(
@@ -1430,9 +1432,9 @@ async def test_maintenance_keeps_delete_epoch_after_old_receipt_purge(tmp_path):
 
     from sqlalchemy import select, update
 
-    from zleap.sag._maintenance_store import MaintenanceStore
-    from zleap.sag.db import SAGFence, SAGOperation
-    from zleap.sag.db.clock import database_utcnow
+    from aimlab.sag._maintenance_store import MaintenanceStore
+    from aimlab.sag.db import SAGFence, SAGOperation
+    from aimlab.sag.db.clock import database_utcnow
 
     async def complete(store, request):
         await store.begin_process(request)
@@ -1492,8 +1494,8 @@ async def test_relation_commit_rejects_invalidated_execution(tmp_path, invalidat
 
     from sqlalchemy import select
 
-    from zleap.sag.db import SourceEvent
-    from zleap.sag.modules.extract.saver import EventSaver
+    from aimlab.sag.db import SourceEvent
+    from aimlab.sag.modules.extract.saver import EventSaver
 
     request = _request()
     async with DataEngine(

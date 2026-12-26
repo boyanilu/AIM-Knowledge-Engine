@@ -22,8 +22,8 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
 SAMPLE = str(Path(__file__).parent / "sample_article.md")
 

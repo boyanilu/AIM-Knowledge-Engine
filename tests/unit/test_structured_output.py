@@ -6,22 +6,22 @@ import logging
 
 import pytest
 
-from zleap.sag.core.ai.base import BaseLLMClient
-from zleap.sag.core.ai.models import (
+from aimlab.sag.core.ai.base import BaseLLMClient
+from aimlab.sag.core.ai.models import (
     LLMMessage,
     LLMProvider,
     LLMResponse,
     LLMRole,
     ModelConfig,
 )
-from zleap.sag.core.ai.structured import (
+from aimlab.sag.core.ai.structured import (
     StructuredOutputFormatter,
     available_modes,
     build_response_format,
     get_formatter,
     register_formatter,
 )
-from zleap.sag.exceptions import ConfigError
+from aimlab.sag.exceptions import ConfigError
 
 SCHEMA = {
     "type": "object",
@@ -108,7 +108,7 @@ def test_get_formatter_is_case_insensitive() -> None:
 # 注册扩展的测试会污染全局注册表；跑完把非内置模式清掉。
 @pytest.fixture
 def _cleanup_extra_modes():
-    import zleap.sag.core.ai.structured as s
+    import aimlab.sag.core.ai.structured as s
 
     yield
     for name in list(s._FORMATTERS):
@@ -151,7 +151,7 @@ def test_registered_uppercase_mode_is_lookup_case_insensitive(_cleanup_extra_mod
 
 
 def test_llm_config_accepts_uppercase_custom_mode(_cleanup_extra_modes) -> None:
-    from zleap.sag.config import LLMConfig
+    from aimlab.sag.config import LLMConfig
 
     @register_formatter
     class MyModeD(StructuredOutputFormatter):
@@ -166,8 +166,8 @@ def test_llm_config_accepts_uppercase_custom_mode(_cleanup_extra_modes) -> None:
 
 
 def test_search_options_validates_and_normalizes_structured_output_mode() -> None:
-    from zleap.sag.exceptions import ValidationError
-    from zleap.sag.pipeline import SearchOptions
+    from aimlab.sag.exceptions import ValidationError
+    from aimlab.sag.pipeline import SearchOptions
 
     # 归一化：大写内置模式被接受并转小写。
     options = SearchOptions(strategy="atomic", structured_output_mode="JSON_OBJECT")
@@ -230,7 +230,7 @@ async def test_prompt_only_mode_sends_no_response_format() -> None:
 
 async def test_prompt_only_still_parses_and_validates_locally() -> None:
     # prompt_only 下本地校验照常：响应不符合 schema 仍抛 LLMError
-    from zleap.sag.exceptions import LLMError
+    from aimlab.sag.exceptions import LLMError
 
     client = CapturingClient(_model_config("prompt_only"), response_content="not json at all")
     # 本地校验照常：响应被解析成字符串，不符合 object 类型 → LLMError
@@ -260,7 +260,7 @@ async def test_explicit_mode_overrides_config_default() -> None:
 
 async def test_json_object_warns_when_prompt_lacks_json(caplog) -> None:
     client = CapturingClient(_model_config("json_object"))
-    with caplog.at_level(logging.WARNING, logger="zleap.sag.core.ai.structured"):
+    with caplog.at_level(logging.WARNING, logger="aimlab.sag.core.ai.structured"):
         await client.chat_with_schema(_msgs("hello world"), response_schema=SCHEMA)
     assert any("json_object" in r.message for r in caplog.records)
 

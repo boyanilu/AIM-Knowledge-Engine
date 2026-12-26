@@ -4,20 +4,20 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, call
 
-from zleap.sag.core.adapters import Filter, VectorHit, VectorQuery, VectorRecord
-from zleap.sag.core.adapters.defaults import ESVectorStore
-from zleap.sag.core.storage.repositories.entity_repository import EntityVectorRepository
-from zleap.sag.core.storage.repositories.event_entity_repository import (
+from aimlab.sag.core.adapters import Filter, VectorHit, VectorQuery, VectorRecord
+from aimlab.sag.core.adapters.defaults import ESVectorStore
+from aimlab.sag.core.storage.repositories.entity_repository import EntityVectorRepository
+from aimlab.sag.core.storage.repositories.event_entity_repository import (
     _RELATION_FANOUT_FACTOR,
     EventEntityRepository,
 )
-from zleap.sag.core.storage.repositories.event_repository import EventVectorRepository
-from zleap.sag.core.storage.repositories.search_scope import (
+from aimlab.sag.core.storage.repositories.event_repository import EventVectorRepository
+from aimlab.sag.core.storage.repositories.search_scope import (
     RepositorySearchScope,
     reset_search_scope,
     set_search_scope,
 )
-from zleap.sag.core.storage.repositories.source_chunk_repository import SourceChunkRepository
+from aimlab.sag.core.storage.repositories.source_chunk_repository import SourceChunkRepository
 
 
 class ContractStore:

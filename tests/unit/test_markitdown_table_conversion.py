@@ -4,9 +4,9 @@ import importlib.util
 
 import pytest
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
+from aimlab.sag.pipeline import (
     FileSource,
     ParseOptions,
     ParseStage,
@@ -14,8 +14,8 @@ from zleap.sag.pipeline import (
     SourceReaderRegistry,
     TextSource,
 )
-from zleap.sag.pipeline.converters import ConvertedMarkdown, MarkItDownConverter
-from zleap.sag.pipeline.errors import SourceReadError
+from aimlab.sag.pipeline.converters import ConvertedMarkdown, MarkItDownConverter
+from aimlab.sag.pipeline.errors import SourceReadError
 
 
 async def test_missing_markitdown_dependency_has_install_hint(monkeypatch, tmp_path) -> None:
@@ -24,7 +24,7 @@ async def test_missing_markitdown_dependency_has_install_hint(monkeypatch, tmp_p
 
     def missing_dependency():
         raise SourceReadError(
-            "读取 CSV/XLSX 需要可选依赖；请安装 zleap-sag[tables]",
+            "读取 CSV/XLSX 需要可选依赖；请安装 aimlab-sag[tables]",
             stage="parse",
             code="converter_dependency_missing",
         )
@@ -35,7 +35,7 @@ async def test_missing_markitdown_dependency_has_install_hint(monkeypatch, tmp_p
         await ParseStage().run(FileSource(path=str(path)))
 
     assert caught.value.code == "converter_dependency_missing"
-    assert "zleap-sag[tables]" in str(caught.value)
+    assert "aimlab-sag[tables]" in str(caught.value)
 
 
 async def test_explicit_custom_converter_takes_priority(tmp_path) -> None:

@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from pydantic import TypeAdapter
 
-from zleap.sag.exceptions import ValidationError
-from zleap.sag.pipeline import (
+from aimlab.sag.exceptions import ValidationError
+from aimlab.sag.pipeline import (
     ChunkOptions,
     ChunkSetRef,
     ConversationSource,
@@ -36,7 +36,7 @@ from zleap.sag.pipeline import (
     TextSource,
     WriteStatus,
 )
-from zleap.sag.pipeline.chunk import ChunkStage
+from aimlab.sag.pipeline.chunk import ChunkStage
 
 
 def test_contract_json_round_trip_and_version_rejection() -> None:

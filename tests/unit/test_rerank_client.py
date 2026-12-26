@@ -7,9 +7,9 @@ from typing import Any
 import aiohttp
 import pytest
 
-from zleap.sag.config import RerankConfig
-from zleap.sag.core.ai.rerank import RerankClient
-from zleap.sag.exceptions import AIAuthError, AIError, AIInvalidRequestError, AITransientError
+from aimlab.sag.config import RerankConfig
+from aimlab.sag.core.ai.rerank import RerankClient
+from aimlab.sag.exceptions import AIAuthError, AIError, AIInvalidRequestError, AITransientError
 
 
 class _FakeResponse:

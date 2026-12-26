@@ -5,16 +5,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from zleap.sag.exceptions import LLMError, LLMStructuredOutputError
-from zleap.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
-from zleap.sag.modules.extract.processor import (
+from aimlab.sag.exceptions import LLMError, LLMStructuredOutputError
+from aimlab.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
+from aimlab.sag.modules.extract.processor import (
     EventProcessor,
     ExtractionRetryExhausted,
     entity_type_contract_fingerprint,
 )
-from zleap.sag.pipeline import RelatedEventContextOptions
+from aimlab.sag.pipeline import RelatedEventContextOptions
 
-PROMPTS_DIR = Path(__file__).parents[2] / "src" / "zleap" / "sag" / "prompts"
+PROMPTS_DIR = Path(__file__).parents[2] / "src" / "aimlab" / "sag" / "prompts"
 
 
 def _valid_payload(*, entities: list[dict] | None = None) -> dict:
@@ -267,12 +267,12 @@ async def test_processor_rich_contract_accepts_reason_and_references() -> None:
 async def test_extraction_provider_schema_through_builtin_adapters(contract, output_mode, parent):
     import json
 
-    from zleap.sag.config import RuntimeLimits
-    from zleap.sag.core.adapters.defaults import OpenAILLMAdapter
-    from zleap.sag.core.adapters.limited import LimitedLLMAdapter
-    from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-    from zleap.sag.core.ai.models import LLMResponse
-    from zleap.sag.runtime import RuntimeGovernor
+    from aimlab.sag.config import RuntimeLimits
+    from aimlab.sag.core.adapters.defaults import OpenAILLMAdapter
+    from aimlab.sag.core.adapters.limited import LimitedLLMAdapter
+    from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+    from aimlab.sag.core.ai.models import LLMResponse
+    from aimlab.sag.runtime import RuntimeGovernor
 
     class Client(BaseLLMClient):
         def __init__(self):
@@ -337,9 +337,9 @@ async def test_extraction_provider_schema_through_builtin_adapters(contract, out
 
 
 def test_extraction_reuse_invalidates_when_only_provider_schema_changes(monkeypatch):
-    from zleap.sag._source_reuse import extraction_fingerprint
-    from zleap.sag.core.adapters.models import ModelReuseIdentity
-    from zleap.sag.modules.extract import processor as processor_module
+    from aimlab.sag._source_reuse import extraction_fingerprint
+    from aimlab.sag.core.adapters.models import ModelReuseIdentity
+    from aimlab.sag.modules.extract import processor as processor_module
 
     processor = _processor(SimpleNamespace(supports_provider_response_schema=True))
     identity = ModelReuseIdentity("test", "http://local", "model", "{}", "v1")
@@ -379,10 +379,10 @@ def test_extraction_reuse_invalidates_when_only_provider_schema_changes(monkeypa
     "adapter_kind", ["plain", "limited", "default_subclass", "limited_subclass"]
 )
 async def test_extraction_preserves_custom_adapter_request_contract(adapter_kind):
-    from zleap.sag.config import RuntimeLimits
-    from zleap.sag.core.adapters.defaults import OpenAILLMAdapter
-    from zleap.sag.core.adapters.limited import LimitedLLMAdapter
-    from zleap.sag.runtime import RuntimeGovernor
+    from aimlab.sag.config import RuntimeLimits
+    from aimlab.sag.core.adapters.defaults import OpenAILLMAdapter
+    from aimlab.sag.core.adapters.limited import LimitedLLMAdapter
+    from aimlab.sag.runtime import RuntimeGovernor
 
     class CustomAdapter:
         async def chat_with_schema(self, messages, response_schema, **kwargs):
@@ -562,8 +562,8 @@ async def test_processor_repairs_bounded_provider_schema_issue() -> None:
 async def test_rich_reference_repair_through_structured_client(policy, references, expected, issue):
     import json
 
-    from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-    from zleap.sag.core.ai.models import LLMResponse
+    from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+    from aimlab.sag.core.ai.models import LLMResponse
 
     class Client(BaseLLMClient):
         def __init__(self):
@@ -622,8 +622,8 @@ async def test_rich_reference_repair_through_structured_client(policy, reference
 async def test_drop_event_processor_uses_real_structured_parser(payload_kind):
     import json
 
-    from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-    from zleap.sag.core.ai.models import LLMResponse
+    from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+    from aimlab.sag.core.ai.models import LLMResponse
 
     class Client(BaseLLMClient):
         def __init__(self):

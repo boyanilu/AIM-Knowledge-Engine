@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     ChunkOptions,
     ChunkStage,
     ParseStage,

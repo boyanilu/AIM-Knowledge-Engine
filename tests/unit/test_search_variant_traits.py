@@ -2,9 +2,9 @@
 
 from unittest.mock import MagicMock
 
-from zleap.sag.modules.search.atomic import AtomicSearchExecutor
-from zleap.sag.modules.search.base import BaseGraphSearchExecutor
-from zleap.sag.modules.search.production import ProductionSearchExecutor
+from aimlab.sag.modules.search.atomic import AtomicSearchExecutor
+from aimlab.sag.modules.search.base import BaseGraphSearchExecutor
+from aimlab.sag.modules.search.production import ProductionSearchExecutor
 
 
 def _make_executor(cls: type) -> BaseGraphSearchExecutor:

@@ -4,9 +4,9 @@ from collections.abc import Sequence
 
 import pytest
 
-from zleap.sag.config import GuardConfig
-from zleap.sag.exceptions import ConfigError
-from zleap.sag.guard import (
+from aimlab.sag.config import GuardConfig
+from aimlab.sag.exceptions import ConfigError
+from aimlab.sag.guard import (
     GuardText,
     GuardVerdict,
     build,

@@ -40,7 +40,7 @@ def pytest_collection_modifyitems(config, items) -> None:
 
 @pytest.fixture(scope="session")
 def llm_config():
-    from zleap.sag.config import LLMConfig
+    from aimlab.sag.config import LLMConfig
 
     return LLMConfig(
         api_key=os.environ["OPENAI_API_KEY"],
@@ -51,10 +51,12 @@ def llm_config():
 
 @pytest.fixture(scope="session")
 def embedding_config():
-    from zleap.sag.config import EmbeddingConfig
+    from aimlab.sag.config import EmbeddingConfig
 
     return EmbeddingConfig(
         model=os.environ["EMBEDDING_MODEL"],
         base_url=os.getenv("EMBEDDING_BASE_URL"),
         api_key=os.getenv("EMBEDDING_API_KEY"),
+        schema_dimensions=os.getenv("EMBEDDING_SCHEMA_DIMENSIONS") or None,
+        request_dimensions=os.getenv("EMBEDDING_REQUEST_DIMENSIONS") or None,
     )

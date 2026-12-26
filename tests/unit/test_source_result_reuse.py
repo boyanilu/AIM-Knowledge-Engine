@@ -10,17 +10,17 @@ from datetime import UTC, datetime
 import pytest
 from sqlalchemy import select
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.db.models import SAGOperation, SAGSourceManifest, SourceChunk, SourceEvent
-from zleap.sag.exceptions import ResourceBusyError
-from zleap.sag.operations import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.db.models import SAGOperation, SAGSourceManifest, SourceChunk, SourceEvent
+from aimlab.sag.exceptions import ResourceBusyError
+from aimlab.sag.operations import (
     OperationContext,
     ProcessSourceRequest,
     SourceReuseOptions,
 )
-from zleap.sag.pipeline import ArticleSource, ChunkOptions, ExtractionOptions, SourceDescriptor
-from zleap.sag.pipeline.options import ExtractionLimits
+from aimlab.sag.pipeline import ArticleSource, ChunkOptions, ExtractionOptions, SourceDescriptor
+from aimlab.sag.pipeline.options import ExtractionLimits
 
 DS = "11111111-1111-1111-1111-111111111111"
 
@@ -29,8 +29,8 @@ DS = "11111111-1111-1111-1111-111111111111"
 async def reuse_engine(tmp_path, monkeypatch):
     llm_calls = []
     embed_calls = []
-    from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-    from zleap.sag.core.ai.embedding import EmbeddingClient
+    from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+    from aimlab.sag.core.ai.embedding import EmbeddingClient
 
     async def chat(self, messages, response_schema=None, **kwargs):
         request = json.loads(messages[-1].content)
@@ -261,7 +261,7 @@ async def test_legacy_baseline_cold_misses_and_next_generation_creates_artifacts
 
 
 async def test_budget_exhaustion_recomputes_complete_candidate(reuse_engine, monkeypatch):
-    import zleap.sag._reuse_artifacts as codec
+    import aimlab.sag._reuse_artifacts as codec
 
     engine, llm_calls, _ = reuse_engine
     first = await engine.process_source(_request(1, "alpha"))
@@ -276,7 +276,7 @@ async def test_budget_exhaustion_recomputes_complete_candidate(reuse_engine, mon
 
 
 async def test_optional_heading_provider_failure_keeps_publication_valid(reuse_engine, monkeypatch):
-    from zleap.sag.core.ai.embedding import EmbeddingClient
+    from aimlab.sag.core.ai.embedding import EmbeddingClient
 
     engine, *_ = reuse_engine
     original = EmbeddingClient._create_embeddings

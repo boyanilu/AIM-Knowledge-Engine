@@ -4,9 +4,9 @@ import asyncio
 
 import pytest
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.db.version import CURRENT_SCHEMA_VERSION
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.db.version import CURRENT_SCHEMA_VERSION
 
 
 def _config(tmp_path) -> EngineConfig:
@@ -22,7 +22,7 @@ def _config(tmp_path) -> EngineConfig:
 async def test_capabilities_schema_and_health_are_machine_readable(
     tmp_path, monkeypatch, request_dimensions
 ) -> None:
-    from zleap.sag.core.storage import schema as schema_module
+    from aimlab.sag.core.storage import schema as schema_module
 
     configured_dimensions = []
     original_prepare = schema_module.prepare_vector_schema
@@ -73,7 +73,7 @@ async def test_health_timeout_returns_unavailable_without_spawning_probe_storm(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import zleap.sag.engine as engine_module
+    import aimlab.sag.engine as engine_module
 
     release_probe = asyncio.Event()
 

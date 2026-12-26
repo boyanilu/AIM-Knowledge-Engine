@@ -3,13 +3,13 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-PIPELINE_ROOT = Path(__file__).parents[2] / "src" / "zleap" / "sag" / "pipeline"
+PIPELINE_ROOT = Path(__file__).parents[2] / "src" / "aimlab" / "sag" / "pipeline"
 ENGINE = PIPELINE_ROOT.parent / "engine.py"
 
 
 def test_pipeline_has_no_orm_provider_or_host_imports() -> None:
     forbidden = (
-        "zleap.sag.db",
+        "aimlab.sag.db",
         "elasticsearch",
         "lancedb",
         "dataflow",

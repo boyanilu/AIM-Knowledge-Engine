@@ -2,17 +2,17 @@
 
 import pytest
 
-import zleap.sag
+import aimlab.sag
 
 
 def test_version_exposed() -> None:
-    assert isinstance(zleap.sag.__version__, str)
-    assert zleap.sag.__version__
+    assert isinstance(aimlab.sag.__version__, str)
+    assert aimlab.sag.__version__
 
 
 def test_public_api_surface() -> None:
     # 顶层保持精简:入口、配置、生产状态合同、基类异常与版本。
-    from zleap.sag import (  # noqa: F401
+    from aimlab.sag import (  # noqa: F401
         DataEngine,
         EngineCapabilities,
         EngineConfig,
@@ -30,7 +30,7 @@ def test_public_api_surface() -> None:
         SearchStrategyMetric,
     )
 
-    assert set(zleap.sag.__all__) == {
+    assert set(aimlab.sag.__all__) == {
         "__version__",
         "DataEngine",
         "EngineCapabilities",
@@ -51,8 +51,8 @@ def test_public_api_surface() -> None:
 
 
 def test_engine_config_construct() -> None:
-    from zleap.sag import EngineConfig
-    from zleap.sag.config import (
+    from aimlab.sag import EngineConfig
+    from aimlab.sag.config import (
         ElasticsearchVectorConfig,
         EmbeddingConfig,
         LLMConfig,
@@ -71,9 +71,9 @@ def test_engine_config_construct() -> None:
 
 
 def test_search_algorithm_registration_is_staged_before_engine_start() -> None:
-    from zleap.sag import DataEngine, EngineConfig, SagError
-    from zleap.sag.config import EmbeddingConfig, LLMConfig
-    from zleap.sag.modules.search import SearchExecutorSpec
+    from aimlab.sag import DataEngine, EngineConfig, SagError
+    from aimlab.sag.config import EmbeddingConfig, LLMConfig
+    from aimlab.sag.modules.search import SearchExecutorSpec
 
     class HostExecutor:
         async def execute(self, request, plan):
@@ -104,8 +104,8 @@ def test_engine_config_zero_infra_default() -> None:
     """零基础设施:仅给 llm+embedding 即默认本地 SQLite + LanceDB,落盘 ./.zleap/。"""
     from pathlib import Path
 
-    from zleap.sag import EngineConfig
-    from zleap.sag.config import EmbeddingConfig, LLMConfig
+    from aimlab.sag import EngineConfig
+    from aimlab.sag.config import EmbeddingConfig, LLMConfig
 
     cfg = EngineConfig(
         storage_mode="normal",

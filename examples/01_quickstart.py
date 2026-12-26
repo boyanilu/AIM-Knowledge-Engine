@@ -10,7 +10,7 @@
 
 然后:
 
-    pip install zleap-sag
+    python -m pip install .
     python examples/01_quickstart.py
 
 数据沿用原有默认位置 ``./.zleap/``：``sag.db`` + ``lancedb/``。
@@ -23,9 +23,9 @@ import asyncio
 import os
 from pathlib import Path
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.pipeline import (
     ExtractionOptions,
     SearchOptions,
     SearchRequest,

@@ -1,6 +1,6 @@
 # Windows 下 Markdown 图片的盘符路径无法读取
 
-**状态**　已在 zleap-sag 0.15.0 复现。当前保留上游路径策略，Windows 和 Linux 测试均覆盖相对路径读取和目录越界保护。
+**状态**　已在上游 `zleap-sag 0.15.0` 复现。`aimlab.sag` 保留上游路径策略，Windows 和 Linux 测试均覆盖相对路径读取和目录越界保护。
 
 ## 推荐写法
 
@@ -39,9 +39,9 @@ article/
 
 ## 原因
 
-[ImageFetcher.fetch](../src/zleap/sag/modules/load/images/fetcher.py#L76) 先用 Python 的 [urlsplit](https://docs.python.org/3.12/library/urllib.parse.html#urllib.parse.urlsplit) 拆分图片引用。`C:\...` 和 `C:/...` 的 `scheme` 都是 `c`。该方法只把 `http` 和 `https` 识别为支持的远程协议，其他非空协议会在进入本地文件读取逻辑前被拒绝。因此仅把反斜杠替换为正斜杠无法解决问题。
+[ImageFetcher.fetch](../src/aimlab/sag/modules/load/images/fetcher.py#L76) 先用 Python 的 [urlsplit](https://docs.python.org/3.12/library/urllib.parse.html#urllib.parse.urlsplit) 拆分图片引用。`C:\...` 和 `C:/...` 的 `scheme` 都是 `c`。该方法只把 `http` 和 `https` 识别为支持的远程协议，其他非空协议会在进入本地文件读取逻辑前被拒绝。因此仅把反斜杠替换为正斜杠无法解决问题。
 
-[ParseStage](../src/zleap/sag/pipeline/parse.py#L419) 会把 Markdown 文件路径传给图片增强器。[BuiltinImageEnricher](../src/zleap/sag/modules/load/images/analyzer.py#L169) 捕获单张图片的读取错误，并在图片块中保留失败信息。
+[ParseStage](../src/aimlab/sag/pipeline/parse.py#L419) 会把 Markdown 文件路径传给图片增强器。[BuiltinImageEnricher](../src/aimlab/sag/modules/load/images/analyzer.py#L169) 捕获单张图片的读取错误，并在图片块中保留失败信息。
 
 ## 最小复现
 

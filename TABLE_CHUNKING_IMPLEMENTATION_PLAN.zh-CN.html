@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>zleap-sag Markdown 表格统一识别与切块实施计划</title>
+  <title>aimlab-sag Markdown 表格统一识别与切块实施计划</title>
   <style>
     :root {
       --ink: #172033;
@@ -549,7 +549,7 @@
         <div class="eyebrow">IMPLEMENTATION PLAN · REVIEW DRAFT</div>
         <h1>Markdown 表格统一识别与切块实施计划</h1>
         <p>
-          面向 zleap-sag 的 Markdown、CSV、XLSX 统一语料处理方案：文件表格先由
+          面向 aimlab-sag 的 Markdown、CSV、XLSX 统一语料处理方案：文件表格先由
           MarkItDown 转为 Markdown，再通过 TABLE Block 完成表头感知、按行切分、证据引用和持久化。
         </p>
         <div class="meta">
@@ -1035,7 +1035,7 @@ if current_rows:
 
         <h3>验证命令</h3>
         <pre><code>uv lock
-uv sync --package zleap-sag --extra dev --extra tables
+uv sync --package aimlab-sag --extra dev --extra tables
 
 uv run --project packages/sag pytest \
   tests/unit/test_markdown_table_parser.py \
@@ -1050,7 +1050,7 @@ uv run --project packages/sag pytest -m "not integration"
 uv run --project packages/sag ruff check .
 uv run --project packages/sag ruff format --check .
 uv run --project packages/sag mypy
-uv build --package zleap-sag</code></pre>
+uv build --package aimlab-sag</code></pre>
 
         <h3>Definition of Done</h3>
         <ul class="checklist">

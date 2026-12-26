@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/boyanilu/AIM-Knowledge-Engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/boyanilu/AIM-Knowledge-Engine/actions/workflows/ci.yml)
 
-基于 [zleap-sag 0.15.0](https://pypi.org/project/zleap-sag/0.15.0/#files) 的独立知识引擎。它可以解析文档、分块、建立索引、抽取事件和实体，并执行向量与图谱检索。默认存储为 SQLite 和 LanceDB。
+AIM Knowledge Base 使用的独立知识引擎，源自 [zleap-sag 0.15.0](https://pypi.org/project/zleap-sag/0.15.0/#files)。引擎沿用 SAG 算法，支持文档解析、分块、索引、事件与实体抽取、向量和图谱检索。默认使用 SQLite 和 LanceDB，也支持 PostgreSQL 和 pgvector。
 
 [AIM 接入与验证](docs/aim-compatibility.md) · [参与贡献](CONTRIBUTING.md) · [中文 API](api.zh-CN.md) · [上游使用说明](README.upstream.md) · [示例](examples/) · [上游版本记录](CHANGELOG.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
@@ -19,20 +19,18 @@ uv pip check
 Windows 和 Linux 均可在仓库根目录确认加载的源码位置。
 
 ```sh
-uv run --no-sync python -c "from zleap import sag; print(sag.__file__)"
+uv run --no-sync python -c "import aimlab.sag as sag; print(sag.__version__, sag.__file__)"
 ```
 
-路径应指向本仓库的 `src/zleap/sag/__init__.py`。在其他项目中使用时，可从本地路径或固定的 Git 提交安装。直接执行 `pip install zleap-sag` 会从包索引安装上游版本。
+开发安装的路径应指向本仓库的 `src/aimlab/sag/__init__.py`。只需运行引擎时，在独立环境中执行 `uv pip install .`，使用 PostgreSQL 时执行 `uv pip install ".[postgres]"`。
 
 | 名称 | 用途 |
 | --- | --- |
 | `AIM-Knowledge-Engine` | Git 仓库和项目 |
-| `zleap-sag` | 依赖声明和安装元数据 |
-| `zleap.sag` | Python 导入路径 |
+| `aimlab-sag` | 依赖声明和安装元数据 |
+| `aimlab.sag` | Python 导入路径，例如 `from aimlab.sag import DataEngine, EngineConfig` |
 
-两个实现提供相同的包名和导入路径。每个 Python 环境只选择一个来源。使用示例中的模型调用前，请按[上游说明](README.upstream.md)配置模型服务。
-
-在 AIM Knowledge Base 中，可以保留 `zleap-sag==0.15.0` 与 PostgreSQL extra，通过 `[tool.uv.sources]` 指向本仓库的固定提交。参见[安装方式、来源校验与回退](docs/aim-compatibility.md)。
+引擎从 `aimlab-sag 0.0.1` 起独立编号。迁移 Python 调用方时，请将导入路径统一改为 `aimlab.sag`。本包不提供旧命名空间的别名。`SAG_` 环境变量、独立引擎的默认数据目录 `./.zleap/` 和存储格式保持不变。AIM Knowledge Base 使用平台锁定的引擎源码，参见[安装方式、来源校验与回退](docs/aim-compatibility.md)。
 
 ## Windows 图片路径
 

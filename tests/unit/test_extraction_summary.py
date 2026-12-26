@@ -5,14 +5,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from zleap.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
-from zleap.sag.modules.extract.extractor import EventExtractor
-from zleap.sag.modules.extract.summarizer import (
+from aimlab.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
+from aimlab.sag.modules.extract.extractor import EventExtractor
+from aimlab.sag.modules.extract.summarizer import (
     ArticleSummary,
     SumyArticleSummarizer,
     _LocalTokenizer,
 )
-from zleap.sag.pipeline import RelatedEventContextOptions
+from aimlab.sag.pipeline import RelatedEventContextOptions
 
 
 class _Session:

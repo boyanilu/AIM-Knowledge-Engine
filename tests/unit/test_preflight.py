@@ -9,9 +9,9 @@ import httpx
 import openai
 import pytest
 
-from zleap.sag.config import EmbeddingConfig, EngineConfig, LLMConfig
-from zleap.sag.exceptions import AIAuthError, AIError
-from zleap.sag.preflight import verify_model_access
+from aimlab.sag.config import EmbeddingConfig, EngineConfig, LLMConfig
+from aimlab.sag.exceptions import AIAuthError, AIError
+from aimlab.sag.preflight import verify_model_access
 
 
 class FakeEmbeddings:

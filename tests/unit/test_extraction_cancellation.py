@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from zleap.sag._pipeline_adapters import BuiltinExtractAdapter
-from zleap.sag.modules.extract.extractor import EventExtractor
-from zleap.sag.pipeline import (
+from aimlab.sag._pipeline_adapters import BuiltinExtractAdapter
+from aimlab.sag.modules.extract.extractor import EventExtractor
+from aimlab.sag.pipeline import (
     CancellationToken,
     ChunkSetRef,
     ExtractionExecutionOptions,

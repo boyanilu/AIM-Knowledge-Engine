@@ -5,24 +5,24 @@ from types import SimpleNamespace
 
 import pytest
 
-from zleap.sag._pipeline_adapters import BuiltinExtractAdapter
-from zleap.sag.core.adapters import MissingCapabilityError
-from zleap.sag.core.storage.index_schemas import (
+from aimlab.sag._pipeline_adapters import BuiltinExtractAdapter
+from aimlab.sag.core.adapters import MissingCapabilityError
+from aimlab.sag.core.storage.index_schemas import (
     dimensions_for_index,
     prepare_vector_for_index,
 )
-from zleap.sag.exceptions import InvalidInputError, ValidationError
-from zleap.sag.modules.extract.config import (
+from aimlab.sag.exceptions import InvalidInputError, ValidationError
+from aimlab.sag.modules.extract.config import (
     ExtractBaseConfig,
     ExtractionWritePlan,
 )
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     ExtractionExecutionOptions,
     ExtractionOptions,
     PersistedChunkSelector,
 )
-from zleap.sag.pipeline.contracts import WriteStatus
-from zleap.sag.pipeline.errors import UnsupportedStageOptionError
+from aimlab.sag.pipeline.contracts import WriteStatus
+from aimlab.sag.pipeline.errors import UnsupportedStageOptionError
 
 
 def test_normal_and_lite_write_plans_are_manifest_driven() -> None:
@@ -125,7 +125,7 @@ def test_manifest_locked_fields_still_rejected_when_tampered() -> None:
 
 def test_extraction_option_controls_write_plan() -> None:
     """ExtractionExecutionOptions 的开关要真正传导到 write_plan。"""
-    from zleap.sag.pipeline.options import ExtractionExecutionOptions
+    from aimlab.sag.pipeline.options import ExtractionExecutionOptions
 
     assert ExtractionExecutionOptions().write_event_entity_vectors is True
     assert (
@@ -207,7 +207,7 @@ async def test_missing_summary_extra_maps_to_public_capability_error(monkeypatch
     class Extractor:
         async def extract_batch(self, config):
             del config
-            raise MissingCapabilityError("install zleap-sag[summary]")
+            raise MissingCapabilityError("install aimlab-sag[summary]")
 
     adapter = BuiltinExtractAdapter(
         session_factory=object(),

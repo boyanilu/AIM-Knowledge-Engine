@@ -3,16 +3,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from zleap.sag._pipeline_adapters import _ReuseVectorResolver
-from zleap.sag._reuse_artifacts import ChunkReuseArtifact, VectorBinding
-from zleap.sag._source_reuse import vector_key
-from zleap.sag.core.adapters.models import ModelReuseIdentity, PreparedEmbeddingInput, VectorRecord
-from zleap.sag.exceptions import StateError
+from aimlab.sag._pipeline_adapters import _ReuseVectorResolver
+from aimlab.sag._reuse_artifacts import ChunkReuseArtifact, VectorBinding
+from aimlab.sag._source_reuse import vector_key
+from aimlab.sag.core.adapters.models import ModelReuseIdentity, PreparedEmbeddingInput, VectorRecord
+from aimlab.sag.exceptions import StateError
 
 
 def test_feature_snapshot_budget_does_not_truncate_values():
-    assert importlib.util.find_spec("zleap.sag._reuse_artifacts"), "missing bounded artifact codec"
-    from zleap.sag._reuse_artifacts import admit_snapshot_entry
+    assert importlib.util.find_spec("aimlab.sag._reuse_artifacts"), "missing bounded artifact codec"
+    from aimlab.sag._reuse_artifacts import admit_snapshot_entry
 
     state = {}
     assert admit_snapshot_entry(state, "a", {"values": [1.0, 2.0]}, maximum_bytes=80)
@@ -21,8 +21,8 @@ def test_feature_snapshot_budget_does_not_truncate_values():
 
 
 def test_vector_values_reject_bool_nonfinite_and_wrong_dimension():
-    assert importlib.util.find_spec("zleap.sag._source_reuse"), "missing pure reuse matcher"
-    from zleap.sag._source_reuse import valid_vector
+    assert importlib.util.find_spec("aimlab.sag._source_reuse"), "missing pure reuse matcher"
+    from aimlab.sag._source_reuse import valid_vector
 
     assert valid_vector([1.0, 2.0], 2) == (1.0, 2.0)
     assert valid_vector([True, 2.0], 2) is None

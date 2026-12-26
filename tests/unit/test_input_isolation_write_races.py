@@ -9,18 +9,18 @@ from copy import deepcopy
 import pytest
 from openai.types import CreateEmbeddingResponse
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.core.adapters.models import Filter, VectorQuery
-from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-from zleap.sag.core.ai.embedding import EmbeddingClient
-from zleap.sag.operations import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.core.adapters.models import Filter, VectorQuery
+from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+from aimlab.sag.core.ai.embedding import EmbeddingClient
+from aimlab.sag.operations import (
     DeleteDataSourceRequest,
     DeleteSourceRequest,
     OperationContext,
     ProcessSourceRequest,
 )
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     ArticleSource,
     CancellationToken,
     ExtractionOptions,
@@ -282,7 +282,7 @@ async def test_failed_input_cleans_only_unreferenced_entity_vectors(
     """A 的实体补偿须保留 B 已发布的共享向量，也不能留下无引用实体。"""
     from sqlalchemy import select
 
-    from zleap.sag.db import Entity
+    from aimlab.sag.db import Entity
 
     model_responses.release_embedding.set()
     model_responses.fail_on_text = "A extracted fact"
@@ -347,7 +347,7 @@ async def test_slow_vector_write_keeps_its_operation_lease(tmp_path, model_respo
     """持锁的向量写入超过租约期间，不能因其阻塞了心跳而自行失效。"""
     from datetime import timedelta
 
-    from zleap.sag import _operation_store
+    from aimlab.sag import _operation_store
 
     model_responses.release_embedding.set()
     request = _request("slow", 1, "Document content awaiting slow vector storage.")
@@ -384,7 +384,7 @@ async def test_range_deletion_invalidates_completed_input_receipts(
     tmp_path, model_responses, monkeypatch, receipt_kind
 ):
     """终态回执也必须保留范围删除屏障，不能跨删除返回旧成功结果。"""
-    from zleap.sag.exceptions import LLMAuthError, StaleFenceError
+    from aimlab.sag.exceptions import LLMAuthError, StaleFenceError
 
     request = _request("initial", 1, "Completed source content. " * 5, vectors=False)
     if receipt_kind == "failed_process":

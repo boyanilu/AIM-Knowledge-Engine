@@ -13,17 +13,17 @@ from typing import Any
 
 import pytest
 
-from zleap.sag.config import EmbeddingConfig, EngineConfig, LLMConfig, RerankConfig
-from zleap.sag.core.adapters import Capability
-from zleap.sag.engine import _derive_search_capabilities
-from zleap.sag.modules.search.catalog import _production_capabilities, builtin_executor_specs
-from zleap.sag.modules.search.orchestrator import SearchOrchestrator
-from zleap.sag.modules.search.planning import SearchPlanResolver
-from zleap.sag.modules.search.registry import (
+from aimlab.sag.config import EmbeddingConfig, EngineConfig, LLMConfig, RerankConfig
+from aimlab.sag.core.adapters import Capability
+from aimlab.sag.engine import _derive_search_capabilities
+from aimlab.sag.modules.search.catalog import _production_capabilities, builtin_executor_specs
+from aimlab.sag.modules.search.orchestrator import SearchOrchestrator
+from aimlab.sag.modules.search.planning import SearchPlanResolver
+from aimlab.sag.modules.search.registry import (
     SearchExecutorRegistry,
     SearchProfileRegistry,
 )
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     EntityRecallOptions,
     MissingSearchCapabilityError,
     QueryProcessingOptions,

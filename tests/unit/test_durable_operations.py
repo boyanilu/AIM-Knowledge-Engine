@@ -10,22 +10,22 @@ from pathlib import Path
 import pytest
 from sqlalchemy import update
 
-import zleap.sag._operation_store as operation_store_module
-import zleap.sag.operations as operations_module
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag._operation_store import _generation_id, _payload_digest
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.db import SAGOperation
-from zleap.sag.db.clock import database_utcnow
-from zleap.sag.exceptions import (
+import aimlab.sag._operation_store as operation_store_module
+import aimlab.sag.operations as operations_module
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag._operation_store import _generation_id, _payload_digest
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.db import SAGOperation
+from aimlab.sag.db.clock import database_utcnow
+from aimlab.sag.exceptions import (
     ConfigError,
     OperationConflictError,
     ResourceBusyError,
     StaleFenceError,
     ValidationError,
 )
-from zleap.sag.operations import OperationCheckpoint, OperationContext, ProcessSourceRequest
-from zleap.sag.pipeline import SourceDescriptor, TextSource
+from aimlab.sag.operations import OperationCheckpoint, OperationContext, ProcessSourceRequest
+from aimlab.sag.pipeline import SourceDescriptor, TextSource
 
 DS_ID = "11111111-1111-1111-1111-111111111111"
 SOURCE_ID = "22222222-2222-2222-2222-222222222222"
@@ -411,7 +411,7 @@ async def test_chunk_checkpoint_merges_parallel_writes_and_checks_execution(tmp_
 async def test_reuse_transaction_rejects_takeover_after_stale_read(
     tmp_path, monkeypatch, action, changed
 ):
-    from zleap.sag.operations import SourceReuseOptions
+    from aimlab.sag.operations import SourceReuseOptions
 
     request = _request().model_copy(
         update={
@@ -490,8 +490,8 @@ async def test_reuse_transaction_rejects_takeover_after_stale_read(
 
 
 async def test_reuse_checkpoint_checks_live_fence_after_stale_read(tmp_path, monkeypatch):
-    from zleap.sag.db import SAGFence
-    from zleap.sag.operations import SourceReuseOptions
+    from aimlab.sag.db import SAGFence
+    from aimlab.sag.operations import SourceReuseOptions
 
     request = _request().model_copy(
         update={
@@ -544,7 +544,7 @@ async def test_reuse_checkpoint_checks_live_fence_after_stale_read(tmp_path, mon
 
 
 async def test_same_owner_previous_attempt_cannot_advance_or_fail_current_attempt(tmp_path):
-    from zleap.sag.operations import SourceReuseOptions
+    from aimlab.sag.operations import SourceReuseOptions
 
     request = _request().model_copy(
         update={
@@ -598,7 +598,7 @@ async def test_same_owner_previous_attempt_cannot_advance_or_fail_current_attemp
 
 
 async def test_reuse_snapshot_current_foreign_artifact_is_explicit_corruption(tmp_path):
-    from zleap.sag._reuse_artifacts import ChunkReuseArtifact, validate_reuse_state
+    from aimlab.sag._reuse_artifacts import ChunkReuseArtifact, validate_reuse_state
 
     artifact = ChunkReuseArtifact(
         data_source_id="foreign", logical_source_id="other", source_id="other", generation_id="g"
@@ -680,7 +680,7 @@ async def test_released_ledger_rows_replay_without_migration(tmp_path, stage):
 
     from sqlalchemy import DateTime
 
-    from zleap.sag.db import SAGFence, SAGOperation
+    from aimlab.sag.db import SAGFence, SAGOperation
 
     fixture = json.loads(
         (Path(__file__).parents[1] / "fixtures" / "durable_ledger_014.json").read_text()

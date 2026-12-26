@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from zleap.sag.core.storage.lancedb_store import LanceDBStore, _is_stale_snapshot_error
+from aimlab.sag.core.storage.lancedb_store import LanceDBStore, _is_stale_snapshot_error
 
 DIM = 16
 
@@ -36,11 +36,29 @@ def store(tmp_path) -> LanceDBStore:
     return LanceDBStore(str(tmp_path / "lancedb"))
 
 
+@pytest.mark.parametrize("dimensions", [1, 8])
+async def test_short_declared_embeddings_survive_reopen(tmp_path, store, dimensions):
+    vector = [1.0] * dimensions
+    index = "entity_vectors"
+    await store.create_declared_table(index, dimensions)
+    await store.index_document(index, {"vector": vector}, "match")
+    await store.close()
+
+    reopened = LanceDBStore(str(tmp_path / "lancedb"))
+    try:
+        await reopened.validate_declared_table(index, dimensions)
+        hits = await reopened.vector_search(index, "vector", vector)
+        assert [hit["id"] for hit in hits] == ["match"]
+        assert hits[0]["_score"] == pytest.approx(1.0)
+    finally:
+        await reopened.close()
+
+
 @pytest.fixture
 def vector_store(store: LanceDBStore):
     """Use the public VectorStore adapter at repository boundaries."""
-    from zleap.sag.config import LanceDBVectorConfig
-    from zleap.sag.core.adapters.defaults import LanceDBVectorStore
+    from aimlab.sag.config import LanceDBVectorConfig
+    from aimlab.sag.core.adapters.defaults import LanceDBVectorStore
 
     adapter = LanceDBVectorStore(LanceDBVectorConfig(path="unused"))
     adapter._client = store
@@ -376,8 +394,8 @@ async def test_repository_methods_use_neutral_vector_store(
     store: LanceDBStore, vector_store
 ) -> None:
     """曾硬编码 ES ["hits"]["hits"] 的仓库方法,现应在非 ES store 上正常返回(不再 TypeError)。"""
-    from zleap.sag.core.storage.repositories.entity_repository import EntityVectorRepository
-    from zleap.sag.core.storage.repositories.source_chunk_repository import SourceChunkRepository
+    from aimlab.sag.core.storage.repositories.entity_repository import EntityVectorRepository
+    from aimlab.sag.core.storage.repositories.source_chunk_repository import SourceChunkRepository
 
     await store.bulk_index("entity_vectors", _entities())
     await store.bulk_index("source_chunks", _chunks())
@@ -400,7 +418,7 @@ async def test_repository_methods_use_neutral_vector_store(
 
 async def test_base_bulk_index_delegates_to_store(vector_store) -> None:
     """BaseRepository.bulk_index 应委托 VectorStore.upsert。"""
-    from zleap.sag.core.storage.repositories.entity_repository import EntityVectorRepository
+    from aimlab.sag.core.storage.repositories.entity_repository import EntityVectorRepository
 
     repo = EntityVectorRepository(vector_store)
     stats = await repo.bulk_index("entity_vectors", _entities())
@@ -409,7 +427,7 @@ async def test_base_bulk_index_delegates_to_store(vector_store) -> None:
 
 async def test_entity_repository_bm25_end_to_end(store: LanceDBStore, vector_store) -> None:
     """Repository 通过中立 VectorStore 跑 LanceDB BM25 实体召回。"""
-    from zleap.sag.core.storage.repositories.entity_repository import EntityVectorRepository
+    from aimlab.sag.core.storage.repositories.entity_repository import EntityVectorRepository
 
     await store.bulk_index("entity_vectors", _entities())
     repo = EntityVectorRepository(vector_store)
@@ -419,7 +437,7 @@ async def test_entity_repository_bm25_end_to_end(store: LanceDBStore, vector_sto
 
 
 async def test_get_many_roundtrips_named_vectors_without_changing_scalar_reads(store, vector_store):
-    from zleap.sag.core.adapters.models import VectorRecord
+    from aimlab.sag.core.adapters.models import VectorRecord
 
     heading = [0.123456789] + [0.0] * (DIM - 1)
     content = [0.0, 0.987654321] + [0.0] * (DIM - 2)

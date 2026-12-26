@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from zleap.sag.modules.load.chunking import (
+from aimlab.sag.modules.load.chunking import (
     BlockType,
     InputDocument,
     PolicyBasedSourceChunkAssembler,

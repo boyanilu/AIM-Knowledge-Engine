@@ -9,15 +9,15 @@ from uuid import NAMESPACE_URL, uuid5
 import pytest
 from openai.types import CreateEmbeddingResponse
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.core.adapters.defaults import LanceDBVectorStore
-from zleap.sag.core.adapters.models import BulkResult, FailedItem
-from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-from zleap.sag.core.ai.embedding import EmbeddingClient
-from zleap.sag.observability import OperationEvent
-from zleap.sag.operations import DeleteSourceRequest, OperationContext, ProcessSourceRequest
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.core.adapters.defaults import LanceDBVectorStore
+from aimlab.sag.core.adapters.models import BulkResult, FailedItem
+from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+from aimlab.sag.core.ai.embedding import EmbeddingClient
+from aimlab.sag.observability import OperationEvent
+from aimlab.sag.operations import DeleteSourceRequest, OperationContext, ProcessSourceRequest
+from aimlab.sag.pipeline import (
     ArticleSource,
     CancellationToken,
     ChunkOptions,

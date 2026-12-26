@@ -8,17 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import (
     EmbeddingConfig,
     LanceDBVectorConfig,
     LLMConfig,
     RerankConfig,
     RuntimeLimits,
 )
-from zleap.sag.core.adapters.limited import LimitedLLMAdapter
-from zleap.sag.exceptions import ResourceBusyError
-from zleap.sag.runtime import RuntimeGovernor, RuntimeResource
+from aimlab.sag.core.adapters.limited import LimitedLLMAdapter
+from aimlab.sag.exceptions import ResourceBusyError
+from aimlab.sag.runtime import RuntimeGovernor, RuntimeResource
 
 
 async def test_engine_start_does_not_mutate_process_ai_configuration(tmp_path, monkeypatch) -> None:
@@ -195,7 +195,7 @@ async def test_governor_child_task_cannot_inherit_parent_reentrancy() -> None:
 
 
 async def test_token_cancel_after_slot_acquire_does_not_leak_capacity(monkeypatch) -> None:
-    from zleap.sag.pipeline import CancellationToken
+    from aimlab.sag.pipeline import CancellationToken
 
     governor = RuntimeGovernor(RuntimeLimits(mutation_concurrency=1))
     token = CancellationToken()

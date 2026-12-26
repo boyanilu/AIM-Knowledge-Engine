@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from zleap.sag.modules.load.chunking import (
+from aimlab.sag.modules.load.chunking import (
     BlockType,
     MarkdownBlockParser,
     MarkdownCodeChunker,
@@ -10,7 +10,7 @@ from zleap.sag.modules.load.chunking import (
     MarkdownInputNormalizer,
     StructuredBlock,
 )
-from zleap.sag.pipeline import ChunkOptions, ChunkStage, ParseStage, SourceDescriptor, TextSource
+from aimlab.sag.pipeline import ChunkOptions, ChunkStage, ParseStage, SourceDescriptor, TextSource
 
 
 def _parse(content: str):
