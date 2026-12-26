@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE", "LICENSES/*.txt", "THIRD_PARTY_NOTICES.md"]
-authors = [{ name = "Zleap Team", email = "contact@zleap.ai" }]
+authors = [{ name = "aimlab" }]
 keywords = ["ai-agents", "memory", "rag", "knowledge-graph", "retrieval", "llm", "vector-database"]
 classifiers = [
   "Development Status :: 4 - Beta",

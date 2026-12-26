@@ -27,6 +27,7 @@ uv run --no-sync python -c "import aimlab.sag as sag; print(sag.__version__, sag
 | 名称 | 用途 |
 | --- | --- |
 | `AIM-Knowledge-Engine` | Git 仓库和项目 |
+| `aimlab` | 发行方，见安装包的 `Author` 字段 |
 | `aimlab-sag` | 依赖声明和安装元数据 |
 | `aimlab.sag` | Python 导入路径，例如 `from aimlab.sag import DataEngine, EngineConfig` |
 
