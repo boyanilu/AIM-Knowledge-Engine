@@ -1030,7 +1030,7 @@ async def test_pause_while_waiting_for_mutation_slot_releases_lease(tmp_path, mo
         async with engine._governor.slot(RuntimeResource.MUTATION):
             task = asyncio.create_task(engine.process_source(request, cancellation=token))
             try:
-                await asyncio.wait_for(claimed.wait(), 2)
+                await asyncio.wait_for(claimed.wait(), timeout=_STAGE_START_TIMEOUT)
                 token.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, 0.3)
