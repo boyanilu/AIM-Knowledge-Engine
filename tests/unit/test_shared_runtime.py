@@ -169,6 +169,8 @@ async def _cancel_during_cleanup(task, entered, resume, attempts=1):
         # Cleanup is shielded from cancellation. Leaving this gate closed on
         # timeout would strand the task and hang event-loop teardown.
         resume.set()
+        if not entered.is_set():
+            task.cancel()
         await asyncio.wait_for(
             asyncio.gather(task, return_exceptions=True), timeout=_STORAGE_TIMEOUT
         )
