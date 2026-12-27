@@ -229,6 +229,66 @@ async def test_multi_match_boost(store: LanceDBStore) -> None:
     assert (await store.get_document("source_chunks", "c1"))["content"] == "learn python basics"
 
 
+async def test_fts_upgrades_legacy_index_once_and_keeps_scoped_words(store, tmp_path) -> None:
+    from lancedb.index import FTS
+
+    table = "source_chunks"
+    await store.bulk_index(
+        table,
+        [
+            {
+                "id": key,
+                "data_source_id": source,
+                "content": text,
+                "content_vector": unit(0),
+            }
+            for key, source, text in (
+                ("a", "s1", "航空发动机的轴承温度超过设计限制时应当立即停机检查"),
+                ("b", "s1", "工作压力 ZX-150传感器 monitors pressure"),
+                ("c", "s1", "press the button"),
+                ("d", "s2", "轴承"),
+            )
+        ],
+    )
+    tbl = await store._open_table(table)
+    await tbl.create_index("content", config=FTS())
+    before = await tbl.version()
+    query = {
+        "bool": {
+            "must": [{"match": {"content": "轴承"}}],
+            "filter": [{"term": {"data_source_id": "s1"}}],
+        }
+    }
+    assert [r["id"] for r in await store.search(table, query, size=1)] == ["a"]
+    upgraded = await tbl.version()
+    assert upgraded > before
+    await store.close()
+
+    reopened = LanceDBStore(str(tmp_path / "lancedb"))
+    try:
+        for term in ("传感器", "ZX-150", "pressure"):
+            hits = await reopened.search(table, {"match": {"content": term}})
+            assert [r["id"] for r in hits] == ["b"]
+        current = await reopened._open_table(table)
+        assert await current.version() == upgraded
+        assert await reopened.count_documents(table) == 4
+        vector_hits = await reopened.vector_search(table, "content_vector", unit(0), size=4)
+        assert {hit["id"] for hit in vector_hits} == {"a", "b", "c", "d"}
+    finally:
+        await reopened.close()
+
+
+async def test_fts_failure_does_not_mark_the_column_ready(store, monkeypatch) -> None:
+    await store.bulk_index("source_chunks", _chunks())
+    tbl = await store._open_table("source_chunks")
+    query = {"match": {"content": "python"}}
+    with monkeypatch.context() as patch:
+        patch.setattr(tbl, "create_index", AsyncMock(side_effect=OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            await store.search("source_chunks", query)
+    assert len(await store.search("source_chunks", query)) == 2
+
+
 async def test_fts_freshness_after_write(store: LanceDBStore) -> None:
     """建 FTS 索引后再写入的新行也应可检索(写后 optimize/刷新)。"""
     await store.bulk_index("source_chunks", _chunks())

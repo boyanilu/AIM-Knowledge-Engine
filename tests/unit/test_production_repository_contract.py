@@ -128,6 +128,25 @@ async def test_es_store_keeps_vector_fields_for_explicit_lexical_requests() -> N
     )
 
 
+async def test_es_uses_standard_subfields_for_single_characters_and_english() -> None:
+    raw_client = MagicMock()
+    raw_client.search = AsyncMock(return_value={"hits": []})
+    store = ESVectorStore()
+    store._client = raw_client
+    for query in ("油", "the", "A-150"):
+        await store.query(
+            "source_chunks",
+            VectorQuery(text=query, text_fields=("heading^2", "content", "heading.keyword")),
+        )
+        assert raw_client.search.await_args.kwargs["query"]["multi_match"]["fields"] == [
+            "heading.standard^2",
+            "content.standard",
+            "heading.keyword",
+        ]
+    await store.query("source_chunks", VectorQuery(text="轴承 ZX-150", text_fields=("heading^2",)))
+    assert raw_client.search.await_args.kwargs["query"]["multi_match"]["fields"] == ["heading^2"]
+
+
 async def test_entity_queries_use_boosts_and_scope_without_deletion_filters() -> None:
     store = ContractStore()
     repository = EntityVectorRepository(store)  # type: ignore[arg-type]

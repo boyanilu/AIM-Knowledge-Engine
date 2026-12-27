@@ -100,12 +100,16 @@ class ElasticsearchClient:
         props: dict[str, Any] = {}
         for field in decl.keyword_fields + decl.array_fields:
             props[field] = {"type": "keyword"}
-        for field in decl.text_fields:
-            props[field] = {"type": "text"}
-        for field in decl.text_keyword_fields:
+        for field in decl.text_fields + decl.text_keyword_fields:
+            # CJK bigrams disambiguate adjacent characters. Also keep the
+            # original analysis for single characters, English and identifiers.
+            subfields = {"standard": {"type": "text", "analyzer": "standard"}}
+            if field in decl.text_keyword_fields:
+                subfields["keyword"] = {"type": "keyword"}
             props[field] = {
                 "type": "text",
-                "fields": {"keyword": {"type": "keyword"}},
+                "analyzer": "cjk",
+                "fields": subfields,
             }
         for field in decl.stored_text_fields:
             props[field] = {"type": "text", "index": False}
@@ -162,12 +166,23 @@ class ElasticsearchClient:
             if actual_mapping is None:
                 diffs.append(f"{index}.{field}: 缺少 mapping")
                 continue
-            for key in ("type", "dims", "index", "similarity", "enabled"):
+            for key in ("type", "dims", "index", "similarity", "enabled", "analyzer"):
                 if key in expected_mapping and actual_mapping.get(key) != expected_mapping[key]:
                     diffs.append(
                         f"{index}.{field}.{key}: {actual_mapping.get(key)!r} "
                         f"!= {expected_mapping[key]!r}"
                     )
+            if "analyzer" in expected_mapping:
+                if actual_mapping.get("search_analyzer", "cjk") != "cjk":
+                    diffs.append(f"{index}.{field}.search_analyzer: expected cjk")
+                standard = actual_mapping.get("fields", {}).get("standard", {})
+                if (
+                    standard.get("type") != "text"
+                    or standard.get("analyzer") != "standard"
+                    or standard.get("search_analyzer", "standard") != "standard"
+                    or standard.get("index") is False
+                ):
+                    diffs.append(f"{index}.{field}.standard: expected standard text analysis")
         # 存量 ES 索引可能保留旧字段；合同只约束当前声明字段，不拒绝 mapping 超集。
         if diffs:
             raise StorageSchemaMismatchError(
