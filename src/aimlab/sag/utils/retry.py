@@ -5,10 +5,11 @@ OpenAI/LiteLLM 异常或 HTTP 状态码，避免两套 AI 重试语义再次耦�
 """
 
 import asyncio
+import sqlite3
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy import exc as sa
 
 from aimlab.sag.exceptions import InvalidInputError, RetryableError, StateError
 
@@ -16,35 +17,41 @@ ResultT = TypeVar("ResultT")
 
 
 def is_retryable_db_error(error: Exception) -> bool:
-    """
-    判断数据库错误是否可重试
-
-    Args:
-        error: 异常对象
-
-    Returns:
-        True 表示可重试，False 表示不可重试
-    """
-    if isinstance(error, OperationalError):
-        error_str = str(error)
-        # 死锁和锁等待超时可重试
-        if "1213" in error_str or "Deadlock" in error_str:
-            return True
-        if "1205" in error_str or "Lock wait timeout" in error_str:
-            return True
-        # 连接丢失可重试
-        if "2013" in error_str or "Lost connection" in error_str:
-            return True
-        # 连接超时可重试
-        if "2003" in error_str or "Can't connect" in error_str:
-            return True
-        # 其他 OperationalError 不可重试（如语法错误）
+    """Classify the driver error without matching SQL text or bound parameters."""
+    if isinstance(error, (sa.IntegrityError, sa.ProgrammingError, sa.DataError)):
         return False
-
-    # IntegrityError（唯一键冲突）不可重试
-    if isinstance(error, IntegrityError):
-        return False
-
+    if isinstance(error, (sa.TimeoutError, sa.DisconnectionError)):
+        return True
+    if isinstance(error, sa.DBAPIError):
+        if error.connection_invalidated:
+            return True
+        cause = error.orig
+        if cause is None:
+            return False
+        state = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+        if isinstance(state, str):
+            return state.startswith("08") or state in {"40001", "40P01", "55P03", "57P01", "57P03"}
+        if isinstance(cause, (ConnectionError, TimeoutError, BlockingIOError)):
+            return True
+        if isinstance(error, sa.OperationalError):
+            if cause.args and cause.args[0] in (1205, 1213, 2003, 2006, 2013):
+                return True
+            # Some drivers supply only the original server diagnostic.
+            if (
+                str(cause)
+                .lower()
+                .startswith(("deadlock", "lock wait timeout", "lost connection", "can't connect"))
+            ):
+                return True
+            if isinstance(cause, OSError) and cause.errno is None:
+                return "database lock" in str(cause).lower()
+    else:
+        cause = error
+    if isinstance(cause, sqlite3.OperationalError):
+        code = getattr(cause, "sqlite_errorcode", 0) & 0xFF
+        return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(cause).startswith(
+            ("database is locked", "database table is locked", "database schema is locked")
+        )
     return False
 
 
@@ -90,8 +97,8 @@ def is_retryable_error(error: Exception) -> bool:
         return True
 
     # 数据库错误
-    if is_retryable_db_error(error):
-        return True
+    if isinstance(error, (sa.SQLAlchemyError, sqlite3.Error)):
+        return is_retryable_db_error(error)
 
     # 网络错误
     if is_retryable_network_error(error):
