@@ -8,7 +8,7 @@ for the public Python API and the exact engine revisions used by AIM Knowledge B
 ### 0.1.0 (unreleased)
 
 - **Adapter migration.** Custom vector stores must implement `insert_many`,
-  `read_vector_batches`, `delete_partition` and `lexical_unavailable_reason`.
+  `read_vector_batches` and `delete_partition`.
   Return the physical vector width from `validate_schema_object` when present.
   Use an `AdapterRegistry` for each configuration and bind source handles through
   `EngineRuntime` to share clients, pools and concurrency limits.

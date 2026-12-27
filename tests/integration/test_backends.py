@@ -162,7 +162,7 @@ _BACKENDS = [
         True,
     ),
     ("postgres_pgvector", _postgres, [("PG_HOST", 5432, "PG_PORT")], False),
-    ("oceanbase", _oceanbase, [("OB_HOST", 2881, "OB_PORT")], False),
+    ("oceanbase", _oceanbase, [("OB_HOST", 2881, "OB_PORT")], None),
 ]
 
 
@@ -214,9 +214,29 @@ async def test_pipeline_on_backend(
         assert ext.event_count > 0, f"{backend_id}: 应抽取出事件"
         assert ext.data_source_id == ing.data_source_id
 
+        if has_bm25 is None:
+            from sqlalchemy import text
+
+            from aimlab.sag.core.adapters import Capability, Filter, VectorQuery
+            from aimlab.sag.core.storage.oceanbase_lexical import _supports_fulltext
+
+            async with engine.resources.relational.engine().connect() as conn:
+                has_bm25 = _supports_fulltext(str(await conn.scalar(text("SELECT OB_VERSION()"))))
+            vector = engine.resources.vector
+            assert (Capability.LEXICAL_SEARCH in vector.capabilities) == has_bm25
+            if has_bm25:
+                hits = await vector.query(
+                    "source_chunks",
+                    VectorQuery(
+                        text="Acme",
+                        text_fields=("heading^2", "content"),
+                        filters=Filter.eq("data_source_id", ing.data_source_id),
+                    ),
+                )
+                assert hits and all(hit.score > 0 for hit in hits)
         strategies = ["vector", "atomic", "full_expand"]
         for strategy in strategies:
-            # Bare pgvector and OceanBase cannot run lexical entity recall.
+            # Bare pgvector and older OceanBase deployments lack lexical recall.
             fallback = "vector" if strategy == "full_expand" and not has_bm25 else None
             res = await engine.search(
                 SearchRequest(

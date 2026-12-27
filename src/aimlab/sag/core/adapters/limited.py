@@ -9,6 +9,7 @@ from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, TypeVar
 
+from aimlab.sag.core.adapters.capabilities import Capability
 from aimlab.sag.core.adapters.models import (
     BulkResult,
     ModelReuseIdentity,
@@ -148,10 +149,18 @@ class LimitedVectorStore:
         self.inner = inner
         self._governor = governor
         self.provider = inner.provider
-        self.capabilities = inner.capabilities
         self._write_guard: ContextVar[Callable[[], AbstractAsyncContextManager[None]] | None] = (
             ContextVar("vector_write_guard", default=None)
         )
+
+    @property
+    def capabilities(self) -> frozenset[Capability]:
+        # SQL-backed stores can discover additional capabilities during schema validation.
+        return self.inner.capabilities
+
+    @property
+    def lexical_unavailable_reason(self) -> str | None:
+        return getattr(self.inner, "lexical_unavailable_reason", None)
 
     @contextmanager
     def _bind_write_guard(

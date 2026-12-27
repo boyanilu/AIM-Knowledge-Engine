@@ -6,7 +6,7 @@
   标量 → longtext/bigint/double/tinyint;其它 → json)。维度按首个向量长度确定(与 pgvector 一致)。
 - kNN:``cosine_distance(col, '[...]')``,``_score = 1 - 距离``;有向量索引时 ``ORDER BY ... APPROXIMATE``
   (ANN),否则精确暴力(仍正确);filter_query(ES bool/term/terms/range/exists)→ SQL WHERE。
-- BM25/词法退化为 ``LIKE``（非真 BM25），故不声明 LEXICAL_SEARCH。
+- V4.3.5 BP1 及以上的单列 NGRAM 全文索引使用 MATCH ... AGAINST，自然语言模式按 BM25 排序。
 
 前置:OceanBase **V4.3.3+**,且租户需配 ``ob_vector_memory_limit_percentage>0`` 方可建/用向量索引;
 未配置时索引创建失败 → 自动降级为精确检索(带告警),功能仍可用。
@@ -32,6 +32,8 @@ from aimlab.sag.core.storage.index_schemas import (
 from aimlab.sag.core.storage.index_schemas import (
     is_vector as _is_vector,
 )
+from aimlab.sag.core.storage.lexical import split_lexical
+from aimlab.sag.core.storage.oceanbase_lexical import OceanBaseFullText, ranked_matches
 from aimlab.sag.exceptions import ConfigError, StorageModeError, StorageSchemaMismatchError
 from aimlab.sag.utils import get_logger
 
@@ -119,6 +121,7 @@ class OceanBaseVectorStore:
         self._embedding_dimensions = embedding_dimensions
         self._runtime = runtime
         self._ready_tables: set[str] = set()
+        self.fulltext = OceanBaseFullText()
         self._approx_cols: set[str] = set()  # "table.col" 已成功建向量索引 → 可用 APPROXIMATE
 
     # ── 底层:向量侧专属 OceanBase runtime────────────────────
@@ -214,6 +217,7 @@ class OceanBaseVectorStore:
         # exposes the auxiliary BTREEs and generated columns instead.
         async with self._engine().connect() as conn:
             rows = (await conn.execute(text(f"SHOW INDEX FROM `{table}`"))).mappings().all()
+            await self.fulltext.validate(conn, table, rows)
         self._approx_cols = {key for key in self._approx_cols if not key.startswith(f"{table}.")}
         for row in rows:
             if (
@@ -222,6 +226,22 @@ class OceanBaseVectorStore:
                 and row.get("Visible", "YES") == "YES"
             ):
                 self._approx_cols.add(f"{table}.{row['Column_name']}")
+
+    async def detect_lexical_support(self) -> bool:
+        """Inspect an existing vector database without creating tables or loading models."""
+        names = await self.schema_table_names()
+        async with self._engine().connect() as conn:
+            if not await self.fulltext.supported(conn):
+                return False
+            for table in MODE_INDEX_NAMES[self._storage_mode]:
+                if table not in names:
+                    self.fulltext.forget(table)
+                    continue
+                try:
+                    await self.fulltext.validate(conn, table)
+                except StorageSchemaMismatchError:
+                    return False
+        return self.fulltext.unavailable_reason is None
 
     async def create_declared_table(self, index: str, dimensions: int) -> None:
         """仅在物理表完全不存在时创建当前模式的完整表。"""
@@ -400,6 +420,7 @@ class OceanBaseVectorStore:
             if sql_type.startswith("VECTOR("):
                 vector_columns.append(col)
         async with self._engine().begin() as conn:
+            columns.extend(await self.fulltext.keys(conn, table))
             await conn.execute(
                 text(
                     f"CREATE TABLE IF NOT EXISTS `{table}` ({', '.join(columns)}) DEFAULT CHARSET=utf8mb4"
@@ -516,7 +537,7 @@ class OceanBaseVectorStore:
             result = await conn.execute(text(sql), params)
             return [_decode_row(index, dict(r._mapping)) for r in result.fetchall()]
 
-    # ── search(match → LIKE 降级;term/terms 过滤)───────────
+    # ── search(列级 BM25 加权以及精确过滤)───────────
     async def search(
         self,
         index: str,
@@ -533,15 +554,9 @@ class OceanBaseVectorStore:
             return {"total": 0, "max_score": 0, "hits": []} if return_full_response else []
         where, params = self._translate_filter(query)
         sort = tuple(kwargs.pop("sort", ()))
-        match = self._extract_match(query)
-        if match:
-            f, txt = match
-            params["m"] = f"%{txt}%"
-            match_where = f"`{_ident(f)}` LIKE :m"
-            where = f"({where}) AND {match_where}" if where else match_where
+        lexical = split_lexical(query)
         cols = await self._scalar_columns(table, include_vector)
         select_sql = _select_columns(index, cols)
-        where_sql = f"WHERE {where}" if where else ""
         order_sql = ""
         if sort:
             parts: list[str] = []
@@ -554,49 +569,40 @@ class OceanBaseVectorStore:
                     ]
                 )
             order_sql = "ORDER BY " + ", ".join(parts)
-        sql = (
-            f"SELECT {select_sql} FROM `{table}` {where_sql} "
-            f"{order_sql} LIMIT {int(size)} OFFSET {int(from_)}"
-        )
+        if lexical is not None:
+            if self.fulltext.unavailable_reason is not None:
+                raise ConfigError(f"OceanBase 词法检索不可用: {self.fulltext.unavailable_reason}")
+            sql = ranked_matches(
+                table,
+                *lexical,
+                params,
+                projection=select_sql,
+                where=where,
+                limit=int(size),
+                offset=int(from_),
+            )
+        else:
+            where_sql = f"WHERE {where}" if where else ""
+            sql = (
+                f"SELECT {select_sql} FROM `{table}` {where_sql} "
+                f"{order_sql} LIMIT {int(size)} OFFSET {int(from_)}"
+            )
         async with self._engine().connect() as conn:
             rows = [
                 _decode_row(index, dict(r._mapping))
                 for r in (await conn.execute(text(sql), params)).fetchall()
             ]
-        if return_full_response:
-            return {
-                "total": len(rows),
-                "max_score": 1.0 if rows else 0,
-                "hits": [
-                    {"id": r.get("id"), "score": 1.0, "source": r, "index": index} for r in rows
-                ],
-            }
-        return rows
-
-    @staticmethod
-    def _extract_match(query: dict[str, Any] | None) -> tuple[str, str] | None:
-        def _parse(node: dict[str, Any]) -> tuple[str, str] | None:
-            if "multi_match" in node:
-                mm = node["multi_match"]
-                fields = mm.get("fields", [])
-                first = fields[0].split("^")[0] if fields else ""
-                return (first, str(mm.get("query", ""))) if first else None
-            if "match" in node:
-                ((f, v),) = node["match"].items()
-                text_val = v.get("query") if isinstance(v, dict) else v
-                return f, str(text_val)
-            return None
-
-        if not query:
-            return None
-        found = _parse(query)
-        if found:
-            return found
-        if "bool" in query:
-            for c in query["bool"].get("must", []):
-                if isinstance(c, dict) and (parsed := _parse(c)):
-                    return parsed
-        return None
+        scores = [float(row.pop("_score")) if lexical else 1.0 for row in rows]
+        if not return_full_response:
+            return rows
+        return {
+            "total": len(rows),
+            "max_score": max(scores, default=0),
+            "hits": [
+                {"id": row.get("id"), "score": score, "source": row, "index": index}
+                for row, score in zip(rows, scores, strict=True)
+            ],
+        }
 
     # ── 元信息 ──────────────────────────────────────────────
     async def _table_exists(self, table: str) -> bool:
@@ -707,6 +713,7 @@ class OceanBaseVectorStore:
         async with self._engine().begin() as conn:
             await conn.execute(text(f"DROP TABLE IF EXISTS `{_table_ident(index)}`"))
         self._ready_tables.discard(_table_ident(index))
+        self.fulltext.forget(index)
         self._approx_cols = {
             key for key in self._approx_cols if not key.startswith(f"{_table_ident(index)}.")
         }

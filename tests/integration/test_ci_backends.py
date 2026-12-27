@@ -128,10 +128,10 @@ async def test_provision_write_restart_search_delete(tmp_path):
             [stored] = await store.query("source_chunks", lookup)
             [match] = await store.query("source_chunks", nearest)
             assert stored.id and match.id == stored.id
-            if config.vector.provider == "elasticsearch":
-                lexical = VectorQuery(filters=filters, text="migration", limit=1)
-                [word] = await store.query("source_chunks", lexical)
-                assert word.id == stored.id
+            # Both CI deployments must have working full-text indexes after reopen.
+            lexical = VectorQuery(filters=filters, text="migration", limit=1)
+            [word] = await store.query("source_chunks", lexical)
+            assert word.id == stored.id
 
             deleted = await reopened.delete_data_source(
                 DeleteDataSourceRequest(context=_context(namespace, 2), data_source_id=namespace)

@@ -144,7 +144,6 @@ class _VectorStoreOperations:
     """Neutral contract implemented on top of the current backend client methods."""
 
     provider: str
-    capabilities: frozenset[Capability]
     _storage_mode: str
 
     def _raw(self) -> Any:
@@ -1112,12 +1111,28 @@ class ParadeDBVectorStoreAdapter(_VectorStoreOperations):
 class OceanBaseVectorStoreAdapter(_VectorStoreOperations):
     """使用专属 OceanBase runtime 的向量后端。
 
-    OceanBase 向量全文为 LIKE 降级,非真 BM25,故不声明 LEXICAL_SEARCH;
-    需要真词法检索的生产 Profile 会被 capability 校验显式拒绝（与 pgvector 一致）。
+    仅在启动校验通过后声明 NGRAM 全文检索能力。
     """
 
     provider = "oceanbase"
-    capabilities = frozenset({Capability.VECTOR_KNN, Capability.FILTERED_KNN})
+
+    @property
+    def lexical_unavailable_reason(self) -> str | None:
+        fulltext = getattr(self._client, "fulltext", None)
+        return (
+            fulltext.unavailable_reason if fulltext is not None else "oceanbase_fts_not_validated"
+        )
+
+    @property
+    def capabilities(self) -> frozenset[Capability]:
+        available = {Capability.VECTOR_KNN, Capability.FILTERED_KNN}
+        if self.lexical_unavailable_reason is None:
+            available.add(Capability.LEXICAL_SEARCH)
+        return frozenset(available)
+
+    async def detect_lexical_support(self) -> bool:
+        """Read-only capability check for clients that have no running engine."""
+        return await self._raw().detect_lexical_support()
 
     def __init__(
         self,

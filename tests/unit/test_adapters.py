@@ -317,6 +317,9 @@ async def test_all_vector_providers_expose_the_same_neutral_contract(provider: s
     store._client = backend
 
     assert isinstance(store, VectorStore)
+    if provider == "oceanbase":
+        assert store.lexical_unavailable_reason == "oceanbase_fts_not_validated"
+        assert Capability.LEXICAL_SEARCH not in store.capabilities
     assert not hasattr(store, "raw")
     result = await store.upsert(
         "entity_vectors",
