@@ -5,7 +5,7 @@
 The engine has its own version. See [compatibility and migration](docs/aim-compatibility.md)
 for the public Python API and the exact engine revisions used by AIM Knowledge Base.
 
-### 0.1.0 (unreleased)
+### 0.1.0
 
 - **Adapter migration.** Custom vector stores must implement `insert_many`,
   `read_vector_batches` and `delete_partition`.
@@ -19,6 +19,9 @@ for the public Python API and the exact engine revisions used by AIM Knowledge B
   progress. Use `document_configuration_digest`, `partitions`, `storage` and
   `vector_rebuild` for identity, snapshot I/O, cleanup and rebuilds. Untitled
   chunks reuse their content vector. Existing snapshots remain readable.
+  Resume interrupted partition cleanup with `storage.pending_partition_delete`.
+  Bulk imports now compare timestamps at the destination's precision and
+  reject unpublished articles and out-of-scope parent events.
 - **Servers.** Configure TLS for MySQL-compatible connections. Store images on
   the selected backend and inspect vector dimensions before switching generations.
   Rebuild trial Elasticsearch and OceanBase indexes before switching versions.

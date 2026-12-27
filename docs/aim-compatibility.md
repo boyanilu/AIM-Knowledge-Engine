@@ -11,6 +11,7 @@
 | `v0.0.7` | `zleap-sag 0.15.0` | 上游发行包 |
 | `a39d574` | `aimlab-sag 0.0.1` | `81624d1` |
 | `0e144aa` | `aimlab-sag 0.0.2` | `1ea1a00` |
+| [平台集成 PR #94](https://github.com/boyanilu/AIM-Knowledge-Base/pull/94) | `aimlab-sag 0.1.0` | 以该 PR 中三份锁文件的提交及 SHA-256 为准 |
 
 表中的开发提交只代表该次集成。部署时以同一平台提交的锁文件为准。每次更新归档都要运行平台的 `tests/test_dependency_policy.py`，并验证 DSH 启动握手和实际安装包。
 

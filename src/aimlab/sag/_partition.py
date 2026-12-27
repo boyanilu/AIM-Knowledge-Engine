@@ -10,6 +10,8 @@ from aimlab.sag.exceptions import InvalidInputError, SagError, StateError, Stora
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+    from aimlab.sag.operations import DeleteDataSourceRequest
+
 
 def _validate_id(source: str) -> None:
     # DataSource and its foreign keys use CHAR(36). Reject values a driver might
@@ -64,6 +66,111 @@ async def partition_exists(sessions: async_sessionmaker[AsyncSession], data_sour
         raise
     except Exception as exc:
         raise StorageError("Could not inspect the partition owner") from exc
+
+
+async def pending_partition_delete(
+    sessions: async_sessionmaker[AsyncSession],
+    data_source_id: str,
+    *,
+    owner_id: str,
+    request_digest: str,
+) -> DeleteDataSourceRequest | None:
+    """Recover the caller's unfinished input-isolated range delete, without claiming it.
+
+    Only the current range fence can identify a command. Re-submit the returned
+    request through DataEngine.delete_data_source to recheck the execution lease
+    and both fences under the normal mutation guard.
+    """
+    from sqlalchemy import inspect, select
+
+    from aimlab.sag._operation_store import _INPUT_GUARD, _isolation_scope, _payload_digest
+    from aimlab.sag.db import SAGFence, SAGOperation
+    from aimlab.sag.exceptions import OperationConflictError, StaleFenceError
+    from aimlab.sag.operations import DeleteDataSourceRequest
+
+    _validate_id(data_source_id)
+    if not owner_id or not request_digest:
+        raise InvalidInputError("Expected an owner and request digest for delete recovery")
+    try:
+        async with sessions() as session:
+            if _missing_sqlite_file(session):
+                return None
+            connection = await session.connection()
+            if not await connection.run_sync(
+                lambda conn: inspect(conn).has_table(SAGFence.__tablename__)
+            ):
+                return None
+            scope = _isolation_scope("range-delete", data_source_id)
+            fence = await session.get(SAGFence, scope)
+            if fence is None:
+                return None
+            row = await session.scalar(
+                select(SAGOperation).where(
+                    SAGOperation.data_source_id == data_source_id,
+                    SAGOperation.operation_id == fence.operation_id,
+                )
+            )
+            if (
+                row is None
+                or row.operation_id != fence.operation_id
+                or row.data_source_id != data_source_id
+                or row.operation_type != "delete_data_source"
+                or row.source_id is not None
+                or row.generation_id is not None
+                or row.fence_scope != scope
+                or fence.fence_scope != scope
+                or row.fence_token != fence.fence_token
+            ):
+                raise OperationConflictError("Range delete does not match its fence")
+            if row.status == "succeeded" or (row.status == "failed" and row.retryable is False):
+                return None
+            if not (
+                row.status in ("accepted", "running")
+                or (row.status == "failed" and row.retryable is True)
+            ) or row.checkpoint not in (
+                "accepted",
+                "delete_hidden",
+                "vectors_deleted",
+                "relations_deleted",
+            ):
+                raise StateError("Invalid pending range delete status")
+
+            payload = dict(row.request_payload or {})
+            guard = payload.pop(_INPUT_GUARD, None)
+            parent_scope = _isolation_scope("delete-epoch", data_source_id)
+            epoch = await session.get(SAGFence, parent_scope)
+            if (
+                not isinstance(guard, dict)
+                or type(guard.get("delete_epoch")) is not int
+                or epoch is None
+                or epoch.fence_scope != parent_scope
+                or epoch.operation_id != row.operation_id
+                or epoch.fence_token != guard.get("delete_epoch")
+            ):
+                raise StaleFenceError("Pending delete no longer owns the partition epoch")
+            request = DeleteDataSourceRequest.model_validate(payload)
+            context = request.context
+            if (
+                request.data_source_id != data_source_id
+                or context.owner_id != owner_id
+                or row.owner_id not in (None, owner_id)
+                or context.operation_id != row.operation_id
+                or context.idempotency_key != row.idempotency_key
+                or context.request_digest != request_digest
+                or row.request_digest != request_digest
+                or context.isolation != "input"
+                or context.fence_scope != data_source_id
+                or context.fence_token != row.fence_token
+                or _payload_digest(request) != row.payload_digest
+            ):
+                raise OperationConflictError(
+                    "Pending range delete does not match the caller's command"
+                )
+            return request
+    except SagError:
+        raise
+    except Exception as exc:
+        raise StorageError("Could not recover the pending partition delete") from exc
 
 
 async def delete_unpublished_partition_rows(

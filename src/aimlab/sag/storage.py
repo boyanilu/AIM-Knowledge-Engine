@@ -7,7 +7,11 @@
 
 from typing import Any
 
-from aimlab.sag._partition import delete_unpublished_partition_rows, partition_exists
+from aimlab.sag._partition import (
+    delete_unpublished_partition_rows,
+    partition_exists,
+    pending_partition_delete,
+)
 from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     LanceDBVectorConfig,
@@ -88,6 +92,7 @@ __all__ = [
     "inspect_lancedb_indexes",
     "inspect_vector_dimensions",
     "partition_exists",
+    "pending_partition_delete",
     "prepare_vector_generation",
     "sqlite_has_content",
     "vector_generation_name",
