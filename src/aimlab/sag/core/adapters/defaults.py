@@ -988,10 +988,9 @@ class OceanBaseVectorStoreAdapter(_VectorStoreOperations):
 
     @property
     def lexical_unavailable_reason(self) -> str | None:
+        fulltext = getattr(self._client, "fulltext", None)
         return (
-            self._client.fulltext.unavailable_reason
-            if self._client is not None
-            else "oceanbase_fts_not_validated"
+            fulltext.unavailable_reason if fulltext is not None else "oceanbase_fts_not_validated"
         )
 
     @property
