@@ -18,16 +18,18 @@ from typing import TYPE_CHECKING, Any, Never, TypeVar, cast
 
 from aimlab.sag import _bootstrap
 from aimlab.sag.core import resources
-from aimlab.sag.core.adapters import Capability
+from aimlab.sag.core.adapters import Capability, VectorDeleteCallback
 from aimlab.sag.exceptions import ConfigError, InvalidInputError, SagError, StateError
 from aimlab.sag.runtime import RuntimeGovernor, RuntimeResource
 from aimlab.sag.utils import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
+    from typing import Literal
 
     from aimlab.sag._operation_store import OperationStore
     from aimlab.sag._record_store import KnowledgeRecordStore
+    from aimlab.sag._shared_runtime import EngineRuntime
     from aimlab.sag.config import EngineConfig
     from aimlab.sag.core.resources import ResourceContainer
     from aimlab.sag.core.storage.repositories import RepositoryBundle
@@ -58,11 +60,13 @@ if TYPE_CHECKING:
         PipelineComponents,
         PipelinePlan,
         PipelineRunResult,
+        SearchOptions,
         SearchRequest,
         SearchResult,
         SourceDescriptor,
         SourceInput,
         StageObserver,
+        VectorRecallResult,
     )
     from aimlab.sag.queries import SearchPage, SearchPageRequest
     from aimlab.sag.records import (
@@ -143,16 +147,11 @@ def _derive_search_capabilities(
     container: ResourceContainer,
 ) -> frozenset[Capability]:
     """根据当前实例的后端和模型配置推导搜索能力。"""
-    capabilities: set[Capability] = {
-        Capability.GRAPH_RELATION_LOOKUP,
-        Capability.LLM_STRUCTURED_OUTPUT,
-        *container.vector.capabilities,
-    }
-    if config.rerank is not None:
-        capabilities.add(Capability.RERANK)
-    if config.jev is not None:
-        capabilities.add(Capability.JEV)
-    return frozenset(capabilities)
+    from aimlab.sag.strategies import search_capabilities
+
+    return search_capabilities(
+        container.vector, jev=config.jev is not None, rerank=config.rerank is not None
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +214,7 @@ class DataEngine:
         health_check: bool = True,
         observer: EngineObserver | None = None,
         _components: PipelineComponents | None = None,
+        _runtime: EngineRuntime | None = None,
     ) -> None:
         if config.storage_mode not in ("normal", "lite"):
             from aimlab.sag.exceptions import ConfigError
@@ -238,7 +238,11 @@ class DataEngine:
         self._observer = observer
         self._components = _components
         self._started = False
-        self._governor = RuntimeGovernor(config.runtime_limits)
+        self._runtime = _runtime
+        self._lifecycle_lock = asyncio.Lock()
+        self._governor = (
+            _runtime._governor if _runtime is not None else RuntimeGovernor(config.runtime_limits)
+        )
 
         # 运行时组件(start 后就绪)
         self._resources: ResourceContainer | None = None
@@ -276,8 +280,36 @@ class DataEngine:
         return cls(config, health_check=False, observer=observer, _components=components)
 
     # ── 生命周期 ──────────────────────────────────────────────
+    async def _acquire_resources(self) -> ResourceContainer:
+        if self._runtime is not None:
+            return await self._runtime._acquire(self._config)
+        return resources.build_container(self._config, governor=self._governor)
+
+    async def _release_resources(self) -> None:
+        runtime = getattr(self, "_runtime", None)
+        if runtime is not None:
+            # A cancelled caller must not strand a lease or interrupt the last client close.
+            release = asyncio.create_task(runtime._release())
+            try:
+                await asyncio.shield(release)
+            except asyncio.CancelledError:
+                await release
+                raise
+        elif self._resources is not None:
+            await self._resources.aclose()
+
+    async def _prepare_schema(self, *, explicit_init: bool) -> None:
+        if self._runtime is not None:
+            await self._runtime._initialize_schema(self, explicit_init=explicit_init)
+        else:
+            await self._initialize_storage_schema(explicit_init=explicit_init)
+
     @_normalize_errors("start")
     async def start(self) -> None:
+        async with self._lifecycle_lock:
+            await self._start()
+
+    async def _start(self) -> None:
         self._assert_storage_mode_unchanged()
         if self._started:
             return
@@ -304,8 +336,7 @@ class DataEngine:
 
         _bootstrap.ensure_local_dirs(self._config)
 
-        # 构建当前实例独占的资源容器(DI 单一事实来源)
-        self._resources = resources.build_container(self._config, governor=self._governor)
+        self._resources = await self._acquire_resources()
 
         try:
             self._session_factory = self._resources.relational.session_factory()
@@ -316,7 +347,7 @@ class DataEngine:
 
             # create_all 不能发现旧表缺字段；独立扫描器必须先识别/校验，再按 provider
             # 规则只补当前模式缺失的完整表，并在创建后复检。
-            await self._initialize_storage_schema(explicit_init=False)
+            await self._prepare_schema(explicit_init=False)
 
             # 惰性导入和组件实例化必须位于 schema 复检之后。
             from aimlab.sag import guard
@@ -434,7 +465,7 @@ class DataEngine:
                 )
                 await self._guard.warmup()
             self._started = True
-        except Exception:
+        except BaseException:
             # 启动失败:回滚上下文/资源,不留半初始化状态
             await self._rollback_start()
             raise
@@ -449,7 +480,7 @@ class DataEngine:
             pass
         try:
             if self._resources is not None:
-                await self._resources.aclose()
+                await self._release_resources()
         except Exception:
             pass
         self._resources = None
@@ -465,6 +496,10 @@ class DataEngine:
 
     @_normalize_errors("aclose")
     async def aclose(self) -> None:
+        async with getattr(self, "_lifecycle_lock", nullcontext()):
+            await self._close()
+
+    async def _close(self) -> None:
         if not self._started:
             return
         try:
@@ -482,7 +517,7 @@ class DataEngine:
                         await self._image_enricher.aclose()
                 finally:
                     if self._resources is not None:
-                        await self._resources.aclose()
+                        await self._release_resources()
         finally:
             self._resources = None
             self._session_factory = self._repositories = None
@@ -806,18 +841,22 @@ class DataEngine:
 
         已有表会先经过逐字段/约束校验；本方法不会 ALTER、DROP 或迁移旧表。
         """
+        async with self._lifecycle_lock:
+            await self._init_schema()
+
+    async def _init_schema(self) -> None:
         self._assert_storage_mode_unchanged()
         if self._started:
-            await self._initialize_storage_schema(explicit_init=True)
+            await self._prepare_schema(explicit_init=True)
             return
 
         _bootstrap.ensure_local_dirs(self._config)
-        self._resources = resources.build_container(self._config, governor=self._governor)
+        self._resources = await self._acquire_resources()
         try:
             if self._health_check:
                 await self._resources.relational.ping()
             self._session_factory = self._resources.relational.session_factory()
-            await self._initialize_storage_schema(explicit_init=True)
+            await self._prepare_schema(explicit_init=True)
         finally:
             await self._rollback_start()
 
@@ -1172,24 +1211,89 @@ class DataEngine:
         self, vector: list[float], *, top_k: int = 3, publications: tuple[str, ...] | None = None
     ) -> list[dict[str, Any]]:
         """Search only the bound data source, optionally limited to published revisions."""
-        from aimlab.sag.config import LanceDBVectorConfig, PgVectorConfig
-        from aimlab.sag.multimodal import ImageIndex, ImageScope
+        from aimlab.sag.multimodal import ImageIndex, ImageIndexInputError, ImageScope
 
         self._require_started()
         source = self._data_source_id
         if not source:
             raise InvalidInputError("Image search requires a bound data_source_id")
         config = self._config.vector
-        if not isinstance(config, (LanceDBVectorConfig, PgVectorConfig)):
-            raise ConfigError("Image search needs LanceDB or pgvector")
+        if config is None:
+            raise ConfigError("Image search requires a vector store")
+        try:
+            index = ImageIndex.open(config)
+        except ImageIndexInputError as exc:
+            raise ConfigError("The configured vector store cannot open an image index") from exc
         scope = ImageScope(
             source_ids=(source,),
             publications_by_source={source: publications} if publications is not None else None,
         )
         async with self._governor.slot(RuntimeResource.SEARCH):
-            return await asyncio.to_thread(
-                ImageIndex.open(config).search, vector, scope=scope, top_k=top_k
+            return await asyncio.to_thread(index.search, vector, scope=scope, top_k=top_k)
+
+    @_normalize_errors("recall_vectors")
+    async def recall_vectors(
+        self,
+        query: str | list[float],
+        *,
+        sources: Mapping[str, tuple[str, ...] | None],
+        return_type: Literal["chunk", "event"] = "chunk",
+        top_k: int = 10,
+    ) -> VectorRecallResult:
+        """Recall visible candidates per field from text or an existing query vector.
+
+        Each data source maps to the permitted source IDs. None permits all its
+        visible inputs, while an empty sequence permits none.
+        """
+        from aimlab.sag.pipeline import SearchOptions, VectorRecallResult
+        from aimlab.sag.pipeline.recall import _recall_sources, _recall_vectors
+
+        self._require_started()
+        options = SearchOptions(strategy="vector", return_type=return_type, top_k=top_k)
+        started_at = perf_counter()
+        try:
+            allowed = _recall_sources(sources)
+            if not allowed:
+                result = VectorRecallResult()
+            else:
+                if self._components is not None:
+                    raise ConfigError("Vector recall requires engine-managed storage")
+                async with self._governor.slot(RuntimeResource.SEARCH):
+                    ids = (
+                        ()
+                        if None in allowed.values()
+                        else tuple(
+                            dict.fromkeys(i for group in allowed.values() if group for i in group)
+                        )
+                    )
+                    visibility = await self._resolve_active_generations(tuple(allowed), ids)
+                    result = await _recall_vectors(
+                        self.resources,
+                        visibility,
+                        allowed,
+                        query,
+                        events=return_type == "event",
+                        top_k=options.top_k,
+                        dimensions=self._config.embedding.schema_dimensions,
+                    )
+        except Exception as exc:
+            await self._emit_search_event(
+                options,
+                outcome=self._search_failure_outcome(exc),
+                duration_seconds=perf_counter() - started_at,
+                paged=False,
+                resumed=False,
             )
+            raise
+        await self._emit_search_event(
+            options,
+            outcome="succeeded",
+            duration_seconds=perf_counter() - started_at,
+            paged=False,
+            resumed=False,
+            result_count=result.result_count,
+        )
+        return result
 
     @_normalize_errors("search")
     async def search(
@@ -1242,7 +1346,7 @@ class DataEngine:
                 )
         except Exception as exc:
             await self._emit_search_event(
-                request,
+                request.options,
                 outcome=self._search_failure_outcome(exc),
                 duration_seconds=perf_counter() - started_at,
                 paged=False,
@@ -1250,7 +1354,7 @@ class DataEngine:
             )
             raise
         await self._emit_search_event(
-            request,
+            request.options,
             outcome="succeeded",
             duration_seconds=perf_counter() - started_at,
             paged=False,
@@ -1310,7 +1414,7 @@ class DataEngine:
                     )
         except Exception as exc:
             await self._emit_search_event(
-                request,
+                request.options,
                 outcome=self._search_failure_outcome(exc),
                 duration_seconds=perf_counter() - started_at,
                 paged=True,
@@ -1318,7 +1422,7 @@ class DataEngine:
             )
             raise
         await self._emit_search_event(
-            request,
+            request.options,
             outcome="succeeded",
             duration_seconds=perf_counter() - started_at,
             paged=True,
@@ -1331,7 +1435,7 @@ class DataEngine:
 
     async def _emit_search_event(
         self,
-        request: SearchRequest,
+        options: SearchOptions,
         *,
         outcome: SearchOutcome | str,
         duration_seconds: float,
@@ -1350,8 +1454,8 @@ class DataEngine:
             self._observer,
             SearchEvent(
                 outcome=SearchOutcome(outcome),
-                strategy=SearchStrategyMetric.from_strategy(request.options.strategy),
-                return_type=request.options.return_type,
+                strategy=SearchStrategyMetric.from_strategy(options.strategy),
+                return_type=options.return_type,
                 paged=paged,
                 resumed=resumed,
                 duration_seconds=duration_seconds,
@@ -3075,19 +3179,26 @@ class DataEngine:
             raise InvalidInputError("delete_source requires DeleteSourceRequest")
         return await self._run_delete_operation(request)
 
-    async def delete_data_source(self, request: DeleteDataSourceRequest) -> OperationResult:
+    async def delete_data_source(
+        self,
+        request: DeleteDataSourceRequest,
+        *,
+        on_vector_progress: VectorDeleteCallback | None = None,
+    ) -> OperationResult:
         """Durably hide and remove this engine namespace while retaining fences."""
         from aimlab.sag.operations import DeleteDataSourceRequest
 
         if not isinstance(request, DeleteDataSourceRequest):
             raise InvalidInputError("delete_data_source requires DeleteDataSourceRequest")
-        return await self._run_delete_operation(request)
+        return await self._run_delete_operation(request, on_vector_progress=on_vector_progress)
 
     async def _run_delete_operation(
         self,
         request: DeleteSourceRequest | DeleteDataSourceRequest,
+        *,
+        on_vector_progress: VectorDeleteCallback | None = None,
     ) -> OperationResult:
-        from aimlab.sag.operations import DeleteSourceRequest
+        from aimlab.sag.operations import DeleteDataSourceRequest, DeleteSourceRequest
 
         call_started_at = perf_counter()
         self._require_started()
@@ -3105,6 +3216,14 @@ class DataEngine:
             else await store.begin_delete_data_source(request)
         )
         if state.status == "succeeded" or (state.status == "failed" and not state.retryable):
+            if state.status == "succeeded" and isinstance(request, DeleteDataSourceRequest):
+                # Older workers could report success after SQL cascades hid vector IDs.
+                async with self._governor.slot(RuntimeResource.MUTATION):
+                    async with store.guard_partition_replay(request) as retired:
+                        if retired:
+                            await self.resources.vector.delete_partition(
+                                request.data_source_id, on_progress=on_vector_progress
+                            )
             await self._emit_operation_event(
                 state,
                 kind="replayed",
@@ -3132,6 +3251,12 @@ class DataEngine:
             if request.context.isolation is not None
             else {}
         )
+
+        async def delete_entity_vectors(ids: tuple[str, ...]) -> None:
+            if isinstance(request, DeleteSourceRequest):
+                await self._delete_vector_groups(((repositories.entities, ids),))
+
+        partition_swept = False
         try:
             async with self._operation_lease(request, **delete_kwargs):
                 async with self._governor.slot(RuntimeResource.MUTATION):
@@ -3142,6 +3267,21 @@ class DataEngine:
                             raise StateError("durable delete operation is missing")
                         checkpoint = str(execution.state.checkpoint)
                         checkpoint_started_at = perf_counter()
+                        if (
+                            isinstance(request, DeleteDataSourceRequest)
+                            and checkpoint
+                            in {"delete_hidden", "vectors_deleted", "relations_deleted"}
+                            and not partition_swept
+                        ):
+                            # Always sweep the hidden range, even when no SQL children survive.
+                            # Retry one idempotent sweep per execution, including old checkpoints.
+                            async with store.guard_vector_write(
+                                request, execution_attempt=claimed.state.attempts
+                            ):
+                                await self.resources.vector.delete_partition(
+                                    request.data_source_id, on_progress=on_vector_progress
+                                )
+                            partition_swept = True
                         if checkpoint == "accepted":
                             state = await store.prepare_delete(request, **delete_kwargs)
                         elif checkpoint == "delete_hidden":
@@ -3152,21 +3292,21 @@ class DataEngine:
                                 )
                             else:
                                 async with store.write_coordination():
-                                    await self._delete_vector_groups(
-                                        [
-                                            (repositories.source_chunks, batch.chunk_ids),
-                                            (repositories.events, batch.event_ids),
-                                            (repositories.event_entities, batch.association_ids),
-                                        ]
-                                    )
+                                    if isinstance(request, DeleteSourceRequest):
+                                        await self._delete_vector_groups(
+                                            [
+                                                (repositories.source_chunks, batch.chunk_ids),
+                                                (repositories.events, batch.event_ids),
+                                                (
+                                                    repositories.event_entities,
+                                                    batch.association_ids,
+                                                ),
+                                            ]
+                                        )
                                     state = await store.apply_delete_batch(
                                         request,
                                         batch,
-                                        delete_entity_vectors=lambda ids: (
-                                            self._delete_vector_groups(
-                                                ((repositories.entities, ids),)
-                                            )
-                                        ),
+                                        delete_entity_vectors=delete_entity_vectors,
                                         **delete_kwargs,
                                     )
                         elif checkpoint == "vectors_deleted":
@@ -3514,38 +3654,69 @@ class DataEngine:
             )
         return self._operation_store
 
-    async def _ensure_source(self) -> str:
+    @_normalize_errors("ensure_data_source")
+    async def ensure_data_source(self, name: str, description: str | None = None) -> str:
+        """Provision this bound data source if absent, preserving existing metadata."""
+        self._require_started()
+        if self._data_source_id is None or self._components is not None:
+            raise StateError("Data source provisioning requires a bound storage engine")
+        if (
+            not name.strip()
+            or len(name) > 100
+            or (description is not None and len(description) > 255)
+        ):
+            raise InvalidInputError("Invalid data source metadata")
+        return await self._ensure_source(name=name, description=description)
+
+    async def _ensure_source(
+        self, *, name: str | None = None, description: str | None = None
+    ) -> str:
         """确保 DataSource 存在,返回 data_source_id(不存在则创建)。"""
         from sqlalchemy import select
-        from sqlalchemy.exc import IntegrityError
+        from sqlalchemy.exc import IntegrityError, OperationalError
 
-        from aimlab.sag.db import DataSource
+        from aimlab.sag.db import DataSource, SAGDataSourceManifest
 
         if not self._data_source_id:
             self._data_source_id = str(uuid.uuid4())
-
-        async with self._session_factory() as session:
-            exists = await session.execute(
-                select(DataSource.id).where(DataSource.id == self._data_source_id)
-            )
-            if exists.scalar_one_or_none() is None:
-                session.add(
-                    DataSource(
-                        id=self._data_source_id,
-                        name=f"sag-{uuid.uuid4().hex[:8]}",
-                        description="created by aimlab-sag DataEngine",
+        source_id = self._data_source_id
+        stmt = select(DataSource.id).where(DataSource.id == source_id)
+        sqlite = (
+            self._config.relational is not None and self._config.relational.provider == "sqlite"
+        )
+        for attempt in range(4):
+            try:
+                async with self._session_factory() as session:
+                    existing = await session.scalar(stmt)
+                    if existing is not None:
+                        if existing != source_id:
+                            raise StateError("Ambiguous data source identifier")
+                        return source_id
+                    # A retired range has no DataSource row to lock. Its manifest
+                    # serializes recreation with a legacy delete's repair sweep,
+                    # including first adoption of input isolation by a new writer.
+                    previous = await session.get(
+                        SAGDataSourceManifest, source_id, with_for_update=True
                     )
-                )
-                try:
-                    await session.commit()
-                except IntegrityError:
-                    # Two engines may both observe a missing namespace. The loser of the
-                    # primary-key race is successful only when the requested row now exists;
-                    # unrelated integrity failures must still surface.
-                    await session.rollback()
-                    raced = await session.execute(
-                        select(DataSource.id).where(DataSource.id == self._data_source_id)
+                    if previous is not None and previous.data_source_id != source_id:
+                        raise StateError("Ambiguous data source identifier")
+                    session.add(
+                        DataSource(
+                            id=source_id,
+                            name=name or f"sag-{uuid.uuid4().hex[:8]}",
+                            description=description if name else "created by aimlab-sag DataEngine",
+                        )
                     )
-                    if raced.scalar_one_or_none() is None:
-                        raise
-        return self._data_source_id
+                    try:
+                        await session.commit()
+                    except IntegrityError:
+                        # Accept a concurrent insert only after verifying the exact namespace.
+                        await session.rollback()
+                        if await session.scalar(stmt) != source_id:
+                            raise
+                    return source_id
+            except OperationalError as exc:
+                if not sqlite or attempt == 3 or "database is locked" not in str(exc).lower():
+                    raise
+                await asyncio.sleep(0.08 * (2**attempt))
+        raise StateError("Data source provisioning did not complete")

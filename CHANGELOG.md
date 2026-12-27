@@ -1,9 +1,47 @@
 # Changelog
 
-All notable changes to this project are documented here.
-Format: [Keep a Changelog](https://keepachangelog.com/); versioning: [SemVer](https://semver.org/).
+## AIM Knowledge Engine (`aimlab-sag`)
 
-## Unreleased
+The engine has its own version. See [compatibility and migration](docs/aim-compatibility.md)
+for the public Python API and the exact engine revisions used by AIM Knowledge Base.
+
+### 0.1.0
+
+- **Adapter migration.** Custom vector stores must implement `insert_many`,
+  `read_vector_batches` and `delete_partition`.
+  Return the physical vector width from `validate_schema_object` when present.
+  Use an `AdapterRegistry` for each configuration and bind source handles through
+  `EngineRuntime` to share clients, pools and concurrency limits.
+- **Retrieval.** Use `readers` and `DataEngine.recall_vectors` for published
+  generations. Graph reads leave deleted rows untouched. Check `available_strategies`
+  against validated backend capabilities. LanceDB now requires 0.34 or newer.
+- **Ingestion and recovery.** Preserve retryable embedding failures and per-chunk
+  progress. Use `document_configuration_digest`, `partitions`, `storage` and
+  `vector_rebuild` for identity, snapshot I/O, cleanup and rebuilds. Untitled
+  chunks reuse their content vector. Existing snapshots remain readable.
+  Resume interrupted partition cleanup with `storage.pending_partition_delete`.
+  Bulk imports now compare timestamps at the destination's precision and
+  reject unpublished articles and out-of-scope parent events.
+- **Servers.** Configure TLS for MySQL-compatible connections. Store images on
+  the selected backend and inspect vector dimensions before switching generations.
+  Rebuild trial Elasticsearch and OceanBase indexes before switching versions.
+  See [Chinese text search](README.md#中文全文检索与旧索引) and
+  [OceanBase setup](docs/oceanbase.md).
+
+### 0.0.2
+
+Added multimodal embedding inputs, image fingerprints and image indexes for
+LanceDB and pgvector. See [upgrading image indexes](docs/aim-compatibility.md#图片向量升级).
+
+### 0.0.1
+
+Introduced the independent `aimlab-sag` distribution and `aimlab.sag` namespace,
+based on `zleap-sag 0.15.0`. Existing storage paths, configuration keys and
+deterministic identifiers were retained.
+
+## Upstream history (`zleap-sag`)
+
+The following entries describe the original upstream distribution.
 
 ## [0.15.0] - 2026-10-16
 

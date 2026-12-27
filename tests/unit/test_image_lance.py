@@ -6,6 +6,7 @@ from threading import Barrier
 import pyarrow as pa
 import pytest
 
+from aimlab.sag.multimodal import ImageIndex
 from aimlab.sag.multimodal.lance import (
     LanceImageStore,
     image_table_dimensions,
@@ -47,19 +48,21 @@ def _row(
 def test_probe_and_legacy_column_upgrade_are_non_destructive(tmp_path):
     path = tmp_path / "lancedb"
     store = LanceImageStore(path)
+    assert ImageIndex.open_lance_table(path) is None
     assert store.dimensions(strict=True) is None
     assert not list(store.rows(_BOOK))
     assert not store.nearest(_BOOK, [1, 0], 1)
     store.merge(_BOOK, 2, [], replace=True, keep_urls=())
     assert not path.exists()
 
-    schema = image_table_schema(2)
+    schema = ImageIndex.lance_table_schema(2)
     legacy = schema.remove(schema.get_field_index("input_fingerprint"))
-    db = store.connect()
+    db = ImageIndex.connect_lance(path)
     table = db.create_table(IMAGE_TABLE_NAME, schema=legacy)
     old = _row(publication=None)
     del old["input_fingerprint"]
     table.add([old])
+    assert ImageIndex.lance_table_dimensions(ImageIndex.open_lance_table(path).schema) == 2
     assert store.dimensions(strict=True) == 2
     old_scope = ImageScope(publication=(_SOURCE, "doc", None))
     assert list(store.rows(old_scope, columns=("input_fingerprint",))) == [

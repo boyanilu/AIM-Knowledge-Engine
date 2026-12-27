@@ -94,6 +94,22 @@ def test_heading_strict_isolates_neighbour_context_but_keeps_intra_chunk_context
     )
 
 
+async def test_default_progress_reports_each_tenth_chunk_and_final_remainder() -> None:
+    chunks = [SimpleNamespace(id=f"c{i}", rank=i, source_type="ARTICLE") for i in range(12)]
+    cached = {
+        chunk.id: ChunkExtractionSuccess(events=(), stats=ExtractionGenerationStats())
+        for chunk in chunks
+    }
+    observed = []
+    await _extractor()._process_chunks_with_agents(
+        chunks,
+        _config(chunk_ids=tuple(cached)),
+        cached_chunks=cached,
+        on_progress=lambda completed, total: observed.append((completed, total)),
+    )
+    assert observed == [(10, 12), (12, 12)]
+
+
 async def test_concurrent_progress_uses_monotonic_completion_count(monkeypatch, caplog) -> None:
     extractor = _extractor()
     chunks = [

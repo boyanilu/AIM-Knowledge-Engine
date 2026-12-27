@@ -8,6 +8,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 from aimlab.sag.exceptions import ValidationError as SagValidationError
 from aimlab.sag.models.base import pipelineBaseModel
+from aimlab.sag.pipeline.embedding_inputs import DEFAULT_EVENT_CONTENT_LENGTH
 from aimlab.sag.pipeline.options import ExtractionLimits, RelatedEventContextOptions
 
 
@@ -66,6 +67,8 @@ class ExtractBaseConfig(pipelineBaseModel):
     write_plan: ExtractionWritePlan
 
     max_concurrency: int = Field(default=5, ge=1, le=100)
+    # Observer policy is not an extraction input or part of a persisted checkpoint.
+    progress_interval: int = Field(default=10, ge=1, strict=True, exclude=True)
     request_rejection_retries: int = Field(default=1, ge=0, le=2)
     request_recovery_min_chars: int = Field(default=400, ge=100, le=10_000)
     embedding_batch_size: int = Field(default=10, ge=1, le=100)
@@ -75,7 +78,7 @@ class ExtractBaseConfig(pipelineBaseModel):
     # 默认 1 保持历史串行行为；平台适配层从 RuntimeLimits 填充真实值。
     embedding_concurrency: int = Field(default=1, ge=1, le=64)
     vector_write_concurrency: int = Field(default=1, ge=1, le=64)
-    embedding_max_length: int = Field(default=500, ge=100, le=1_000)
+    embedding_max_length: int = Field(default=DEFAULT_EVENT_CONTENT_LENGTH, ge=100, le=1_000)
     chunk_min_length: int = Field(default=20, ge=0)
     filter_image_sections: bool = False
 

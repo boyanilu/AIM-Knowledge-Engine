@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from aimlab.sag.core.adapters.capabilities import Capability
@@ -14,9 +14,11 @@ from aimlab.sag.core.adapters.models import (
     BulkResult,
     ModelReuseIdentity,
     PreparedEmbeddingInput,
+    VectorDeleteCallback,
     VectorHit,
     VectorQuery,
     VectorRecord,
+    VectorTableResult,
 )
 
 
@@ -64,6 +66,28 @@ class VectorStore(Protocol):
 
     async def upsert(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult: ...
 
+    async def insert_many(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
+        """Insert fresh IDs only. Report existing IDs as failures without overwriting them."""
+        ...
+
+    def read_vector_batches(
+        self,
+        collection: str,
+        fields: Sequence[str],
+        *,
+        ids: Sequence[str] | None = None,
+        data_source_id: str | None = None,
+        required_fields: Sequence[str] = (),
+        batch_size: int = 500,
+    ) -> AsyncIterator[Any]:
+        """Yield Arrow RecordBatches of id, data_source_id and selected float32 vectors.
+
+        Select by IDs, or by partition for VECTOR_SCAN stores. With IDs, data_source_id
+        is a routing hint. Verify the returned partition before using a row. Missing
+        records or null required fields are omitted. No result ordering is guaranteed.
+        """
+        ...
+
     async def get_many(self, collection: str, ids: Sequence[str]) -> list[VectorRecord]: ...
 
     async def query(self, collection: str, request: VectorQuery) -> list[VectorHit]: ...
@@ -72,13 +96,26 @@ class VectorStore(Protocol):
         """Idempotently delete IDs; already-absent IDs count as succeeded."""
         ...
 
+    async def delete_partition(
+        self, data_source_id: str, *, on_progress: VectorDeleteCallback | None = None
+    ) -> tuple[VectorTableResult, ...]:
+        """Remove a retired partition. The caller must keep writers out until completion.
+
+        Report the plan before the first write and a receipt per collection in plan order.
+        A failed batch raises instead of returning a partial success. Replays are safe.
+        Use DataEngine.delete_data_source for a live, managed namespace.
+        """
+        ...
+
     async def publish(self, collections: Sequence[str]) -> None:
         """Make all prior writes query-visible before an external manifest switch."""
         ...
 
     async def schema_object_names(self) -> frozenset[str]: ...
 
-    async def validate_schema_object(self, name: str, dimensions: int | None) -> None: ...
+    async def validate_schema_object(self, name: str, dimensions: int | None) -> int | None:
+        """Validate the schema and return its physical vector width, or None if absent."""
+        ...
 
     async def create_schema_object(self, name: str, dimensions: int) -> None: ...
 

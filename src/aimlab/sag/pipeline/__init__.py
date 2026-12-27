@@ -40,6 +40,11 @@ from aimlab.sag.pipeline.contracts import (
     TextSource,
     WriteStatus,
 )
+from aimlab.sag.pipeline.embedding_inputs import (
+    chunk_embedding_inputs,
+    event_embedding_inputs,
+    relation_embedding_input,
+)
 from aimlab.sag.pipeline.errors import (
     ChunkingError,
     ExtractionBatchFailure,
@@ -89,13 +94,14 @@ from aimlab.sag.pipeline.options import (
     SelectionOptions,
     VectorPolicy,
 )
-from aimlab.sag.pipeline.parse import ParseStage, SourceReaderRegistry
+from aimlab.sag.pipeline.parse import ParseStage, SourceReaderRegistry, markdown_image_references
 from aimlab.sag.pipeline.ports import (
     EventLoaderAdapter,
     ImageEnricher,
     PipelineComponents,
     SearchScopeResolver,
 )
+from aimlab.sag.pipeline.recall import VectorRecallResult
 from aimlab.sag.pipeline.runner import (
     ChunkStep,
     ExtractStep,
@@ -208,5 +214,10 @@ __all__ = [
     "UnsupportedStageOptionError",
     "UnknownSearchStrategyError",
     "VectorPolicy",
+    "VectorRecallResult",
     "WriteStatus",
+    "chunk_embedding_inputs",
+    "event_embedding_inputs",
+    "markdown_image_references",
+    "relation_embedding_input",
 ]

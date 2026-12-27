@@ -71,14 +71,14 @@ async def test_new_range_delete_can_finish_after_permanent_failure(
     instance, chunk_ids = engine
     deletion = DeleteDataSourceRequest(context=_context("delete", 2), data_source_id=_RANGE_ID)
     vector = instance.resources.vector
-    original_delete = vector.delete
-    pending_vectors = []
+    original_delete = vector.delete_partition
+    pending_partitions = []
 
-    async def unavailable(collection, ids):
-        pending_vectors.append((collection, tuple(ids)))
+    async def unavailable(partition, **kwargs):
+        pending_partitions.append(partition)
         raise StorageError("provider rejected deletion", retryable=False)
 
-    monkeypatch.setattr(vector, "delete", unavailable)
+    monkeypatch.setattr(vector, "delete_partition", unavailable)
     failed = await instance.delete_data_source(deletion)
     assert failed.status == "failed" and failed.retryable is False
     assert failed.checkpoint == "delete_hidden"
@@ -96,7 +96,7 @@ async def test_new_range_delete_can_finish_after_permanent_failure(
             )
     assert await instance.delete_data_source(deletion) == committed_failure
 
-    monkeypatch.setattr(vector, "delete", original_delete)
+    monkeypatch.setattr(vector, "delete_partition", original_delete)
     replacement = DeleteDataSourceRequest(
         context=_context("replacement-delete", 3), data_source_id=_RANGE_ID
     )
@@ -106,9 +106,8 @@ async def test_new_range_delete_can_finish_after_permanent_failure(
     assert await instance.delete_data_source(replacement) == committed
     for chunk_id in chunk_ids:
         assert await instance.read_chunk(_SOURCE_ID, chunk_id) is None
-    assert pending_vectors
-    for collection, ids in pending_vectors:
-        assert not await vector.get_many(collection, ids)
+    assert pending_partitions == [_RANGE_ID]
+    assert not await vector.get_many("source_chunks", chunk_ids)
     with pytest.raises(StaleFenceError):
         await instance.delete_data_source(deletion)
 
@@ -117,16 +116,16 @@ async def test_running_range_delete_still_blocks_replacement_and_writers(engine,
     instance, _ = engine
     deletion = DeleteDataSourceRequest(context=_context("delete", 1), data_source_id=_RANGE_ID)
     vector = instance.resources.vector
-    original_delete = vector.delete
+    original_delete = vector.delete_partition
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def delayed_delete(collection, ids):
+    async def delayed_delete(partition, **kwargs):
         started.set()
         await release.wait()
-        return await original_delete(collection, ids)
+        return await original_delete(partition, **kwargs)
 
-    monkeypatch.setattr(vector, "delete", delayed_delete)
+    monkeypatch.setattr(vector, "delete_partition", delayed_delete)
     running = asyncio.create_task(instance.delete_data_source(deletion))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
@@ -148,12 +147,12 @@ async def test_retryable_range_delete_keeps_exact_replay_path(engine, monkeypatc
     instance, _ = engine
     deletion = DeleteDataSourceRequest(context=_context("delete", 1), data_source_id=_RANGE_ID)
     vector = instance.resources.vector
-    original_delete = vector.delete
+    original_delete = vector.delete_partition
 
-    async def unavailable(collection, ids):
+    async def unavailable(partition, **kwargs):
         raise StorageError("provider temporarily unavailable", retryable=True)
 
-    monkeypatch.setattr(vector, "delete", unavailable)
+    monkeypatch.setattr(vector, "delete_partition", unavailable)
     failed = await instance.delete_data_source(deletion)
     assert failed.status == "failed" and failed.retryable is True
     with pytest.raises(ResourceBusyError):
@@ -162,6 +161,25 @@ async def test_retryable_range_delete_keeps_exact_replay_path(engine, monkeypatc
                 context=_context("replacement-delete", 2), data_source_id=_RANGE_ID
             )
         )
-    monkeypatch.setattr(vector, "delete", original_delete)
+    monkeypatch.setattr(vector, "delete_partition", original_delete)
     result = await instance.delete_data_source(deletion)
     assert result.status == "succeeded", result.failure_message
+
+
+async def test_ready_delete_replay_preserves_new_unpublished_input(engine, committed_receipt):
+    from aimlab.sag.core.adapters import VectorRecord
+
+    instance, _ = engine
+    deletion = DeleteDataSourceRequest(context=_context("delete", 2), data_source_id=_RANGE_ID)
+    result = await instance.delete_data_source(deletion)
+    assert result.status == "succeeded"
+    committed = await committed_receipt(instance, result)
+    # The new command has been admitted but has not published its manifest yet.
+    request = _processing_request("replacement")
+    request = request.model_copy(update={"context": _context("replacement", 3)})
+    await instance._operations().begin_process(request)
+    store = instance.resources.vector
+    rows = [VectorRecord("new", {"data_source_id": _RANGE_ID}, {"content_vector": [1.0] * 32})]
+    assert (await store.upsert("source_chunks", rows)).success_count == 1
+    assert await instance.delete_data_source(deletion) == committed
+    assert await store.get_many("source_chunks", ["new"])

@@ -18,6 +18,8 @@
 """
 
 from aimlab.sag.__about__ import __version__
+from aimlab.sag._document_identity import document_configuration_digest
+from aimlab.sag._shared_runtime import EngineRuntime
 from aimlab.sag.config import EngineConfig
 from aimlab.sag.engine import DataEngine
 from aimlab.sag.exceptions import SagError
@@ -32,15 +34,19 @@ from aimlab.sag.observability import (
     SearchStrategyMetric,
 )
 from aimlab.sag.status import EngineCapabilities, EngineHealth, SchemaStatus
+from aimlab.sag.strategies import available_strategies
 
 __all__ = [
     "__version__",
+    "available_strategies",
+    "document_configuration_digest",
     "DataEngine",
     "EngineCapabilities",
     "EngineConfig",
     "EngineEvent",
     "EngineHealth",
     "EngineObserver",
+    "EngineRuntime",
     "MaintenancePolicy",
     "MaintenanceResult",
     "OperationEvent",

@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -29,7 +29,7 @@ from lancedb.query import ColumnOrdering
 from aimlab.sag._safe_error import safe_error_type
 from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS, cosine_distance_to_score
 from aimlab.sag.core.storage.index_schemas import is_vector as _is_vector
-from aimlab.sag.exceptions import StateError, StorageModeError
+from aimlab.sag.exceptions import InvalidInputError, StateError, StorageError, StorageModeError
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("storage.lancedb")
@@ -127,14 +127,26 @@ class LanceDBStore:
         vector = [0.0] * dimensions
         return self._build_schema(index, [dict.fromkeys(decl.vector_fields, vector)])
 
-    async def validate_declared_table(self, index: str, dimensions: int | None = None) -> None:
+    async def validate_declared_table(
+        self, index: str, dimensions: int | None = None
+    ) -> int | None:
         """校验已有表的完整 Arrow schema；不更新、不扩展字段。"""
         if index not in INDEX_SCHEMAS:
-            return
+            return None
         tbl = await self._open_table(index)
         if tbl is None:
-            return
-        actual = await tbl.schema()
+            return None
+        return self.validate_table_schema(index, await tbl.schema(), dimensions)
+
+    def validate_table_schema(
+        self,
+        index: str,
+        actual: Any,
+        dimensions: int | None = None,
+        *,
+        max_dimensions: int | None = None,
+    ) -> int:
+        """Apply the same Arrow contract to an already opened, read-only table."""
         actual_fields = {field.name: field.type for field in actual}
         if dimensions is None:
             import pyarrow as pa
@@ -151,6 +163,10 @@ class LanceDBStore:
 
                 raise StorageSchemaMismatchError(f"LanceDB 表 {index} 的向量维度无法唯一识别")
             dimensions = dims.pop()
+        if max_dimensions is not None and not 0 < dimensions <= max_dimensions:
+            from aimlab.sag.exceptions import StorageSchemaMismatchError
+
+            raise StorageSchemaMismatchError(f"Unsupported vector width of {index}")
         expected = self._declared_schema(index, dimensions)
         expected_fields = {field.name: field.type for field in expected}
         diffs: list[str] = []
@@ -167,6 +183,7 @@ class LanceDBStore:
             raise StorageSchemaMismatchError(
                 f"LanceDB 表 {index} 不符合向量 schema 合同", diffs=diffs
             )
+        return dimensions
 
     async def create_declared_table(self, index: str, dimensions: int) -> None:
         """仅在表完全不存在时按正式合同创建空表。"""
@@ -419,12 +436,40 @@ class LanceDBStore:
         await self._write(index, [(did, document)])
         return did
 
+    async def _insert(self, index: str, rows: list[tuple[str, dict[str, Any]]]) -> int:
+        """Insert immutable records without converting each Arrow float in Python."""
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        if not rows:
+            return 0
+        table = await self._ensure_table(index, [row for _, row in rows])
+        await self._cache_schema(table)
+        vectors = self._vector_columns(table)
+        data = []
+        for key, row in rows:
+            scalars = {k: v for k, v in row.items() if k not in vectors}
+            normalized = self._normalize_row(table, key, scalars)
+            normalized.update({name: row.get(name) for name in vectors})
+            data.append(normalized)
+        batch = pa.Table.from_pylist(data, schema=await table.schema())
+        for name in vectors:
+            values = batch[name].combine_chunks().flatten()
+            if values.null_count or (len(values) and not pc.all(pc.is_finite(values)).as_py()):
+                raise InvalidInputError("Invalid vector")
+        receipt = await table.merge_insert("id").when_not_matched_insert_all().execute(batch)
+        if receipt.num_inserted_rows != len(rows):
+            raise StorageError("Incomplete vector batch insert")
+        return len(rows)
+
     async def bulk_index(
         self,
         index: str,
         documents: list[dict[str, Any]],
         return_details: bool = False,
         routing: str | None = None,
+        *,
+        insert_only: bool = False,
     ) -> Any:
         rows = []
         for d in documents:
@@ -432,7 +477,7 @@ class LanceDBStore:
             if did is None:
                 continue
             rows.append((did, {k: v for k, v in d.items() if k != "_id"}))
-        n = await self._write(index, rows)
+        n = await self._insert(index, rows) if insert_only else await self._write(index, rows)
         if return_details:
             return {
                 "success": True,
@@ -773,6 +818,37 @@ class LanceDBStore:
         rows = await tbl.query().where(f"id = {_sql_str(doc_id)}").select(keep).limit(1).to_list()
         return rows[0] if rows else None
 
+    async def read_vector_batches(
+        self,
+        index: str,
+        fields: Sequence[str],
+        *,
+        ids: Sequence[str] | None,
+        data_source_id: str | None,
+        required_fields: Sequence[str],
+        batch_size: int,
+    ) -> AsyncIterator[Any]:
+        table = await self._open_table(index)
+        if table is None:
+            return
+        if ids is not None:
+            await self._cache_schema(table)
+        required = "".join(f" AND {_ident(name)} IS NOT NULL" for name in required_fields)
+        for offset in range(0, len(ids) if ids is not None else 1, _GET_MANY_CHUNK):
+            if ids is None:
+                predicate = f"data_source_id = {_sql_str(data_source_id)}"
+            else:
+                group = ids[offset : offset + _GET_MANY_CHUNK]
+                predicate = self._translate_filter(table, {"terms": {"_id": group}})
+            query = (
+                table.query().where(predicate + required).select(["id", "data_source_id", *fields])
+            )
+            if ids is None:
+                query = query.order_by([ColumnOrdering(column_name="id")])
+            reader = await query.to_batches(max_batch_length=batch_size)
+            async for batch in reader:
+                yield batch
+
     async def get_documents(
         self,
         index: str,
@@ -810,6 +886,19 @@ class LanceDBStore:
         ]
         results = await asyncio.gather(*(_fetch(batch) for batch in batches))
         return [row for rows in results for row in rows]
+
+    async def delete_partition(self, index: str, data_source_id: str) -> int | None:
+        """Commit one predicate delete, without enumerating IDs or creating a missing table."""
+        table = await self._open_table(index)
+        if table is None:
+            return None
+        predicate = f"data_source_id = {_sql_str(data_source_id)}"
+        receipt = await table.delete(predicate)
+        count = getattr(receipt, "num_deleted_rows", None)
+        # Older LanceDB clients do not expose a deletion receipt.
+        if count is None and await table.count_rows(predicate):
+            raise StateError("LanceDB partition still has rows after deletion")
+        return count
 
     async def delete_document(self, index: str, doc_id: str) -> bool:
         tbl = await self._open_table(index)

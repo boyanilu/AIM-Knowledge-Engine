@@ -15,6 +15,7 @@ from aimlab.sag.exceptions import SagError
 class Capability(StrEnum):
     """后端能力标志。"""
 
+    VECTOR_SCAN = "vector_scan"  # Arrow streaming by partition without enumerating IDs
     VECTOR_KNN = "vector_knn"  # 向量近邻检索
     FILTERED_KNN = "filtered_knn"  # 带过滤条件的向量检索
     LEXICAL_SEARCH = "lexical_search"  # 词法/BM25 检索

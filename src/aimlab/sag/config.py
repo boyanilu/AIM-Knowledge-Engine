@@ -16,8 +16,8 @@ from aimlab.sag.guard.ports import ContentGuard
 from aimlab.sag.validation import SagBaseModel as BaseModel
 
 
-class PostgresTLSConfig(BaseModel):
-    """PostgreSQL transport security owned by one SQL runtime."""
+class SQLTLSConfig(BaseModel):
+    """Require encryption for one SQL connection, verifying server identity by default."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -27,11 +27,9 @@ class PostgresTLSConfig(BaseModel):
     client_key_file: str | None = None
 
     @model_validator(mode="after")
-    def _validate_client_identity(self) -> PostgresTLSConfig:
+    def _validate_client_identity(self) -> SQLTLSConfig:
         if (self.client_cert_file is None) != (self.client_key_file is None):
-            raise SagValidationError(
-                "PostgreSQL client certificate and key must be configured together"
-            )
+            raise SagValidationError("SQL client certificate and key must be configured together")
         for field_name in ("ca_file", "client_cert_file", "client_key_file"):
             value = getattr(self, field_name)
             if value is not None and (not value or value != value.strip()):
@@ -39,12 +37,16 @@ class PostgresTLSConfig(BaseModel):
         return self
 
 
+# Preserve the original public spelling for PostgreSQL applications.
+PostgresTLSConfig = SQLTLSConfig
+
+
 class RelationalConfig(BaseModel):
     """关系库连接配置(可切换方言)。
 
     - ``provider="mysql"``:host/port/user/password/database
     - ``provider="postgres"``:同上(asyncpg)
-    - ``provider="sqlite"``:仅需 ``path``(文件路径),其余忽略
+    - ``provider="sqlite"``:文件路径、每个连接的锁等待时间，可选 WAL 模式
     """
 
     provider: Literal["mysql", "postgres", "sqlite", "oceanbase"] = "mysql"
@@ -54,13 +56,15 @@ class RelationalConfig(BaseModel):
     password: str = Field(default="sag2", repr=False)
     database: str = "sag2"
     path: str = ""  # sqlite 文件路径
+    sqlite_busy_timeout_ms: int = Field(default=5000, ge=0, le=2_147_483_647)
+    sqlite_wal: bool = False
     pool_size: int = Field(default=5, ge=1, le=100)
     max_overflow: int = Field(default=5, ge=0, le=200)
     pool_recycle: int = 3600
     connect_timeout: float = Field(default=10.0, gt=0, le=300)
     command_timeout: float = Field(default=30.0, gt=0, le=1_800)
     pool_timeout: float = Field(default=30.0, gt=0, le=300)
-    tls: PostgresTLSConfig | None = None
+    tls: SQLTLSConfig | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -78,8 +82,8 @@ class RelationalConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_tls_provider(self) -> RelationalConfig:
-        if self.tls is not None and self.provider != "postgres":
-            raise SagValidationError("relational TLS configuration currently requires PostgreSQL")
+        if self.tls is not None and self.provider == "sqlite":
+            raise SagValidationError("SQLite does not use SQL transport security")
         return self
 
 
@@ -138,6 +142,7 @@ class OceanBaseConnectionConfig(BaseModel):
     pool_size: int = Field(default=5, ge=1, le=100)
     max_overflow: int = Field(default=5, ge=0, le=200)
     pool_recycle: int = 3600
+    tls: SQLTLSConfig | None = None
 
 
 class LanceDBVectorConfig(BaseModel):
@@ -147,10 +152,18 @@ class LanceDBVectorConfig(BaseModel):
     path: str = ""
 
 
+ES_NAMESPACE_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+
+
 class ElasticsearchVectorConfig(_ElasticsearchConnectionConfig):
     """Elasticsearch 向量存储配置。"""
 
     provider: Literal["elasticsearch"] = "elasticsearch"
+    namespace: str | None = Field(
+        default=None,
+        pattern=ES_NAMESPACE_PATTERN,
+        description="Optional generation name. Physical indexes use <namespace>-<logical name>.",
+    )
 
 
 class PgVectorConfig(BaseModel):
@@ -352,10 +365,9 @@ class GuardConfig(BaseModel):
 
 
 class RuntimeLimits(BaseModel):
-    """单个 Engine 实例的有界并发和背压配置。
+    """独立 DataEngine 或共享 EngineRuntime 的有界并发和背压配置。
 
-    这些限制只控制当前进程中的一个 Engine；生产总并发由
-    ``实例数 × RuntimeLimits`` 明确计算，避免把分布式限流伪装成包内全局锁。
+    同一运行时的所有信源共用一组限制。不同运行时和进程各自计数。
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -566,6 +578,17 @@ class EngineConfig(BaseModel):
             v = _opt(*keys)
             return float(v) if v is not None else None
 
+        def _sql_tls(prefix: str, alias: str, *, postgres: bool = False) -> SQLTLSConfig | None:
+            options = {
+                name: value
+                for name in ("mode", "ca_file", "client_cert_file", "client_key_file")
+                if (value := _opt(f"{prefix}_TLS_{name.upper()}", f"{alias}_TLS_{name.upper()}"))
+            }
+            # PostgreSQL deployments opt in via their existing explicit mode.
+            if not options or (postgres and "mode" not in options):
+                return None
+            return SQLTLSConfig.model_validate(options)
+
         # ── LLM / Embedding(标准命名)──
         llm_kwargs: dict[str, object] = {
             "api_key": _req("OPENAI_API_KEY"),
@@ -679,23 +702,7 @@ class EngineConfig(BaseModel):
         data_dir = _opt("SAG_DATA_DIR", "DATA_DIR") or "./.zleap"
 
         relational: RelationalConfig | None = None
-        if rel_provider != "sqlite":  # sqlite 交给 _derive_relational 用 data_dir 派生
-            relational_tls = None
-            if rel_provider == "postgres" and (
-                tls_mode := _opt("SAG_RELATIONAL_TLS_MODE", "DB_TLS_MODE")
-            ):
-                relational_tls = PostgresTLSConfig(
-                    mode=tls_mode,  # type: ignore[arg-type]
-                    ca_file=_opt("SAG_RELATIONAL_TLS_CA_FILE", "DB_TLS_CA_FILE"),
-                    client_cert_file=_opt(
-                        "SAG_RELATIONAL_TLS_CLIENT_CERT_FILE",
-                        "DB_TLS_CLIENT_CERT_FILE",
-                    ),
-                    client_key_file=_opt(
-                        "SAG_RELATIONAL_TLS_CLIENT_KEY_FILE",
-                        "DB_TLS_CLIENT_KEY_FILE",
-                    ),
-                )
+        if rel_provider != "sqlite":
             relational_max_overflow = _int("SAG_RELATIONAL_MAX_OVERFLOW", "DB_MAX_OVERFLOW")
             relational = RelationalConfig(
                 provider=rel_provider,  # type: ignore[arg-type]
@@ -715,7 +722,7 @@ class EngineConfig(BaseModel):
                     _float("SAG_RELATIONAL_COMMAND_TIMEOUT", "DB_COMMAND_TIMEOUT") or 30.0
                 ),
                 pool_timeout=(_float("SAG_RELATIONAL_POOL_TIMEOUT", "DB_POOL_TIMEOUT") or 30.0),
-                tls=relational_tls,
+                tls=_sql_tls("SAG_RELATIONAL", "DB", postgres=rel_provider == "postgres"),
             )
 
         vector: VectorConfig
@@ -744,20 +751,6 @@ class EngineConfig(BaseModel):
                 client_key=_opt("SAG_VECTOR_ES_CLIENT_KEY", "ES_CLIENT_KEY"),
             )
         elif vector_provider == "pgvector":
-            vector_tls = None
-            if tls_mode := _opt("SAG_VECTOR_PG_TLS_MODE", "PGVECTOR_TLS_MODE"):
-                vector_tls = PostgresTLSConfig(
-                    mode=tls_mode,  # type: ignore[arg-type]
-                    ca_file=_opt("SAG_VECTOR_PG_TLS_CA_FILE", "PGVECTOR_TLS_CA_FILE"),
-                    client_cert_file=_opt(
-                        "SAG_VECTOR_PG_TLS_CLIENT_CERT_FILE",
-                        "PGVECTOR_TLS_CLIENT_CERT_FILE",
-                    ),
-                    client_key_file=_opt(
-                        "SAG_VECTOR_PG_TLS_CLIENT_KEY_FILE",
-                        "PGVECTOR_TLS_CLIENT_KEY_FILE",
-                    ),
-                )
             vector = PgVectorConfig(
                 connection=PostgresConnectionConfig(
                     host=_req("SAG_VECTOR_PG_HOST", "PGVECTOR_HOST"),
@@ -774,7 +767,7 @@ class EngineConfig(BaseModel):
                     max_overflow=_int("SAG_VECTOR_PG_MAX_OVERFLOW", "PGVECTOR_MAX_OVERFLOW") or 5,
                     pool_recycle=_int("SAG_VECTOR_PG_POOL_RECYCLE", "PGVECTOR_POOL_RECYCLE")
                     or 3600,
-                    tls=vector_tls,
+                    tls=_sql_tls("SAG_VECTOR_PG", "PGVECTOR", postgres=True),
                 )
             )
         elif vector_provider == "paradedb":
@@ -800,6 +793,7 @@ class EngineConfig(BaseModel):
                     user=_req("SAG_VECTOR_OB_USER", "OCEANBASE_VECTOR_USER"),
                     password=_req("SAG_VECTOR_OB_PASSWORD", "OCEANBASE_VECTOR_PASSWORD"),
                     database=_req("SAG_VECTOR_OB_DATABASE", "OCEANBASE_VECTOR_DATABASE"),
+                    tls=_sql_tls("SAG_VECTOR_OB", "OCEANBASE_VECTOR"),
                     pool_size=_int("SAG_VECTOR_OB_POOL_SIZE", "OCEANBASE_VECTOR_POOL_SIZE") or 5,
                     max_overflow=_int(
                         "SAG_VECTOR_OB_MAX_OVERFLOW",

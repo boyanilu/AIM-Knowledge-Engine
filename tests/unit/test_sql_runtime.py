@@ -1,0 +1,96 @@
+"""Connection settings apply to each physical connection without global driver changes."""
+
+from __future__ import annotations
+
+import ssl
+from contextlib import AsyncExitStack
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import aiomysql
+import pymysql
+import pytest
+from pymysql.constants import CLIENT
+from sqlalchemy import text
+
+from aimlab.sag.config import OceanBaseConnectionConfig, RelationalConfig, SQLTLSConfig
+from aimlab.sag.core.storage import mysql_tls, runtime
+from aimlab.sag.exceptions import ValidationError
+
+
+async def test_sqlite_configures_every_pool_connection(tmp_path):
+    config = RelationalConfig(
+        provider="sqlite",
+        path=str(tmp_path / "store.db"),
+        sqlite_busy_timeout_ms=30_000,
+        sqlite_wal=True,
+    )
+    sql = runtime.SqlRuntime(config)
+    try:
+        async with AsyncExitStack() as stack:
+            for _ in range(4):
+                connection = await stack.enter_async_context(sql.engine().connect())
+                assert await connection.scalar(text("PRAGMA busy_timeout")) == 30_000
+                assert await connection.scalar(text("PRAGMA journal_mode")) == "wal"
+                assert await connection.scalar(text("PRAGMA foreign_keys")) == 1
+    finally:
+        await sql.close()
+    with pytest.raises(ValidationError):
+        RelationalConfig(provider="sqlite", sqlite_busy_timeout_ms=-1)
+
+
+@pytest.mark.parametrize(
+    ("mode", "verify", "check_host"),
+    [
+        ("require", ssl.CERT_NONE, False),
+        ("verify-ca", ssl.CERT_REQUIRED, False),
+        ("verify-full", ssl.CERT_REQUIRED, True),
+    ],
+)
+def test_tls_verification_modes(mode, verify, check_host):
+    context = runtime.sql_ssl_context(SQLTLSConfig(mode=mode))
+    assert context.verify_mode == verify
+    assert context.check_hostname is check_host
+
+
+async def test_tls_rejects_unsupported_servers_before_authentication(monkeypatch):
+    sync = Mock()
+    async_auth = AsyncMock()
+    monkeypatch.setattr(pymysql.Connection, "_request_authentication", sync)
+    monkeypatch.setattr(aiomysql.Connection, "_request_authentication", async_auth)
+    greeting = SimpleNamespace(server_capabilities=0)
+    with pytest.raises(pymysql.OperationalError, match="TLS is required"):
+        mysql_tls.TLSConnection._request_authentication(greeting)
+    with pytest.raises(pymysql.OperationalError, match="TLS is required"):
+        await mysql_tls._AsyncTLSConnection._request_authentication(greeting)
+    sync.assert_not_called()
+    async_auth.assert_not_called()
+
+
+async def test_oceanbase_vector_pool_upgrades_existing_stream_before_auth(monkeypatch):
+    config = OceanBaseConnectionConfig(
+        host="ob", user="user", password="key", database="vectors", tls=SQLTLSConfig()
+    )
+    writer = SimpleNamespace(start_tls=AsyncMock())
+    engine = Mock()
+    monkeypatch.setattr(runtime, "create_async_engine", engine)
+
+    async def handshake(conn):
+        conn._writer = writer
+        conn.server_capabilities = CLIENT.SSL
+        conn.write_packet = Mock()
+        await conn._request_authentication()
+
+    async def authenticate(conn):
+        writer.start_tls.assert_awaited_once()
+        assert writer.start_tls.await_args.kwargs["server_hostname"] == "ob"
+        assert conn._secure
+
+    monkeypatch.setattr(aiomysql.Connection, "_connect", handshake)
+    monkeypatch.setattr(aiomysql.Connection, "_request_authentication", authenticate)
+    runtime.SqlRuntime(config).engine()
+    conn = await engine.call_args.kwargs["async_creator"]()
+    conn._writer = None
+    assert conn._ssl_context.check_hostname
+    assert conn.db == "vectors"
+    assert conn.port == 2881

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Iterator
 from hashlib import sha256
 from html.parser import HTMLParser
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Any
 
 from aimlab.sag._safe_error import safe_error_summary
 from aimlab.sag.exceptions import InvalidInputError
-from aimlab.sag.modules.load.chunking import MarkdownBlockParser, MarkdownInputNormalizer
+from aimlab.sag.modules.load.chunking import BlockType, MarkdownBlockParser, MarkdownInputNormalizer
 from aimlab.sag.modules.load.chunking.parser.html_table import (
     CELL_SOFT_BREAK_TAGS,
     CELL_TAGS,
@@ -60,6 +61,25 @@ from aimlab.sag.pipeline.spreadsheets import (
     infer_table_structure,
     read_workbook,
 )
+
+
+def markdown_image_references(
+    markdown: str, *, exclude: re.Pattern[str] | None = None
+) -> Iterator[str]:
+    """Yield image sources in parser order, excluding markers inside matching spans.
+
+    Match on normalized text so source offsets agree with the Markdown parser.
+    """
+    document = MarkdownInputNormalizer().normalize(markdown)
+    spans = exclude.finditer(document.content) if exclude is not None else iter(())
+    span = next(spans, None)
+    for block in MarkdownBlockParser(parse_images=True).parse_blocks(document):
+        if block.block_type != BlockType.IMAGE:
+            continue
+        while span and span.end() <= block.start_index:
+            span = next(spans, None)
+        if span is None or block.start_index < span.start():
+            yield block.metadata["image_src"]
 
 
 class _HTMLToMarkdown(HTMLParser):

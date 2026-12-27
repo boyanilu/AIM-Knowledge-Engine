@@ -27,6 +27,7 @@ from aimlab.sag.db.models import EntityType as DBEntityType
 from aimlab.sag.exceptions import ConfigError, ExtractRollbackError, StateError
 from aimlab.sag.modules.extract.config import ExtractConfig
 from aimlab.sag.modules.extract.parser import ResultParser
+from aimlab.sag.pipeline.embedding_inputs import event_embedding_inputs, relation_embedding_input
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("extract.saver")
@@ -818,96 +819,80 @@ class EventSaver:
 
         async def _embed_event_batch(
             _index: int, batch: Sequence[SourceEvent]
-        ) -> tuple[list[dict[str, Any]], int]:
+        ) -> tuple[list[dict[str, Any]], list[tuple[str, bool]]]:
             """向量化一批事项；批失败降级为逐条重试，与历史行为一致。"""
-            batch_documents: list[dict[str, Any]] = []
-            failed = 0
+            inputs = [
+                (
+                    event,
+                    *event_embedding_inputs(
+                        event.title, event.content, max_length=config.embedding_max_length
+                    ),
+                )
+                for event in batch
+            ]
+            titles = config.write_plan.write_event_title_vectors
             if reuse_vectors is not None:
-                ordinary = [event for event in batch if event.chunk_id is not None]
                 fields = [
-                    (
-                        event.id,
-                        "content_vector",
-                        f"{event.title}\n\n{event.content[: config.embedding_max_length]}",
-                        event.chunk_id,
-                    )
-                    for event in ordinary
+                    (event.id, "content_vector", body, event.chunk_id)
+                    for event, _, body in inputs
+                    if event.chunk_id is not None
                 ]
-                if config.write_plan.write_event_title_vectors:
-                    fields += [
-                        (event.id, "title_vector", event.title, event.chunk_id)
-                        for event in ordinary
-                    ]
+                if titles:
+                    fields.extend(
+                        (event.id, "title_vector", title_text, event.chunk_id)
+                        for event, title_text, _ in inputs
+                        if event.chunk_id is not None
+                    )
                 values = (
                     await reuse_vectors.resolve(self._event_repo.INDEX_NAME, fields)
                     if fields
                     else {}
                 )
-                for event in batch:
+                documents = []
+                for event, title_text, body in inputs:
                     if event.chunk_id is not None:
                         title = values.get((event.id, "title_vector"))
                         content = values[(event.id, "content_vector")]
                     else:
-                        title = (
-                            await embedding_client.generate(event.title)
-                            if config.write_plan.write_event_title_vectors
-                            else None
-                        )
-                        content = await embedding_client.generate(
-                            f"{event.title}\n\n{event.content[: config.embedding_max_length]}"
-                        )
-                    batch_documents.append(self._build_event_document(event, title, content))
-                return batch_documents, 0
+                        title = await embedding_client.generate(title_text) if titles else None
+                        content = await embedding_client.generate(body)
+                    documents.append(self._build_event_document(event, title, content))
+                return documents, []
             try:
-                # 准备文本（每个事项需要2个向量，使用 embedding 专用长度限制）
-                content_texts = [
-                    f"{event.title}\n\n{event.content[: config.embedding_max_length]}"
-                    for event in batch
-                ]
-
-                # 批量生成向量
-                if config.write_plan.write_event_title_vectors:
-                    title_vectors = await embedding_client.batch_generate(
-                        [event.title for event in batch]
+                title_vectors = (
+                    await embedding_client.batch_generate([title for _, title, _ in inputs])
+                    if titles
+                    else [None] * len(batch)
+                )
+                content_vectors = await embedding_client.batch_generate(
+                    [body for _, _, body in inputs]
+                )
+                # Discard incomplete batch results before falling back to individual calls.
+                return [
+                    self._build_event_document(event, title_vec, content_vec)
+                    for event, title_vec, content_vec in zip(
+                        batch, title_vectors, content_vectors, strict=True
                     )
-                else:
-                    title_vectors = [None] * len(batch)
-                content_vectors = await embedding_client.batch_generate(content_texts)
-
-                # 构建文档
-                for event, title_vec, content_vec in zip(
-                    batch, title_vectors, content_vectors, strict=True
-                ):
-                    batch_documents.append(
-                        self._build_event_document(event, title_vec, content_vec)
-                    )
-
+                ], []
             except Exception as e:
                 self.logger.warning(
                     "批量生成向量失败，降级重试",
                     extra={"error_type": safe_error_type(e)},
                 )
-                for event in batch:
-                    try:
-                        title_vec = (
-                            await embedding_client.generate(event.title)
-                            if config.write_plan.write_event_title_vectors
-                            else None
-                        )
-                        content_for_vec = (
-                            f"{event.title}\n\n{event.content[: config.embedding_max_length]}"
-                        )
-                        content_vec = await embedding_client.generate(content_for_vec)
-                        batch_documents.append(
-                            self._build_event_document(event, title_vec, content_vec)
-                        )
-                    except Exception as retry_e:
-                        self.logger.error(
-                            "单条生成向量失败",
-                            extra={"error_type": safe_error_type(retry_e)},
-                        )
-                        failed += 1
-            return batch_documents, failed
+            documents = []
+            failures = []
+            for event, title_text, body in inputs:
+                try:
+                    title_vec = await embedding_client.generate(title_text) if titles else None
+                    content_vec = await embedding_client.generate(body)
+                    documents.append(self._build_event_document(event, title_vec, content_vec))
+                except Exception as retry_e:
+                    self.logger.error(
+                        "单条生成向量失败",
+                        extra={"error_type": safe_error_type(retry_e)},
+                    )
+                    failures.append((str(event.id), getattr(retry_e, "retryable", False) is True))
+            return documents, failures
 
         # 阶段1: 批量生成向量（批间并发，受 governor embedding 限额约束；
         # run_batches 按批序返回，文档顺序与串行版本一致）
@@ -916,8 +901,20 @@ class EventSaver:
             _embed_event_batch,
             concurrency=1 if reuse_vectors is not None else config.embedding_concurrency,
         )
-        documents = [doc for batch_docs, _failed in batch_results for doc in batch_docs]
-        embedding_failed = sum(failed for _docs, failed in batch_results)
+        # Classify the final per-event failures before writing any partial result.
+        # Only guarded commits have a prepared batch that can be replayed in place.
+        failures = [item for _, failed in batch_results for item in failed]
+        if failures:
+            from aimlab.sag.exceptions import VectorSyncError
+
+            raise VectorSyncError(
+                provider=self._event_repo.vector_store.provider,
+                collection=self._event_repo.INDEX_NAME,
+                failed_ids=[event_id for event_id, _ in failures],
+                reason="embedding generation failed",
+                retryable=preserve_retryability and all(flag for _, flag in failures),
+            )
+        documents = [doc for batch_docs, _ in batch_results for doc in batch_docs]
 
         # 阶段2: 批量索引（使用工具）
         from aimlab.sag.utils.batch import batch_upsert_vectors
@@ -933,29 +930,17 @@ class EventSaver:
 
         indexed = index_result["indexed"]
         vector_failed = index_result["failed"]
-        embedding_failed_ids = sorted(
-            {str(event.id) for event in events} - {str(document["id"]) for document in documents}
-        )
-        if embedding_failed_ids:
-            from aimlab.sag.exceptions import VectorSyncError
-
-            raise VectorSyncError(
-                provider=self._event_repo.vector_store.provider,
-                collection=self._event_repo.INDEX_NAME,
-                failed_ids=embedding_failed_ids,
-                reason="embedding generation failed",
-            )
         total_time = time.perf_counter() - start_time
 
         stats = {
             "total": len(events),
             "indexed": indexed,
-            "embedding_failed": embedding_failed,
+            "embedding_failed": 0,
             "vector_failed": vector_failed,
             "time": f"{total_time:.2f}s",
         }
 
-        if vector_failed > 0 or embedding_failed > 0:
+        if vector_failed > 0:
             self.logger.warning(f"事项同步部分失败: {stats}")
         else:
             self.logger.info(f"事项同步成功: {indexed}/{len(events)} 条, 耗时{total_time:.2f}s")
@@ -1018,7 +1003,9 @@ class EventSaver:
 
         embedding_result = await batch_generate_embeddings(
             items=event_entities,
-            text_extractor=lambda a: a.description or f"{a.event_id}-{a.entity_id}",
+            text_extractor=lambda a: relation_embedding_input(
+                a.description, a.event_id, a.entity_id
+            ),
             embedding_client=embedding_client,
             batch_size=config.embedding_batch_size,
             on_success=build_document,
@@ -1079,7 +1066,15 @@ class EventSaver:
         content_vec: list[float],
     ) -> dict[str, Any]:
         """构建事项文档（用于向量库索引）"""
-        # 提取关联实体ID
+        return {
+            **self.event_vector_payload(event),
+            "title_vector": title_vec,
+            "content_vector": content_vec,
+        }
+
+    @classmethod
+    def event_vector_payload(cls, event: SourceEvent) -> dict[str, Any]:
+        """Project a loaded event for ingestion and vector rebuilds."""
         entity_ids = []
         entity_types = []
         if hasattr(event, "event_associations") and event.event_associations:
@@ -1098,7 +1093,7 @@ class EventSaver:
         if event.category:
             extra_fields["category"] = event.category
         if event.keywords:
-            extra_fields["keywords"] = self._normalize_keywords_for_vector(event.keywords)
+            extra_fields["keywords"] = cls._normalize_keywords_for_vector(event.keywords)
 
         return {
             "id": event.id,
@@ -1119,11 +1114,9 @@ class EventSaver:
             "title": event.title,
             "summary": event.summary or "",
             "content": event.content,
-            "title_vector": title_vec,
-            "content_vector": content_vec,
             "entity_ids": entity_ids,
             "entity_types": entity_types,
-            "reference": self._normalize_reference_for_vector(event.references),
+            "reference": cls._normalize_reference_for_vector(event.references),
             "extra_data": event.extra_data,
             "start_time": event.start_time.isoformat() if event.start_time else None,
             "end_time": event.end_time.isoformat() if event.end_time else None,

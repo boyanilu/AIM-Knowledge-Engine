@@ -7,6 +7,11 @@
 
 from typing import Any
 
+from aimlab.sag._partition import (
+    delete_unpublished_partition_rows,
+    partition_exists,
+    pending_partition_delete,
+)
 from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     LanceDBVectorConfig,
@@ -17,25 +22,42 @@ from aimlab.sag.config import (
     PostgresConnectionConfig,
     PostgresTLSConfig,
     RelationalConfig,
+    SQLTLSConfig,
     VectorConfig,
 )
 from aimlab.sag.core.adapters import (
+    AdapterRegistry,
     BulkResult,
     FailedItem,
     Filter,
+    VectorDeleteCallback,
     VectorHit,
     VectorQuery,
     VectorRecord,
+    VectorTableResult,
+    inspect_vector_dimensions,
+)
+from aimlab.sag.core.adapters.dimensions import (
+    LanceDBInspection,
+    inspect_lancedb_indexes,
+    sqlite_has_content,
 )
 from aimlab.sag.core.resources import StorageResources
 from aimlab.sag.core.resources import build_storage as _build_storage
+from aimlab.sag.core.storage.generations import (
+    discard_vector_generation,
+    prepare_vector_generation,
+    vector_generation_name,
+)
 from aimlab.sag.exceptions import SagError
 
 
-def build_storage(config: Any = None) -> StorageResources:
+def build_storage(
+    config: Any = None, *, adapters: AdapterRegistry | None = None
+) -> StorageResources:
     """Build public storage resources without leaking provider exceptions."""
     try:
-        return _build_storage(config)
+        return _build_storage(config, adapters=adapters)
     except SagError:
         raise
     except Exception as exc:
@@ -47,6 +69,7 @@ __all__ = [
     "BulkResult",
     "FailedItem",
     "Filter",
+    "LanceDBInspection",
     "LanceDBVectorConfig",
     "OceanBaseConnectionConfig",
     "OceanBaseVectorConfig",
@@ -55,10 +78,22 @@ __all__ = [
     "PostgresConnectionConfig",
     "PostgresTLSConfig",
     "RelationalConfig",
+    "SQLTLSConfig",
     "StorageResources",
     "VectorConfig",
+    "VectorDeleteCallback",
     "VectorHit",
     "VectorQuery",
     "VectorRecord",
+    "VectorTableResult",
     "build_storage",
+    "delete_unpublished_partition_rows",
+    "discard_vector_generation",
+    "inspect_lancedb_indexes",
+    "inspect_vector_dimensions",
+    "partition_exists",
+    "pending_partition_delete",
+    "prepare_vector_generation",
+    "sqlite_has_content",
+    "vector_generation_name",
 ]

@@ -1,0 +1,262 @@
+"""Real SQLite boundaries for the public article partition operations."""
+
+from datetime import datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from aimlab.sag import partitions
+from aimlab.sag.db.models import (
+    Article,
+    DataSource,
+    SAGDataSourceManifest,
+    SAGSourceManifest,
+    SourceChunk,
+    SourceEvent,
+)
+from aimlab.sag.db.schema import create_missing_relation_tables
+from aimlab.sag.partitions import (
+    PARTITION_KINDS,
+    PartitionConflict,
+    PartitionWriter,
+    PublishedPartition,
+    inspect_imported_partition,
+    restore_partition,
+)
+
+
+@pytest.fixture
+async def sessions(tmp_path):
+    db = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'partition.db'}")
+    try:
+        await create_missing_relation_tables(db, "normal")
+        yield async_sessionmaker(db, expire_on_commit=False)
+    finally:
+        await db.dispose()
+
+
+async def test_private_writer_checks_cross_partition_edges_and_inactive_sources(sessions):
+    async with sessions.begin() as session:
+        target = PartitionWriter(session, "original")
+        await target.reserve("original")
+        await target.add("articles", id="a", title="original")
+        await target.finish()
+        session.add(SAGDataSourceManifest(data_source_id="original", active=False))
+
+    with pytest.raises(ValueError, match="reference"):
+        async with sessions.begin() as session:
+            target = PartitionWriter(session, "shadow")
+            await target.reserve("shadow")
+            await target.add("chunks", id="c", source_type="ARTICLE", source_id="a", article_id="a")
+            await target.finish()
+    async with sessions() as session:
+        assert await session.get(DataSource, "shadow") is None
+        with pytest.raises(ValueError, match="active"):
+            await PublishedPartition(session, "original", ["a"]).validate()
+        with pytest.raises(PartitionConflict, match="inactive"):
+            await PartitionWriter(session, "original").reserve("shadow", replay=True)
+        assert await inspect_imported_partition(session, "original") is None
+
+
+async def test_import_replay_preserves_native_datetime_precision(sessions):
+    supplied = datetime(2026, 12, 31, 23, 59, 59, 999999)
+
+    async def write(value):
+        async with sessions.begin() as session:
+            writer = PartitionWriter(session, "shadow")
+            await writer.reserve("name", replay=True)
+            await writer.add("articles", id="a", title="doc", sync_date=value)
+            await writer.finish()
+
+    await write(supplied)
+    await write(supplied)
+    with pytest.raises(PartitionConflict, match="articles prefix"):
+        await write(supplied - timedelta(microseconds=1))
+
+
+async def test_import_replay_matches_only_representable_mysql_datetimes(sessions, monkeypatch):
+    async def mysql_units(session):
+        return {"events": {"start_time": 1_000_000, "end_time": 1_000}}
+
+    monkeypatch.setattr(partitions, "_datetime_units", mysql_units)
+    start = datetime.fromisoformat("2026-12-31T23:59:59.500000+07:00")
+    end = datetime(2027, 1, 1, 0, 1, 2, 123499)
+
+    async def write(*, resume_tail=False, **changes):
+        async with sessions.begin() as session:
+            writer = PartitionWriter(session, "shadow")
+            await writer.reserve("name", replay=True)
+            await writer.add("articles", id="a", title="doc")
+            fields = {
+                "id": "e",
+                "source_id": "a",
+                "article_id": "a",
+                "source_type": "ARTICLE",
+                "title": "event",
+                "content": "body",
+                "summary": "",
+                "start_time": start,
+                "end_time": end,
+            }
+            await writer.add("events", **(fields | changes))
+            if resume_tail:
+                await writer.add("events", **(fields | {"id": "tail"}))
+            await writer.finish()
+
+    await write()
+    await write()
+    async with sessions.begin() as session:
+        event = await session.get(SourceEvent, "e")
+        assert event.start_time == datetime(2026, 12, 31, 23, 59, 59)
+        assert event.end_time == end.replace(microsecond=123000)
+        # A pre-upgrade default MySQL session rounded .500000 into the next year.
+        event.start_time = datetime(2027, 1, 1)
+    await write()
+    for change in (
+        {"start_time": start.replace(microsecond=499999)},
+        {"start_time": None},
+        {"end_time": end.replace(microsecond=124000)},
+        {"title": "changed"},
+    ):
+        with pytest.raises(PartitionConflict, match="events prefix"):
+            await write(**change)
+    await write(resume_tail=True)
+    await write(resume_tail=True)
+    async with sessions() as session:
+        assert (await session.get(SourceEvent, "e")).start_time == datetime(2027, 1, 1)
+        assert (await session.get(SourceEvent, "tail")).start_time == datetime(
+            2026, 12, 31, 23, 59, 59
+        )
+
+
+async def test_import_inspection_uses_exact_owner_and_visible_generation(sessions):
+    async with sessions.begin() as session:
+        session.add(DataSource(id="scope", name="sample"))
+        session.add(Article(id="a", data_source_id="scope", title="doc"))
+        session.add(
+            SAGSourceManifest(
+                data_source_id="scope",
+                source_id="a",
+                source_type="ARTICLE",
+                operation_id="op",
+                fence_scope="scope",
+                fence_token=1,
+                status="ready",
+                active_generation_id="published",
+            )
+        )
+        for key, generation in (("a", "PUBLISHED"), ("b", "published "), ("c", "published")):
+            session.add(
+                SourceChunk(
+                    id=key,
+                    data_source_id="scope",
+                    source_id="a",
+                    source_type="ARTICLE",
+                    article_id="a",
+                    generation_id=generation,
+                )
+            )
+    async with sessions() as session:
+        for missing in ("SCOPE", "scope ", "missing"):
+            assert await inspect_imported_partition(session, missing) is None
+        assert await inspect_imported_partition(session, "scope") == (
+            {"chunks": 1, "events": 0, "entities": 0, "event_entities": 0},
+            "c",
+        )
+        view = PublishedPartition(session, "scope", ["a"])
+        assert [row["id"] async for row in view.rows("chunks")] == ["c"]
+        assert [row["id"] async for row in view.rows("articles")] == ["a"]
+        article = await session.get(Article, "a")
+        for generation in ("staged", "PUBLISHED", "published "):
+            article.extra_data = {"sag_pipeline": {"generation_id": generation}}
+            await session.flush()
+            with pytest.raises(ValueError, match="published articles"):
+                await PublishedPartition(session, "scope", ["a"]).validate({"a": (1, 0)})
+        article.extra_data = {"sag_pipeline": {"generation_id": "published"}}
+        await session.flush()
+        await PublishedPartition(session, "scope", ["a"]).validate({"a": (1, 0)})
+
+
+async def test_event_projection_only_exposes_parents_in_the_same_publication(sessions):
+    async with sessions.begin() as session:
+        session.add(DataSource(id="scope", name="sample"))
+        session.add(Article(id="a", data_source_id="scope", title="doc"))
+        fields = {
+            "source_id": "a",
+            "article_id": "a",
+            "source_type": "ARTICLE",
+            "data_source_id": "scope",
+            "title": "event",
+            "content": "body",
+            "summary": "",
+        }
+        parents = {
+            "visible": {},
+            "hidden": {"generation_id": "retired"},
+            "removed": {"status": "DELETED"},
+        }
+        for key, changes in parents.items():
+            session.add(SourceEvent(id=key, extra_data={"label": key}, **fields, **changes))
+        await session.flush()
+        for key in parents:
+            session.add(SourceEvent(id=f"child-{key}", parent_id=key, level=1, **fields))
+
+    async with sessions() as session:
+        view = PublishedPartition(session, "scope", ["a"])
+        rows = {row["id"]: row async for row in view.rows("events", peers=True)}
+        assert rows["child-visible"]["parent_id"] == "visible"
+        assert rows["child-visible"]["parent_extra_data"] == {"label": "visible"}
+        for key in ("hidden", "removed"):
+            assert key not in rows
+            child = rows[f"child-{key}"]
+            assert child["parent_id"] is None and child["parent_extra_data"] is None
+            assert child["level"] == 0
+        events = [row async for kind, batch in view.snapshot() if kind == "events" for row in batch]
+        assert {row["parent_id"] for row in events} == {None, "visible"}
+
+
+async def test_restore_old_records_remaps_forward_parents_and_checks_inventory(sessions):
+    doc = {"id": "doc", "title": "old", "created_time": "2025-01-01T12:00:00"}
+    event = {
+        "article_id": "doc",
+        "source_id": "doc",
+        "source_type": "ARTICLE",
+        "summary": "old",
+        "content": "old",
+    }
+    records = (
+        ("articles", doc),
+        ("events", dict(event, id="a", title="child", parent_id="z")),
+        ("events", dict(event, id="z", title="parent", parent_id=None)),
+    )
+    counts = dict.fromkeys(PARTITION_KINDS, 0)
+    counts.update(articles=1, events=2)
+
+    async def keys():
+        for kind, record in records:
+            yield kind, record["id"]
+
+    async def batches():
+        for kind, record in records:
+            yield kind, [record]
+
+    async with sessions.begin() as session:
+        ids = await restore_partition(session, "target", "restored", counts, keys(), batches())
+        article = await session.get(Article, ids["articles"]["doc"])
+        assert article.created_time == datetime(2025, 1, 1, 12)
+        child = await session.get(SourceEvent, ids["events"]["a"])
+        assert child.parent_id == ids["events"]["z"] != "z"
+        assert child.article_id == article.id != "doc"
+
+    with pytest.raises(IntegrityError):
+        async with sessions.begin() as session:
+            await restore_partition(session, "target", "foreign", counts, keys(), batches())
+    with pytest.raises(ValueError, match="reference"):
+        async with sessions.begin() as session:
+            records[1][1]["parent_id"] = "missing"
+            await restore_partition(session, "broken", "broken", counts, keys(), batches())
+    async with sessions() as session:
+        assert (await session.scalars(select(DataSource.id))).all() == ["target"]
+        assert (await session.get(DataSource, "target")).name == "restored"

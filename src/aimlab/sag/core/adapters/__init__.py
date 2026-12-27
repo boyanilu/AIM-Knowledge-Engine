@@ -17,6 +17,12 @@ from aimlab.sag.core.adapters.capabilities import (
     has_capability,
     require_capability,
 )
+from aimlab.sag.core.adapters.dimensions import inspect_vector_dimensions
+from aimlab.sag.core.adapters.inference import (
+    build_response_format,
+    probe_jev,
+    truncate_for_embedding,
+)
 from aimlab.sag.core.adapters.interfaces import (
     EmbeddingAdapter,
     LLMAdapter,
@@ -28,23 +34,33 @@ from aimlab.sag.core.adapters.models import (
     BulkResult,
     FailedItem,
     Filter,
+    VectorDeleteCallback,
     VectorHit,
     VectorQuery,
     VectorRecord,
+    VectorTableResult,
 )
+from aimlab.sag.core.adapters.registry import AdapterRegistry
 
 __all__ = [
+    "AdapterRegistry",
     "Capability",
     "BulkResult",
     "FailedItem",
     "Filter",
     "MissingCapabilityError",
+    "build_response_format",
     "has_capability",
+    "inspect_vector_dimensions",
+    "probe_jev",
     "require_capability",
+    "truncate_for_embedding",
     "LLMAdapter",
     "EmbeddingAdapter",
     "RerankAdapter",
     "VectorStore",
+    "VectorDeleteCallback",
+    "VectorTableResult",
     "VectorHit",
     "VectorQuery",
     "VectorRecord",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -115,6 +116,18 @@ class BulkResult:
 
 
 @dataclass(frozen=True, slots=True)
+class VectorTableResult:
+    """One confirmed partition delete. An absent collection has no elapsed time."""
+
+    position: int
+    deleted_rows: int | None
+    elapsed_ms: int | None
+
+
+VectorDeleteCallback = Callable[[tuple[str, ...], VectorTableResult | None], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
 class ModelReuseIdentity:
     """Immutable effective model semantics, without credentials or execution limits."""
 
@@ -167,6 +180,8 @@ __all__ = [
     "VectorHit",
     "FailedItem",
     "BulkResult",
+    "VectorDeleteCallback",
+    "VectorTableResult",
     "ModelReuseIdentity",
     "PreparedEmbeddingInput",
 ]

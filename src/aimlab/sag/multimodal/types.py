@@ -1,4 +1,4 @@
-"""Storage contract shared by the LanceDB and PostgreSQL image indexes."""
+"""Storage contract shared by all image indexes."""
 
 from __future__ import annotations
 

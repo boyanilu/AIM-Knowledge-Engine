@@ -8,8 +8,15 @@ from array import array
 from collections.abc import Callable, Iterator
 from dataclasses import replace as narrow_scope
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from aimlab.sag.config import LanceDBVectorConfig, PgVectorConfig
+from aimlab.sag.config import (
+    ElasticsearchVectorConfig,
+    LanceDBVectorConfig,
+    OceanBaseVectorConfig,
+    PgVectorConfig,
+    VectorConfig,
+)
 
 from .types import (
     AssetKey,
@@ -24,6 +31,9 @@ from .types import (
     publication_query,
     valid_image_vector,
 )
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 _log = logging.getLogger(__name__)
 _REUSE_FIELDS = ("assets_dir", "image_path", "image_url", "vector", "input_fingerprint")
@@ -41,18 +51,89 @@ class ImageIndex:
         self.store = store
 
     @classmethod
-    def open(cls, config: LanceDBVectorConfig | PgVectorConfig) -> ImageIndex:
+    def open(cls, config: VectorConfig, *, generation: str | None = None) -> ImageIndex:
+        """Use the supplied store. A server generation is a physical database or index prefix."""
+        if isinstance(config, ElasticsearchVectorConfig):
+            from .elasticsearch import ESImageStore
+
+            return cls(ESImageStore(config, generation))
+        if isinstance(config, OceanBaseVectorConfig):
+            from .oceanbase import OceanBaseImageStore
+
+            return cls(OceanBaseImageStore(config.connection, generation))
         if isinstance(config, PgVectorConfig):
+            from ._remote import check_generation
             from .postgres import PgImageStore
 
-            return cls(PgImageStore(config.connection))
-        if isinstance(config, LanceDBVectorConfig) and config.path:
+            check_generation(generation)
+            connection = config.connection
+            if generation:
+                connection = connection.model_copy(update={"database": generation})
+            return cls(PgImageStore(connection))
+        if isinstance(config, LanceDBVectorConfig) and config.path and generation is None:
             from .lance import LanceImageStore
 
             return cls(LanceImageStore(config.path))
-        raise ImageIndexInputError(
-            "Image indexes require a LanceDB directory or a pgvector connection"
-        )
+        raise ImageIndexInputError("Expected a LanceDB directory or a supported server image index")
+
+    def generation_names(self) -> list[str]:
+        """List only the server generations belonging to this base destination."""
+        from .elasticsearch import ESImageStore
+        from .oceanbase import OceanBaseImageStore
+        from .postgres import PgImageStore
+
+        if isinstance(self.store, (ESImageStore, OceanBaseImageStore)):
+            return self.store.generation_names()
+        if isinstance(self.store, PgImageStore):
+            return self.store.generation_databases()
+        raise ImageIndexInputError("Local generations are owned by the caller")
+
+    def database_exists(self, name: str) -> bool:
+        """Check a generation database from its base connection without opening or creating it."""
+        from .oceanbase import OceanBaseImageStore
+        from .postgres import PgImageStore
+
+        if isinstance(self.store, (OceanBaseImageStore, PgImageStore)):
+            return self.store.database_exists(name)
+        raise ImageIndexInputError("A generation database requires a SQL image index")
+
+    def register_generation(self, name: str) -> bool:
+        """Record a PostgreSQL generation for cleanup, returning False if it is absent."""
+        from ._remote import check_generation
+        from .postgres import PgImageStore
+
+        if not isinstance(self.store, PgImageStore):
+            raise ImageIndexInputError("Only PostgreSQL requires explicit generation registration")
+        check_generation(name)
+        return self.store.register_generation(name)
+
+    @staticmethod
+    def lance_table_schema(dimensions: int) -> pa.Schema:
+        """Describe the Arrow layout used by existing local image tables."""
+        from .lance import image_table_schema
+
+        return image_table_schema(dimensions)
+
+    @staticmethod
+    def lance_table_dimensions(schema: pa.Schema) -> int:
+        """Validate a local Arrow schema, accepting the pre-fingerprint layout."""
+        from .lance import image_table_dimensions
+
+        return image_table_dimensions(schema)
+
+    @staticmethod
+    def connect_lance(path: str | Path) -> Any:
+        """Open or create the local database for legacy table maintenance."""
+        from .lance import LanceImageStore
+
+        return LanceImageStore(path).connect()
+
+    @staticmethod
+    def open_lance_table(path: str | Path) -> Any | None:
+        """Return an existing local image table without creating an empty catalog."""
+        from .lance import LanceImageStore
+
+        return LanceImageStore(path).open_table()
 
     def migrate_lance(self, path: str | Path) -> int:
         """Copy an existing LanceDB image table to PostgreSQL once, without embedding."""

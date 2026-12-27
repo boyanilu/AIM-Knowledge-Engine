@@ -626,9 +626,12 @@ async def test_elasticsearch_vector_search_uses_typed_sdk_parameters() -> None:
 
     client = object.__new__(ElasticsearchClient)
     client.client = MagicMock()
-    client.client.search = AsyncMock(
-        return_value={"hits": {"hits": [{"_source": {"id": "hit-1"}, "_score": 0.75}]}}
-    )
+    hits = [
+        {"_id": "hit-1", "_source": {"data_source_id": "source-1"}, "_score": 0.75},
+        {"_id": "hit-2", "_source": {"id": "stale"}, "_score": 0.5},
+        {"_source": {"id": "legacy"}, "_score": 0.25},
+    ]
+    client.client.search = AsyncMock(return_value={"hits": {"hits": hits}})
 
     assert await client.vector_search(
         "event_vectors_wide",
@@ -636,7 +639,11 @@ async def test_elasticsearch_vector_search_uses_typed_sdk_parameters() -> None:
         [0.1, 0.2],
         filter_query={"term": {"data_source_id": "source-1"}},
         routing="source-1",
-    ) == [{"id": "hit-1", "_score": 0.75}]
+    ) == [
+        {"id": "hit-1", "data_source_id": "source-1", "_score": 0.75},
+        {"id": "hit-2", "_score": 0.5},
+        {"id": "legacy", "_score": 0.25},
+    ]
     client.client.search.assert_awaited_once_with(
         index="event_vectors_wide",
         knn={

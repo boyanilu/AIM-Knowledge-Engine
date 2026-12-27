@@ -14,7 +14,7 @@ from aimlab.sag.core.adapters.models import Filter, VectorQuery
 from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
 from aimlab.sag.core.ai.embedding import EmbeddingClient
 from aimlab.sag.db import Entity, EventEntity, SourceEvent
-from aimlab.sag.exceptions import StorageError
+from aimlab.sag.exceptions import AIAuthError, AITransientError, StorageError
 from aimlab.sag.operations import OperationContext, ProcessSourceRequest
 from aimlab.sag.pipeline import (
     ExtractionExecutionOptions,
@@ -84,7 +84,7 @@ def _config(tmp_path):
     )
 
 
-def _request(data_source_id, *, isolated=True, vector_batch_size=50):
+def _request(data_source_id, *, isolated=True, vector_batch_size=50, embedding_batch_size=10):
     operation_id = str(uuid4())
     return ProcessSourceRequest(
         context=OperationContext(
@@ -109,7 +109,9 @@ def _request(data_source_id, *, isolated=True, vector_batch_size=50):
             contract="minimal",
             enable_article_summary=False,
             enable_parent_summary=False,
-            execution=ExtractionExecutionOptions(vector_batch_size=vector_batch_size),
+            execution=ExtractionExecutionOptions(
+                vector_batch_size=vector_batch_size, embedding_batch_size=embedding_batch_size
+            ),
         ),
     )
 
@@ -212,6 +214,54 @@ async def test_prepared_retry_preserves_shared_entities_and_stable_results(
                 VectorQuery(filters=Filter.eq("data_source_id", data_source_id), limit=100),
             )
             assert {hit.id for hit in hits} == ids
+
+
+@pytest.mark.parametrize("failure", ["transient", "mixed", "unknown", "legacy"])
+async def test_event_embedding_retry_uses_all_final_errors(tmp_path, monkeypatch, models, failure):
+    data_source_id = str(uuid4())
+    request = _request(data_source_id, isolated=failure != "legacy", embedding_batch_size=1)
+    async with DataEngine(_config(tmp_path), data_source_id=data_source_id) as engine:
+        embedding = engine.resources.embedding
+        batch, single = embedding.batch_generate, embedding.generate
+        vector = engine.resources.vector
+        write = vector.upsert
+        attempted, writes = [], []
+
+        async def batch_failure(texts):
+            if texts[0].startswith("Migration phase"):
+                raise AITransientError("provider busy")
+            return await batch(texts)
+
+        async def fallback(text):
+            attempted.append(text)
+            if text == "Migration phase 1":
+                raise AITransientError("rate limited")
+            if failure == "mixed":
+                raise AIAuthError("unauthorized")
+            if failure == "unknown":
+                raise RuntimeError("unclassified")
+            return await single(text)
+
+        async def observe_write(collection, records):
+            if collection == engine._repositories.events.INDEX_NAME:
+                writes.append(collection)
+            return await write(collection, records)
+
+        monkeypatch.setattr(embedding, "batch_generate", batch_failure)
+        monkeypatch.setattr(embedding, "generate", fallback)
+        monkeypatch.setattr(vector, "upsert", observe_write)
+        first = await engine.process_source(request)
+        assert {"Migration phase 0", "Migration phase 1"} <= set(attempted)
+        assert first.status == "failed" and first.checkpoint == "extract_prepared"
+        assert first.retryable is (failure == "transient")
+        assert not writes
+        calls = len(models)
+
+    # A new instance must resume the prepared commit without another extraction.
+    async with DataEngine(_config(tmp_path), data_source_id=data_source_id) as engine:
+        result = await engine.process_source(request)
+        assert result.status == ("succeeded" if failure == "transient" else "failed")
+        assert len(models) == calls
 
 
 @pytest.mark.parametrize("failure", ["permanent", "mixed", "mixed_batches", "unknown", "legacy"])

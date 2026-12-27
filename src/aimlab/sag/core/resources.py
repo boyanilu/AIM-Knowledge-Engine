@@ -116,8 +116,11 @@ def _provider(config: Any, kind: str) -> str | None:
     return getattr(section, "provider", None)
 
 
-def build_storage(config: Any) -> StorageResources:
+def build_storage(
+    config: Any, *, adapters: registry.AdapterRegistry | None = None
+) -> StorageResources:
     """只构建关系/向量资源；适合宿主应用在组合根中复用。"""
+    factories = adapters or registry
     storage_mode = getattr(config, "storage_mode", "normal")
     embedding = getattr(config, "embedding", None)
     dimensions = getattr(embedding, "schema_dimensions", None)
@@ -132,38 +135,45 @@ def build_storage(config: Any) -> StorageResources:
     if getattr(vector_config, "provider", None) == "paradedb":
         vector_kwargs["language"] = getattr(config, "language", "en")
     return StorageResources(
-        vector=registry.create_vector_store(_provider(config, "vector"), **vector_kwargs),
-        relational=registry.create_relational_store(
+        vector=factories.create_vector_store(_provider(config, "vector"), **vector_kwargs),
+        relational=factories.create_relational_store(
             _provider(config, "relational"), config=relational_config
         ),
     )
 
 
-def build_container(config: Any, *, governor: Any = None) -> ResourceContainer:
+def _build_rerank(
+    config: Any, prompts: Any, governor: Any, adapters: registry.AdapterRegistry | None
+) -> Any:
+    if getattr(config, "rerank", None) is None:
+        return None
+    from aimlab.sag.core.adapters.limited import LimitedRerankAdapter
+
+    rerank = (adapters or registry).create_rerank(
+        _provider(config, "rerank"), config=config.rerank, prompt_manager=prompts
+    )
+    return LimitedRerankAdapter(rerank, governor) if governor is not None else rerank
+
+
+def build_container(
+    config: Any, *, governor: Any = None, adapters: registry.AdapterRegistry | None = None
+) -> ResourceContainer:
     """按完整配置构建实例级资源容器；构造阶段不建立网络连接。"""
     from aimlab.sag.core.ai.jev import JevClient
 
-    storage = build_storage(config)
+    factories = adapters or registry
+    storage = build_storage(config, adapters=adapters)
     from aimlab.sag.core.prompt.manager import PromptManager
 
     prompt_manager = PromptManager(language=getattr(config, "language", "zh"))
-    llm = registry.create_llm(_provider(config, "llm"), config=getattr(config, "llm", None))
-    embedding = registry.create_embedding(
+    llm = factories.create_llm(_provider(config, "llm"), config=getattr(config, "llm", None))
+    embedding = factories.create_embedding(
         _provider(config, "embedding"), config=getattr(config, "embedding", None)
     )
-    rerank_config = getattr(config, "rerank", None)
-    rerank = (
-        registry.create_rerank(
-            _provider(config, "rerank"),
-            config=rerank_config,
-            prompt_manager=prompt_manager,
-        )
-        if rerank_config is not None
-        else None
-    )
+    rerank = _build_rerank(config, prompt_manager, governor, adapters)
     vlm_config = getattr(config, "vlm", None)
     vlm = (
-        registry.create_vlm(_provider(config, "vlm"), config=vlm_config)
+        factories.create_vlm(_provider(config, "vlm"), config=vlm_config)
         if vlm_config is not None
         else None
     )
@@ -186,7 +196,6 @@ def build_container(config: Any, *, governor: Any = None) -> ResourceContainer:
         from aimlab.sag.core.adapters.limited import (
             LimitedEmbeddingAdapter,
             LimitedLLMAdapter,
-            LimitedRerankAdapter,
             LimitedVectorStore,
         )
 
@@ -194,8 +203,6 @@ def build_container(config: Any, *, governor: Any = None) -> ResourceContainer:
         if vlm is not None:
             vlm = LimitedLLMAdapter(vlm, governor)
         embedding = LimitedEmbeddingAdapter(embedding, governor)
-        if rerank is not None:
-            rerank = LimitedRerankAdapter(rerank, governor)
         vector = LimitedVectorStore(vector, governor)
     return ResourceContainer(
         llm=llm,

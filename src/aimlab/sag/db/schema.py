@@ -23,6 +23,7 @@ from sqlalchemy.sql.elements import quoted_name
 from sqlalchemy.sql.schema import Table
 
 from aimlab.sag._safe_error import safe_error_summary
+from aimlab.sag.db.query_indexes import create_query_indexes
 from aimlab.sag.db.version import CURRENT_SCHEMA_VERSION
 from aimlab.sag.exceptions import (
     StorageInitializationError,
@@ -227,9 +228,20 @@ def _read_snapshot(connection: Connection) -> RelationSnapshot:
         }
     else:
         columns = {name: inspector.get_columns(name) for name in sag_names}
-        indexes = {name: inspector.get_indexes(name) for name in sag_names}
         foreign_keys = {name: inspector.get_foreign_keys(name) for name in sag_names}
-        unique_constraints = {name: inspector.get_unique_constraints(name) for name in sag_names}
+        with warnings.catch_warnings():
+            if connection.dialect.name == "sqlite":
+                # SQLite skips expression indexes. Only these two are optional.
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Skipped unsupported reflection of expression-based index "
+                    r"idx_universe_event_(?:category_)?effective_timeline$",
+                    category=SAWarning,
+                )
+            indexes = {name: inspector.get_indexes(name) for name in sag_names}
+            unique_constraints = {
+                name: inspector.get_unique_constraints(name) for name in sag_names
+            }
     storage_mode_marker: str | None = None
     schema_version: int | None = None
     marker_columns = {item["name"] for item in columns.get("sag_schema_meta", [])}
@@ -551,4 +563,6 @@ async def prepare_relation_schema(
             f"{name}: 创建后仍缺失" for name in final_validation.missing_tables
         ]
         raise StorageSchemaMismatchError("关系 schema 初始化后复检失败", diffs=diffs)
+    if explicit_init:
+        await create_query_indexes(engine, final_snapshot.indexes)
     return final_state

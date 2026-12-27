@@ -143,13 +143,15 @@ class OceanBaseVectorStore:
             ).fetchall()
         return frozenset(str(row[0]) for row in rows if str(row[0]) in INDEX_SCHEMAS)
 
-    async def validate_declared_table(self, index: str, dimensions: int | None = None) -> None:
+    async def validate_declared_table(
+        self, index: str, dimensions: int | None = None
+    ) -> int | None:
         """只读校验已有 OceanBase 向量表的完整字段与维度。"""
         if index not in INDEX_SCHEMAS:
-            return
+            return None
         table = _table_ident(index)
         if not await self._table_exists(table):
-            return
+            return None
         async with self._engine().connect() as conn:
             rows = (
                 await conn.execute(
@@ -208,6 +210,7 @@ class OceanBaseVectorStore:
 
         await self._load_vector_indexes(table)
         self._ready_tables.add(table)
+        return dimensions
 
     async def _load_vector_indexes(self, table: str) -> None:
         # SHOW INDEX reports the logical VECTOR column. information_schema.statistics
@@ -255,9 +258,13 @@ class OceanBaseVectorStore:
         )
 
     @staticmethod
-    def _upsert_sql(table: str, cols: list[str], placeholders: list[str]) -> str:
+    def _upsert_sql(
+        table: str, cols: list[str], placeholders: list[str], *, insert_only: bool = False
+    ) -> str:
         updates = ", ".join(f"`{c}` = VALUES(`{c}`)" for c in cols if c != "id")
         cols_sql = ", ".join(f"`{c}`" for c in cols)
+        if insert_only:
+            return f"INSERT INTO `{table}` ({cols_sql}) VALUES ({', '.join(placeholders)})"
         if updates:
             return (
                 f"INSERT INTO `{table}` ({cols_sql}) VALUES ({', '.join(placeholders)}) "
@@ -453,6 +460,8 @@ class OceanBaseVectorStore:
         documents: list[dict[str, Any]],
         return_details: bool = False,
         routing: str | None = None,
+        *,
+        insert_only: bool = False,
     ) -> Any:
         rows: list[tuple[str, dict[str, Any]]] = []
         for d in documents:
@@ -460,7 +469,7 @@ class OceanBaseVectorStore:
             if did is None:
                 continue
             rows.append((did, {k: v for k, v in d.items() if k != "_id"}))
-        await self._write(index, rows)
+        await self._write(index, rows, insert_only=insert_only)
         n = len(rows)
         if return_details:
             return {
@@ -472,7 +481,9 @@ class OceanBaseVectorStore:
             }
         return n
 
-    async def _write(self, index: str, rows: list[tuple[str, dict[str, Any]]]) -> None:
+    async def _write(
+        self, index: str, rows: list[tuple[str, dict[str, Any]]], *, insert_only: bool = False
+    ) -> None:
         if not rows:
             return
         await self._ensure_table(index, rows[0][1])
@@ -501,7 +512,8 @@ class OceanBaseVectorStore:
                     else:
                         placeholders.append(f":{col}")
                         params[col] = value
-                await conn.execute(text(self._upsert_sql(table, cols, placeholders)), params)
+                sql = self._upsert_sql(table, cols, placeholders, insert_only=insert_only)
+                await conn.execute(text(sql), params)
 
     # ── kNN ─────────────────────────────────────────────────
     async def vector_search(
@@ -639,20 +651,40 @@ class OceanBaseVectorStore:
         doc_ids: Sequence[str],
         *,
         include_vector: bool = False,
+        fields: Sequence[str] | None = None,
+        routing: str | None = None,
+        required_fields: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         table = _table_ident(index)
         if not doc_ids or not await self._table_exists(table):
             return []
-        cols = await self._scalar_columns(table, include_vector)
+        if fields is not None and include_vector and index in INDEX_SCHEMAS:
+            declared = INDEX_SCHEMAS[index].vector_fields
+            cols = [name for name in ("id", "data_source_id", *declared) if name in fields]
+        else:
+            cols = await self._scalar_columns(table, include_vector)
+            if fields is not None:
+                cols = [name for name in cols if name in fields]
         select_sql = _select_columns(index, cols)
         params = {f"id{i}": value for i, value in enumerate(doc_ids)}
         placeholders = ", ".join(f":{key}" for key in params)
         # Keep the PK lookup usable, then exclude collation aliases.
-        sql = f"SELECT {select_sql} FROM `{table}` WHERE `id` IN ({placeholders})"
+        required = "".join(f" AND `{_ident(name)}` IS NOT NULL" for name in required_fields)
+        sql = f"SELECT {select_sql} FROM `{table}` WHERE `id` IN ({placeholders}){required}"
         wanted = set(doc_ids)
         async with self._engine().connect() as conn:
             rows = (await conn.execute(text(sql), params)).mappings().all()
         return [_decode_row(index, dict(row)) for row in rows if row["id"] in wanted]
+
+    async def delete_partition(self, index: str, data_source_id: str) -> int:
+        table = _table_ident(index)
+        # A MySQL-compatible collation may fold case or ignore trailing spaces.
+        async with self._engine().begin() as conn:
+            result = await conn.execute(
+                text(f"DELETE FROM `{table}` WHERE BINARY `data_source_id` = BINARY :source"),
+                {"source": data_source_id},
+            )
+            return int(result.rowcount)
 
     async def delete_document(self, index: str, doc_id: str) -> bool:
         table = _table_ident(index)

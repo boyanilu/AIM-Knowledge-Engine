@@ -99,7 +99,9 @@ class PgVectorStore:
             ).fetchall()
         return frozenset(str(row[0]) for row in rows if str(row[0]) in INDEX_SCHEMAS)
 
-    async def validate_declared_table(self, index: str, dimensions: int | None = None) -> None:
+    async def validate_declared_table(
+        self, index: str, dimensions: int | None = None
+    ) -> int | None:
         """只读校验已有 pgvector 表的完整字段、维度与 HNSW 索引。"""
         from aimlab.sag.core.storage.index_schemas import (
             INDEX_SCHEMAS,
@@ -108,10 +110,10 @@ class PgVectorStore:
         from aimlab.sag.exceptions import StorageSchemaMismatchError
 
         if index not in INDEX_SCHEMAS:
-            return
+            return None
         table = _table_ident(index)
         if not await self._table_exists(table):
-            return
+            return None
 
         async with self._engine().connect() as conn:
             rows = (
@@ -181,6 +183,7 @@ class PgVectorStore:
             raise StorageSchemaMismatchError(
                 f"pgvector 表 {table} 不符合向量 schema 合同", diffs=diffs
             )
+        return dimensions
 
     async def create_declared_table(self, index: str, dimensions: int) -> None:
         """仅在物理表完全不存在时创建当前模式的完整表。"""
@@ -296,6 +299,8 @@ class PgVectorStore:
         documents: list[dict[str, Any]],
         return_details: bool = False,
         routing: str | None = None,
+        *,
+        insert_only: bool = False,
     ) -> Any:
         rows = []
         for d in documents:
@@ -309,7 +314,7 @@ class PgVectorStore:
             if did is None:
                 continue
             rows.append((str(did), {k: v for k, v in d.items() if k != "_id"}))
-        await self._write(index, rows)
+        await self._write(index, rows, insert_only=insert_only)
         n = len(rows)
         if return_details:
             return {
@@ -321,7 +326,9 @@ class PgVectorStore:
             }
         return n
 
-    async def _write(self, index: str, rows: list[tuple[str, dict[str, Any]]]) -> None:
+    async def _write(
+        self, index: str, rows: list[tuple[str, dict[str, Any]]], *, insert_only: bool = False
+    ) -> None:
         from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
 
         if not rows:
@@ -352,11 +359,12 @@ class PgVectorStore:
                         params[col] = value
                 updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols if c != "id")
                 sql = (
-                    f'INSERT INTO "{table}" ({", ".join(cols)}) VALUES ({", ".join(placeholders)}) '
-                    f"ON CONFLICT (id) DO UPDATE SET {updates}"
-                    if updates
-                    else f'INSERT INTO "{table}" (id) VALUES (:id) ON CONFLICT (id) DO NOTHING'
+                    f'INSERT INTO "{table}" ({", ".join(cols)}) VALUES ({", ".join(placeholders)})'
                 )
+                if not insert_only:
+                    sql += " ON CONFLICT (id) " + (
+                        f"DO UPDATE SET {updates}" if updates else "DO NOTHING"
+                    )
                 await conn.execute(text(sql), params)
 
     # ── filter_query(ES) → SQL WHERE ──────────────────────
@@ -563,6 +571,9 @@ class PgVectorStore:
         doc_ids: Sequence[str],
         *,
         include_vector: bool = False,
+        fields: Sequence[str] | None = None,
+        routing: str | None = None,
+        required_fields: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         """Batch-read rows, including explicit vector values only for VectorStore reads."""
         if not doc_ids:
@@ -570,22 +581,32 @@ class PgVectorStore:
         table = _table_ident(index)
         if not await self._table_exists(table):
             return []
-        cols = await self._scalar_columns(table, include_vector=include_vector)
-        scalar_cols = (
-            set(await self._scalar_columns(table, include_vector=False))
-            if include_vector
-            else set(cols)
-        )
-        vector_cols = set(cols) - scalar_cols
+        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
+
+        if fields is not None and include_vector and index in INDEX_SCHEMAS:
+            declared = INDEX_SCHEMAS[index].vector_fields
+            cols = [name for name in ("id", "data_source_id", *declared) if name in fields]
+            vector_cols = set(cols).intersection(declared)
+        else:
+            cols = await self._scalar_columns(table, include_vector=include_vector)
+            scalar_cols = (
+                set(await self._scalar_columns(table, include_vector=False))
+                if include_vector
+                else set(cols)
+            )
+            if fields is not None:
+                cols = [name for name in cols if name in fields]
+            vector_cols = set(cols) - scalar_cols
         # The SQLAlchemy pgvector path has no registered vector codec. Cast only
         # known vector columns to text, so get_many always receives actual lists.
         select_cols = ", ".join(
             f'CAST("{col}" AS TEXT) AS "{col}"' if col in vector_cols else f'"{col}"'
             for col in cols
         )
-        statement = text(f'SELECT {select_cols} FROM "{table}" WHERE id IN :ids').bindparams(
-            bindparam("ids", expanding=True)
-        )
+        required = "".join(f' AND "{_ident(name)}" IS NOT NULL' for name in required_fields)
+        statement = text(
+            f'SELECT {select_cols} FROM "{table}" WHERE id IN :ids{required}'
+        ).bindparams(bindparam("ids", expanding=True))
         async with self._engine().connect() as conn:
             result = await conn.execute(statement, {"ids": list(doc_ids)})
             rows = [dict(row._mapping) for row in result.fetchall()]
@@ -594,6 +615,15 @@ class PgVectorStore:
                 if row.get(col) is not None:
                     row[col] = json.loads(row[col])
         return rows
+
+    async def delete_partition(self, index: str, data_source_id: str) -> int:
+        table = _table_ident(index)
+        async with self._engine().begin() as conn:
+            result = await conn.execute(
+                text(f'DELETE FROM "{table}" WHERE data_source_id = :source'),
+                {"source": data_source_id},
+            )
+            return int(result.rowcount)
 
     async def delete_document(self, index: str, doc_id: str) -> bool:
         table = _table_ident(index)

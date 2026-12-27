@@ -258,11 +258,16 @@ class OperationStore:
 
     @asynccontextmanager
     async def guard_vector_write(
-        self, request: ProcessSourceRequest, *, execution_attempt: int
+        self, request: ProcessSourceRequest | DeleteDataSourceRequest, *, execution_attempt: int
     ) -> AsyncIterator[None]:
         """Order a physical vector write before deletion and lease takeover."""
         async with self.write_coordination():
             async with self._session_factory() as session:
+                if (
+                    isinstance(request, DeleteDataSourceRequest)
+                    and request.context.isolation is None
+                ):
+                    await self._lock_range_admission(session)
                 await self.guard_execution(session, request, execution_attempt=execution_attempt)
                 sqlite = session.get_bind().dialect.name == "sqlite"
                 if sqlite:
@@ -384,6 +389,58 @@ class OperationStore:
             generation_id=None,
         )
 
+    @asynccontextmanager
+    async def guard_partition_replay(self, request: DeleteDataSourceRequest) -> AsyncIterator[bool]:
+        """Only repair old ready receipts while the retired range still has no new writer."""
+        async with self.write_coordination(), self._session_factory() as session:
+            if request.context.isolation is None:
+                await self._lock_range_admission(session)
+            row = await self._get_scoped_operation(
+                session, request.context.operation_id, for_update=True
+            )
+            if row is None or row.status != OperationStatus.SUCCEEDED.value:
+                raise OperationConflictError("ready deletion receipt no longer exists")
+            await self._assert_fence(session, row, lock=True)
+            # A current read is required after waiting for the epoch lock, including
+            # on MySQL connections with a repeatable-read snapshot.
+            manifest = await session.get(
+                SAGDataSourceManifest, self._data_source_id, with_for_update=True
+            )
+            if (
+                manifest is None
+                or manifest.active
+                or manifest.data_source_id != self._data_source_id
+            ):
+                yield False
+                return
+            guard = (row.request_payload or {}).get(_INPUT_GUARD)
+            if guard is not None:
+                # An input may have written vectors without publishing a new manifest yet.
+                # Its operation shares the range epoch even with a different input fence.
+                occupied = await session.scalar(
+                    select(SAGOperation.operation_id)
+                    .where(
+                        SAGOperation.data_source_id == self._data_source_id,
+                        SAGOperation.operation_id != row.operation_id,
+                        SAGOperation.request_payload[_INPUT_GUARD]["delete_epoch"].as_integer()
+                        == guard["delete_epoch"],
+                    )
+                    .limit(1)
+                    .with_for_update()
+                )
+            else:
+                # A legacy stage writer has no ledger entry. Recreating the SQL owner
+                # alone is sufficient reason to leave the new partition untouched.
+                await self._assert_legacy_allowed(session)
+                occupied = await session.scalar(
+                    select(DataSource.id)
+                    .where(DataSource.id == self._data_source_id)
+                    .with_for_update()
+                )
+            if session.get_bind().dialect.name == "sqlite":
+                await session.commit()
+            yield occupied is None
+
     async def _begin(
         self,
         request: Any,
@@ -484,6 +541,18 @@ class OperationStore:
                         "idempotency_key already belongs to another operation"
                     )
 
+                if isinstance(request, DeleteDataSourceRequest):
+                    # MySQL and OceanBase may match a differently cased or padded ID.
+                    # Reject the alias before touching any fence or manifest.
+                    owner = await session.get(DataSource, self._data_source_id)
+                    previous = await session.get(SAGDataSourceManifest, self._data_source_id)
+                    if (
+                        owner is not None
+                        and owner.id != self._data_source_id
+                        or previous is not None
+                        and previous.data_source_id != self._data_source_id
+                    ):
+                        raise OperationConflictError("ambiguous data source deletion target")
                 if request.context.isolation is not None:
                     payload[_INPUT_GUARD] = await self._prepare_input_guard(session, request)
                     if runtime_fingerprint is not None:

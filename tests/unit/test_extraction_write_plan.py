@@ -155,11 +155,12 @@ def test_extraction_concurrency_never_exceeds_engine_llm_capacity() -> None:
     config = adapter._build_config(  # noqa: SLF001 - adapter invariant qualification
         resolved,
         ExtractionOptions(
-            execution=ExtractionExecutionOptions(max_concurrency=20),
+            execution=ExtractionExecutionOptions(max_concurrency=20, progress_interval=1),
         ),
     )
 
     assert config.max_concurrency == 8
+    assert config.progress_interval == 1
 
 
 async def test_lite_embedding_dimension_is_rejected_before_extractor_call(

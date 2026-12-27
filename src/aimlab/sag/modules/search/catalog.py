@@ -12,6 +12,8 @@ from aimlab.sag.modules.search.planning import SearchExecutionPlan
 from aimlab.sag.modules.search.production import ProductionSearchExecutor
 from aimlab.sag.modules.search.registry import SearchExecutorSpec
 
+_VECTOR_REQUIREMENTS = frozenset({Capability.VECTOR_KNN, Capability.FILTERED_KNN})
+
 
 def builtin_executor_specs(
     *,
@@ -42,7 +44,7 @@ def builtin_executor_specs(
                 supports_graph=False,
                 supports_graph_output=False,
                 supports_paths=False,
-                required_capabilities=frozenset({Capability.VECTOR_KNN, Capability.FILTERED_KNN}),
+                required_capabilities=_VECTOR_REQUIREMENTS,
             )
         )
 
@@ -80,12 +82,23 @@ def builtin_executor_specs(
                 version="2",
                 supports_paths=True,
                 capability_resolver=partial(
-                    _production_capabilities,
+                    builtin_executor_requirements,
                     lexical_available=lexical_available,
                 ),
             )
         )
     return tuple(specs)
+
+
+def builtin_executor_requirements(
+    plan: SearchExecutionPlan, *, lexical_available: bool
+) -> frozenset[Capability]:
+    """Extra requirements beyond the profile, including dynamic BM25 fallback."""
+    if plan.executor == "vector":
+        return _VECTOR_REQUIREMENTS
+    if plan.executor == "production":
+        return _production_capabilities(plan, lexical_available=lexical_available)
+    return frozenset()
 
 
 def _production_capabilities(

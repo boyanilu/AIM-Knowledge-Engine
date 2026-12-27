@@ -65,6 +65,7 @@ from aimlab.sag.pipeline.contracts import (
     SourceType,
     WriteStatus,
 )
+from aimlab.sag.pipeline.embedding_inputs import chunk_embedding_inputs
 from aimlab.sag.pipeline.errors import (
     ExtractionBatchFailure,
     ExtractionError,
@@ -686,15 +687,18 @@ class BuiltinIndexAdapter:
                     {start + offset: None for offset, _item in enumerate(chunk_batch)}
                 )
                 return []
+            inputs = [
+                (item, *chunk_embedding_inputs(item.heading, item.content)) for item in chunk_batch
+            ]
             if reuse_vectors is not None:
                 content_fields = [
                     (
                         mapping[item.client_key],
                         "content_vector",
-                        item.content,
+                        body,
                         mapping[item.client_key],
                     )
-                    for item in chunk_batch
+                    for item, _, body in inputs
                 ]
                 values = await reuse_vectors.resolve(
                     self.repositories.source_chunks.INDEX_NAME, content_fields
@@ -703,10 +707,10 @@ class BuiltinIndexAdapter:
                     (
                         mapping[item.client_key],
                         "heading_vector",
-                        item.heading,
+                        heading,
                         mapping[item.client_key],
                     )
-                    for item in chunk_batch
+                    for item, heading, _ in inputs
                     if item.heading
                 ]
                 if heading_fields:
@@ -724,22 +728,22 @@ class BuiltinIndexAdapter:
                     if heading is not None:
                         heading_vectors[start + offset] = heading
                 return []
-            heading_positions = [
-                start + offset for offset, item in enumerate(chunk_batch) if item.heading
-            ]
-            if heading_positions:
+            headings = {
+                start + offset: heading
+                for offset, (item, heading, _) in enumerate(inputs)
+                if item.heading
+            }
+            if headings:
                 try:
-                    result = await self.embedding.batch_generate(
-                        [chunks.chunks[index].heading for index in heading_positions]
-                    )
-                    if len(result) == len(heading_positions):
-                        heading_vectors.update(dict(zip(heading_positions, result, strict=True)))
+                    result = await self.embedding.batch_generate(list(headings.values()))
+                    if len(result) == len(headings):
+                        heading_vectors.update(zip(headings, result, strict=True))
                 except Exception:
                     # Heading vectors are optional; content vectors remain authoritative.
                     pass
 
             try:
-                result = await self.embedding.batch_generate([item.content for item in chunk_batch])
+                result = await self.embedding.batch_generate([body for _, _, body in inputs])
             except Exception as exc:
                 return [
                     ItemFailure(
@@ -790,7 +794,11 @@ class BuiltinIndexAdapter:
                     "rank": item.rank,
                     "heading": item.heading,
                     "content": item.content,
-                    "heading_vector": heading_vectors.get(index),
+                    # Untitled chunks use the body input for both roles. A failed
+                    # optional embedding for a real heading must remain absent.
+                    "heading_vector": heading_vectors.get(index)
+                    if item.heading
+                    else content_vectors[index],
                     "content_vector": content_vectors[index],
                     "references": persisted_references.get(
                         item.client_key, [ref.key for ref in item.references]
@@ -1462,6 +1470,7 @@ class BuiltinExtractAdapter:
             # LLM limiter. Otherwise valid in-batch work waits behind its siblings
             # and is misclassified as resource exhaustion after the acquire timeout.
             max_concurrency=effective_concurrency,
+            progress_interval=options.execution.progress_interval,
             request_rejection_retries=options.execution.request_rejection_retries,
             request_recovery_min_chars=options.execution.request_recovery_min_chars,
             embedding_batch_size=options.execution.embedding_batch_size,

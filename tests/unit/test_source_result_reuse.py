@@ -123,6 +123,29 @@ def _request(revision, body, previous=None, *, title="Document", extraction=None
     )
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+async def test_untitled_chunk_shares_its_body_vector_without_extra_embedding(reuse_engine, reuse):
+    engine, _, embed_calls = reuse_engine
+    request = _request(1, "plain", reuse=reuse)
+    body = "A plain paragraph with a concrete fact about the turbine shaft."
+    request = request.model_copy(
+        update={
+            "source": request.source.model_copy(update={"content": body}),
+            "context": request.context.model_copy(
+                update={"request_digest": hashlib.sha256(body.encode()).hexdigest()}
+            ),
+        }
+    )
+    result = await engine.process_source(request)
+    assert result.status == "succeeded", result.failure_message
+    (record,) = await engine.resources.vector.get_many(
+        "source_chunks", result.result["chunk_ref"]["chunk_ids"]
+    )
+    assert not record.payload["heading"]
+    assert embed_calls.count(body) == 1
+    assert record.vectors["heading_vector"] == record.vectors["content_vector"]
+
+
 async def test_three_versions_reuse_computation_and_rebind_all_ids(reuse_engine):
     engine, llm_calls, embed_calls = reuse_engine
     assert engine.capabilities().source_result_reuse
@@ -289,6 +312,11 @@ async def test_optional_heading_provider_failure_keeps_publication_valid(reuse_e
     monkeypatch.setattr(EmbeddingClient, "_create_embeddings", fail_heading)
     result = await engine.process_source(_request(1, "alpha"))
     assert result.status == "succeeded", (result.failure_code, result.failure_message)
+    records = await engine.resources.vector.get_many(
+        "source_chunks", result.result["chunk_ref"]["chunk_ids"]
+    )
+    assert records and all(record.payload["heading"] for record in records)
+    assert all("heading_vector" not in record.vectors for record in records)
 
 
 async def test_old_artifact_with_out_of_range_input_mapping_is_safe_miss(reuse_engine):
