@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from multiprocessing.connection import Connection
 from time import perf_counter
 from typing import Any, TypeVar
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -104,9 +105,11 @@ def _docker_exec(
     input_text: str | None = None,
     timeout: float = 90.0,
 ) -> None:
+    # Docker silently closes stdin by default, so psql can exit 0 without executing SQL.
+    options = ["-i"] if input_text is not None else []
     try:
         subprocess.run(
-            ["docker", "exec", _required(container_environment_name), *command],
+            ["docker", "exec", *options, _required(container_environment_name), *command],
             check=True,
             capture_output=True,
             input=input_text,
@@ -1047,23 +1050,14 @@ async def test_provider_outages_are_bounded_and_recoverable(
             operation_name=f"model-outage-{run_id}",
             fence_token=3,
         )
-        original_prepare = engine._extract_adapter.prepare_generation
-
-        async def fail_model_prepare(
-            _target: object,
-            _options: object,
-            *,
-            on_progress: object | None = None,
-        ) -> dict[str, Any]:
-            del on_progress
-            raise LLMTimeoutError("synthetic qualification timeout")
-
-        engine._extract_adapter.prepare_generation = fail_model_prepare
-        try:
+        with patch.object(
+            engine._extract_adapter,
+            "prepare_generation",
+            autospec=True,
+            side_effect=LLMTimeoutError("synthetic qualification timeout"),
+        ) as prepare:
             model_failed = await engine.process_source(model_request)
-        finally:
-            engine._extract_adapter.prepare_generation = original_prepare
-
+        prepare.assert_awaited_once()
         assert model_failed.status == "failed"
         assert model_failed.checkpoint == "indexed"
         assert model_failed.failure_code == "dependency_unavailable"
@@ -1092,6 +1086,18 @@ async def test_provider_outages_are_bounded_and_recoverable(
         )
 
     _record_metric(record_property, "provider_outage_recovery_cases", 3)
+
+
+async def _database_oid() -> int:
+    engine = create_async_engine(_postgres_async_url("SAG_TEST_POSTGRES_URL"))
+    try:
+        async with engine.connect() as connection:
+            result = await connection.execute(
+                text("SELECT oid FROM pg_database WHERE datname = current_database()")
+            )
+            return int(result.scalar_one())
+    finally:
+        await engine.dispose()
 
 
 async def test_coordinated_postgres_and_elasticsearch_backup_restores_public_state(
@@ -1170,6 +1176,7 @@ async def test_coordinated_postgres_and_elasticsearch_backup_restores_public_sta
             post_backup = await engine.process_source(post_backup_request)
             assert post_backup.status == "succeeded" and post_backup.attempts == 1
 
+        original_database = await _database_oid()
         restore_started_at = perf_counter()
         await admin_client.indices.delete(
             index=_SAG_VECTOR_INDICES,
@@ -1177,6 +1184,8 @@ async def test_coordinated_postgres_and_elasticsearch_backup_restores_public_sta
             ignore_unavailable=False,
         )
         await asyncio.to_thread(_restore_postgres, backup_path)
+        # pg_restore --clean can appear to work even when psql never ran the reset.
+        assert await _database_oid() != original_database, "restore did not recreate the database"
         restore_response = await admin_client.snapshot.restore(
             repository=repository_name,
             snapshot=snapshot_name,
