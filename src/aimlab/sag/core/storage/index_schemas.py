@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, TypeAlias, TypeGuard
 
@@ -184,6 +185,45 @@ def prepare_vector_for_index(
             f"need>={LITE_EVENT_ENTITY_VECTOR_DIMENSIONS}"
         )
     return [float(value) for value in vector[:LITE_EVENT_ENTITY_VECTOR_DIMENSIONS]]
+
+
+def sql_schema_sample(
+    index: str,
+    rows: Sequence[tuple[str, dict[str, object]]],
+    storage_mode: StorageMode,
+    embedding_dimensions: int | None,
+) -> dict[str, object]:
+    """Validate every declared vector before any DDL can persist an incorrect width."""
+    sample = rows[0][1]
+    schema = INDEX_SCHEMAS.get(index)
+    if schema is None:
+        return sample
+    width = dimensions_for_index(storage_mode, index, embedding_dimensions)
+    for _, document in rows:
+        for field in schema.vector_fields:
+            value = document.get(field)
+            if value is None:
+                continue
+            if not is_vector(value, declared=True):
+                raise InvalidInputError(f"{index}.{field} requires a non-empty numeric vector")
+            if width is None:
+                width = len(value)
+                if document is not sample:
+                    # The later vector is for DDL only. Keep the first row unchanged.
+                    sample = {**sample, field: value}
+            elif len(value) != width:
+                raise InvalidInputError(
+                    f"{index}.{field} has {len(value)} dimensions, expected {width}"
+                )
+    return sample
+
+
+def is_sql_vector_value(schema: IndexSchema | None, field: str, value: object) -> bool:
+    """Apply the legacy length heuristic only outside the declared schema."""
+    if schema is not None and field in schema.vector_fields:
+        # Non-null vectors were already validated by sql_schema_sample.
+        return value is not None
+    return is_vector(value) and (schema is None or field not in schema.all_fields())
 
 
 def declared_schema_document(index: str, dimensions: int) -> dict[str, object]:

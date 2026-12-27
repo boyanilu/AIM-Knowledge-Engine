@@ -14,12 +14,17 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import bindparam, text
 
 from aimlab.sag._safe_error import safe_error_type
-from aimlab.sag.core.storage.index_schemas import VectorValue
+from aimlab.sag.core.storage.index_schemas import (
+    StorageMode,
+    VectorValue,
+    is_sql_vector_value,
+    sql_schema_sample,
+)
 from aimlab.sag.core.storage.index_schemas import is_vector as _is_vector
 from aimlab.sag.exceptions import ConfigError, StorageModeError
 from aimlab.sag.utils import get_logger
@@ -73,7 +78,7 @@ class PgVectorStore:
     ) -> None:
         if storage_mode not in ("normal", "lite"):
             raise StorageModeError("storage_mode 必须是 normal 或 lite")
-        self._storage_mode = storage_mode
+        self._storage_mode = cast(StorageMode, storage_mode)
         self._embedding_dimensions = embedding_dimensions
         self._runtime = runtime
         self._ready_tables: set[str] = set()
@@ -106,6 +111,7 @@ class PgVectorStore:
         from aimlab.sag.core.storage.index_schemas import (
             INDEX_SCHEMAS,
             declared_schema_document,
+            dimensions_for_index,
         )
         from aimlab.sag.exceptions import StorageSchemaMismatchError
 
@@ -183,6 +189,12 @@ class PgVectorStore:
             raise StorageSchemaMismatchError(
                 f"pgvector 表 {table} 不符合向量 schema 合同", diffs=diffs
             )
+        # Physical inspection may intentionally use no hint, e.g. before a model switch.
+        configured = dimensions_for_index(self._storage_mode, index, self._embedding_dimensions)
+        if configured is None or configured == dimensions:
+            self._ready_tables.add(table)
+        else:
+            self._ready_tables.discard(table)
         return dimensions
 
     async def create_declared_table(self, index: str, dimensions: int) -> None:
@@ -209,15 +221,19 @@ class PgVectorStore:
             INDEX_SCHEMAS,
             MODE_INDEX_NAMES,
             declared_schema_document,
+            dimensions_for_index,
         )
         from aimlab.sag.exceptions import StorageError
 
         mode = self._storage_mode
         if index in INDEX_SCHEMAS and index not in MODE_INDEX_NAMES[mode]:
             raise StorageError(f"storage_mode={mode} 禁止访问向量表 {index}")
+        table = _table_ident(index)
         schema_document = document
         vector_fields: tuple[str, ...] = ()
         if index in INDEX_SCHEMAS:
+            if table in self._ready_tables:
+                return
             vector_fields = INDEX_SCHEMAS[index].vector_fields
             dimensions = next(
                 (
@@ -225,17 +241,15 @@ class PgVectorStore:
                     for field in vector_fields
                     if _is_vector(value := document.get(field), declared=True)
                 ),
-                self._embedding_dimensions,
+                dimensions_for_index(mode, index, self._embedding_dimensions),
             )
+            # A NULL update has no vector for PostgreSQL to check against the column.
+            if await self.validate_declared_table(index, dimensions) is not None:
+                return
             if dimensions is None:
                 raise StorageError(f"无法确定 {index} 的向量维度")
-            schema_document = {
-                **declared_schema_document(index, dimensions),
-                **document,
-            }
-        table = _table_ident(index)
-        import json
-
+            # A null or a long numeric metadata array must not change a declared column type.
+            schema_document = {**document, **declared_schema_document(index, dimensions)}
         table_existed = await self._table_exists(table)
 
         async with self._engine().begin() as conn:
@@ -279,7 +293,6 @@ class PgVectorStore:
                         )
                     )
         self._ready_tables.add(table)
-        _ = json  # 保留(未来 jsonb 序列化用)
 
     # ── 写入 ────────────────────────────────────────────────
     async def index_document(
@@ -333,10 +346,11 @@ class PgVectorStore:
 
         if not rows:
             return
-        await self._ensure_table(index, rows[0][1])
+        sample = sql_schema_sample(index, rows, self._storage_mode, self._embedding_dimensions)
+        await self._ensure_table(index, sample)
         table = _table_ident(index)
-        vector_fields = INDEX_SCHEMAS[index].vector_fields if index in INDEX_SCHEMAS else ()
-        import json
+        schema = INDEX_SCHEMAS.get(index)
+        vector_fields = schema.vector_fields if schema else ()
 
         async with self._engine().begin() as conn:
             for did, doc in rows:
@@ -344,11 +358,12 @@ class PgVectorStore:
                 placeholders = [":id"]
                 params: dict[str, Any] = {"id": did}
                 for field, value in doc.items():
-                    if field in ("_id", "id") or value is None:
+                    # An explicit null clears a stale embedding. Omitted fields stay untouched.
+                    if field in ("_id", "id") or (value is None and field not in vector_fields):
                         continue
                     col = _ident(field)
                     cols.append(f'"{col}"')
-                    if _is_vector(value, declared=field in vector_fields):
+                    if is_sql_vector_value(schema, field, value):
                         placeholders.append(f"(:{col})::vector")
                         params[col] = _vec_literal(value)
                     elif isinstance(value, (list, dict)):
@@ -640,8 +655,10 @@ class PgVectorStore:
         return await self._table_exists(_table_ident(index))
 
     async def delete_index(self, index: str) -> bool:
+        table = _table_ident(index)
         async with self._engine().begin() as conn:
-            await conn.execute(text(f'DROP TABLE IF EXISTS "{_table_ident(index)}"'))
+            await conn.execute(text(f'DROP TABLE IF EXISTS "{table}"'))
+        self._ready_tables.discard(table)
         return True
 
     async def close(self) -> None:

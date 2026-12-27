@@ -12,7 +12,6 @@ import time
 import traceback
 from contextvars import ContextVar
 
-import httpx
 import pytest
 from sqlalchemy import select
 
@@ -34,7 +33,7 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.parametrize("cancel_mode", ["token", "task"])
 async def test_live_chunk_checkpoint_resume(
-    llm_config, embedding_config, tmp_path, monkeypatch, cancel_mode
+    llm_config, embedding_config, tmp_path, monkeypatch, cancel_mode, openai_transport
 ):
     config = EngineConfig(
         storage_mode="normal",
@@ -80,7 +79,7 @@ async def test_live_chunk_checkpoint_resume(
     http_calls = []
     saved_ids = set()
     sent_after_checkpoint = asyncio.Event()
-    original_transport = httpx.AsyncHTTPTransport.handle_async_request
+    original_transport = openai_transport.handle_async_request
 
     async def transport(self, req):
         if not req.url.path.endswith("/chat/completions"):
@@ -111,7 +110,7 @@ async def test_live_chunk_checkpoint_resume(
             record["transport_cancelled"] = True
             raise
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+    monkeypatch.setattr(openai_transport, "handle_async_request", transport)
     payload_sizes = []
 
     def measure_payload(work, result=None):

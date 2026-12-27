@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from aimlab.sag.config import OceanBaseConnectionConfig
+from aimlab.sag.core.storage.oceanbase_projection import decode_vector, needs_split, select_columns
 from aimlab.sag.exceptions import DatabaseError
 
 from ._remote import KEY_FIELDS, check_generation, digest, document, filters, projection
@@ -84,6 +85,12 @@ def _insert(cursor: Any, rows: list[Row]) -> None:
         row = document(raw)
         row["vector"] = json.dumps(row["vector"], allow_nan=False, separators=(",", ":"))
         values.append(tuple(row[field] for field in _COLUMNS))
+    cursor.execute("SELECT OB_VERSION()")
+    if needs_split(str(cursor.fetchone()[0])):
+        # These rows contain every column and have just one key. Older releases
+        # reject VALUES(vector) in an ON DUPLICATE KEY UPDATE expression.
+        cursor.executemany(f"REPLACE INTO document_images ({fields}) VALUES ({markers})", values)
+        return
     cursor.executemany(
         f"INSERT INTO document_images ({fields}) VALUES ({markers}) ON DUPLICATE KEY UPDATE {updates}",
         values,
@@ -156,26 +163,28 @@ class OceanBaseImageStore:
         import pymysql
 
         selected = projection(columns)
-        # The default VECTOR text representation rounds to six significant
-        # digits. Explicit DOUBLE conversion preserves each float32 on export.
-        fields = ", ".join(
-            "ARRAY_MAP(x -> CAST(x AS DOUBLE), `vector`)" if field == "vector" else f"`{field}`"
-            for field in selected
-        )
         where, args = _where(filters(scope))
         with self._transaction() as cursor:
-            if (limit is not None and limit <= 0) or _dimension(cursor) is None:
+            if (limit is not None and limit <= 0) or (width := _dimension(cursor)) is None:
                 return
+            split_width = None
+            if "vector" in selected:
+                cursor.execute("SELECT OB_VERSION()")
+                if needs_split(str(cursor.fetchone()[0])):
+                    split_width = width
+            fields = select_columns(selected, ("vector",), split_width)
             with cursor.connection.cursor(pymysql.cursors.SSCursor) as stream:
                 sql = f"SELECT {fields} FROM document_images{where}"
                 if limit is not None:
                     stream.execute(sql + " LIMIT %s", [*args, limit])
                 else:
                     stream.execute(sql, args)
+                names = [column[0] for column in stream.description]
                 for values in stream:
-                    row = dict(zip(selected, values, strict=True))
+                    row = dict(zip(names, values, strict=True))
                     if "vector" in row:
-                        row["vector"] = array("f", json.loads(row["vector"])).tolist()
+                        decode_vector(row, "vector")
+                        row["vector"] = array("f", row["vector"]).tolist()
                     yield row
 
     def nearest(self, scope: ImageScope, vector: list[float], limit: int) -> list[Row]:
