@@ -33,6 +33,13 @@ uv run --no-sync python -c "import aimlab.sag as sag; print(sag.__version__, sag
 
 引擎从 `aimlab-sag 0.0.1` 起独立编号。迁移 Python 调用方时，请将导入路径统一改为 `aimlab.sag`。本包不提供旧命名空间的别名。`SAG_` 环境变量、独立引擎的默认数据目录 `./.zleap/` 和存储格式保持不变。AIM Knowledge Base 使用平台锁定的引擎源码，参见[安装方式、来源校验与回退](docs/aim-compatibility.md)。
 
+## 中文全文检索与旧索引
+
+中文词法命中和排序会变化。升级或回退前先停止所有共享同一索引的进程并备份数据，避免两个版本交替改写索引。
+
+- **LanceDB** 需要 0.34.0 或更高版本。每个文本列第一次参与检索时，旧全文索引会自动换成 ICU 索引。大表的首次查询可能较慢。后续进程会复用索引，无需重新计算向量。ICU 按词切分，单字或词内片段可能没有结果。回退时可用旧引擎打开原库。要恢复升级前的确切排序，请恢复备份。
+- **Elasticsearch** 对含连续汉字的查询使用内置 `cjk` 分词器，对单字、英文和型号使用 `standard` 子字段。双份倒排索引需要额外空间。旧试用索引的映射校验会失败。请用目标版本在新索引中重建数据并验证后再切换，回退时切回保留的旧索引。
+
 ## 多模态向量与图片检索
 
 从 `0.0.2` 起，引擎可以调用 `qwen3-vl-embedding`，还可以直接读写 AIM 的图片索引。使用 DashScope 时安装 `uv pip install ".[multimodal]"`，同时使用 PostgreSQL 时安装 `uv pip install ".[multimodal,postgres]"`。已启用的 AIM 平台按自身锁文件安装。
