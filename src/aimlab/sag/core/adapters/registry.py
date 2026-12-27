@@ -73,6 +73,19 @@ def create_vlm(provider: str | None = None, **kwargs: Any) -> Any:
 
 
 def create_embedding(provider: str | None = None, **kwargs: Any) -> Any:
+    # Hosts may replace the default adapter to apply per-request settings.
+    # Never bypass an explicit provider or a registered host factory.
+    config = kwargs.get("config")
+    default_factory = _PROVIDERS["embedding"].get(_DEFAULTS["embedding"])
+    if (
+        provider is None
+        and config is not None
+        and default_factory is defaults.OpenAIEmbeddingAdapter
+    ):
+        from aimlab.sag.multimodal.embedding import DashScopeEmbeddingAdapter, is_qwen_vl_embedding
+
+        if is_qwen_vl_embedding(getattr(config, "model", "") or ""):
+            return DashScopeEmbeddingAdapter(config)
     return create("embedding", provider, **kwargs)
 
 

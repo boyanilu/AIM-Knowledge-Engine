@@ -28,6 +28,7 @@ dependencies = [
   "sqlalchemy[asyncio]>=2.0",
   "aiosqlite>=0.19",               # 默认关系库 SQLite 驱动(零服务)
   "lancedb>=0.16",                 # 默认本地嵌入式向量后端(零服务)
+  "filelock>=3.16,<4",             # cross-process image table creation and schema upgrades
   "aiohttp>=3.14.3",               # rerank 客户端(core/ai/rerank.py);排除已知解析器漏洞版本
   "openai>=1.6",
   "numpy>=1.26",                   # 向量相似度计算
@@ -46,6 +47,7 @@ es         = ["elasticsearch>=8,<9"]  # 向量+全文切 Elasticsearch
 mysql      = ["aiomysql>=0.2", "cryptography>=50"]  # 关系库切 MySQL/OceanBase(cryptography 供 caching_sha2 认证)
 postgres   = ["asyncpg>=0.29", "psycopg2-binary>=2.9"]  # 关系库切 PostgreSQL(可配 pgvector 单库)
 # 能力扩展
+multimodal = ["dashscope>=2.1.2,<3"]
 litellm    = ["litellm>=1.40,<2"]     # 多 provider LLM(LLMConfig(provider="litellm"));锁大版本防行为漂移
 summary    = ["sumy[chinese]>=0.12,<0.13"]  # 可选抽取式文章摘要
 tables     = [
@@ -56,6 +58,7 @@ tables     = [
 ]
 # 便捷聚合
 all        = [
+  "dashscope>=2.1.2,<3",
   "elasticsearch>=8,<9",
   "aiomysql>=0.2", "cryptography>=50",
   "asyncpg>=0.29", "psycopg2-binary>=2.9",
@@ -67,6 +70,7 @@ all        = [
   "openpyxl>=3.1.5,<4",
 ]
 dev        = [
+  "dashscope>=2.1.2,<3",
   # 全量测试需要 ES/MySQL 包在场(集成路径与真库对拍)
   "elasticsearch>=8,<9",
   "aiomysql>=0.2", "cryptography>=50",

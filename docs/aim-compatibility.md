@@ -1,6 +1,6 @@
 # 在 AIM Knowledge Base 中验证引擎替换
 
-平台使用本仓库构建的 `aimlab-sag 0.0.1`，导入路径为 `aimlab.sag`。迁移独立调用方时，同步更新依赖、Python 导入、动态导入和发行包元数据查询。AIM 引擎从 0.0.1 开始独立编号。旧包的版本号仅用于追溯上游基线，迁移时请同时核对发行名、版本和来源。
+平台使用本仓库构建的 `aimlab-sag`，导入路径为 `aimlab.sag`。迁移独立调用方时，同步更新依赖、Python 导入、动态导入和发行包元数据查询。AIM 引擎从 0.0.1 开始独立编号。旧包的版本号仅用于追溯上游基线，迁移时请同时核对发行名、版本和来源。
 
 ## 使用平台锁定的引擎
 
@@ -21,12 +21,25 @@ uv run --no-sync python -c "import aimlab.sag as sag; from importlib.metadata im
 
 回退时一并恢复原平台代码、依赖声明和锁文件，按原有 extras 执行 `uv sync --frozen` 并重新检查来源。只替换 Python 包会导致导入路径不匹配。若还进行了其他数据迁移，请使用与原平台匹配的备份。
 
+## 图片向量升级
+
+从 `0.0.2` 起，`aimlab.sag.multimodal` 维护图文请求、输入指纹及独立的 `document_images` 表。平台继续负责原图文件、访问权限、文档发布和恢复任务。
+
+- 本地模式直接打开原 LanceDB 表。图片、提示文本、模型和端点等输入一致时可复用原指纹。缺少指纹的旧行仍可检索，重建时须重新确认输入。
+- 使用 pgvector 的平台在恢复任务前，将当前向量代的旧 LanceDB 图片表复制到该代的向量数据库。独立应用应先调用 `ImageIndex.open(config.vector).migrate_lance(lance_dir)`，再开始写入。`lance_dir` 是包含 `document_images.lance` 的目录。不要预先创建空表。
+- 复制使用数据库事务和事务级锁，保留原始 float32 分量、来源、发布 URL 和指纹，不请求模型。并行启动时只有一个事务执行复制。表存在即表示已初始化，清空后重启也不会从旧文件恢复已删除的图片。若遇到冲突或损坏，事务回滚，修复旧数据后可以重试。
+- 向量按实际维度存入 `vector(n)`。超过 2000 维的向量使用精确余弦检索。带信源或版本限制的查询在授权集合中排序，避免其他版本挤占候选名额。
+
+升级前停止旧进程写入，备份数据库、向量目录和附件。启动时挂载原数据目录，并确保数据库已安装 pgvector 且当前用户有建表权限。复制成功后，新增图片只写入选定的后端。旧 LanceDB 文件不会同步后续写入。回退应恢复同一时点的代码和数据备份。
+
+可在下文的独立测试实例上运行 `uv run --no-sync python -m pytest -q tests/integration/test_postgres_images.py`，覆盖旧表复制、并发重试、删除和版本隔离。测试用户必须有创建临时数据库的权限。
+
 ## 试装本地 wheel
 
 在引擎仓库根目录运行 `uv build --no-sources`。在已按上文同步的知识库副本中，将以下路径替换为实际 wheel 路径。
 
 ```sh
-uv pip install --no-deps --reinstall /path/to/aimlab_sag-0.0.1-py3-none-any.whl
+uv pip install --no-deps --reinstall /path/to/aimlab_sag-0.0.2-py3-none-any.whl
 uv pip check
 ```
 
