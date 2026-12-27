@@ -16,6 +16,7 @@ from typing import Any, Concatenate, ParamSpec, TypeVar
 from sqlalchemy import and_, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 
+from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag._extraction_progress import extraction_progress_summary
 from aimlab.sag._sqlite_write_guard import sqlite_coordination_path, sqlite_write_guard
 from aimlab.sag.db import (
@@ -2084,23 +2085,9 @@ class OperationStore:
         orphan_ids: tuple[str, ...],
         delete_vectors: Callable[[tuple[str, ...]], Awaitable[None]],
     ) -> None:
-        deletion = asyncio.ensure_future(delete_vectors(orphan_ids))
-        try:
-            await asyncio.shield(deletion)
-        except asyncio.CancelledError:
-            # Keep the caller's range lock until an already-dispatched delete
-            # finishes. Otherwise rollback lets another input reuse the entity
-            # before the old physical delete arrives and erases its new vector.
-            while not deletion.done():
-                try:
-                    await asyncio.shield(deletion)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
-            if not deletion.cancelled():
-                deletion.exception()
-            raise
+        # Keep the range lock until the physical delete finishes. Rolling back
+        # sooner would let another input reuse an entity about to be erased.
+        await finish_on_cancel(delete_vectors(orphan_ids))
 
     @_coordinate_sqlite_write
     async def mark_delete_vectors_complete(

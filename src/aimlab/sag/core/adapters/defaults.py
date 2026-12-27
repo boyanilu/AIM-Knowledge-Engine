@@ -26,7 +26,13 @@ from aimlab.sag.core.adapters.models import (
     VectorRecord,
     VectorTableResult,
 )
-from aimlab.sag.exceptions import ConfigError, InvalidInputError, StateError
+from aimlab.sag.exceptions import (
+    ConfigError,
+    InvalidInputError,
+    ServiceUnavailableError,
+    StateError,
+)
+from aimlab.sag.utils.retry import is_retryable_db_error
 
 
 def _backend_filter(expression: Filter | None, *, provider: str) -> dict[str, Any] | None:
@@ -437,8 +443,26 @@ class _VectorStoreOperations:
             "source_chunks": "chunks",
         }
         plan = tuple(kinds[name] for name in collections)
-        if on_progress is not None:
-            await on_progress(plan, None)
+
+        async def report(result: VectorTableResult | None) -> None:
+            if on_progress is None:
+                return
+            try:
+                await on_progress(plan, result)
+            except Exception as exc:
+                if getattr(exc, "retryable", None) is not None:
+                    raise
+                if not isinstance(
+                    exc, (TimeoutError, ConnectionError, BlockingIOError)
+                ) and not is_retryable_db_error(exc):
+                    raise
+                # A table can already be committed. Retry the exact operation
+                # with a fresh caller transaction, never the callback in-place.
+                raise ServiceUnavailableError(
+                    "Could not persist partition deletion progress"
+                ) from exc
+
+        await report(None)
         receipts = []
         present = None
         for position, collection in enumerate(collections):
@@ -468,8 +492,7 @@ class _VectorStoreOperations:
                     reason=f"partition deletion failed ({type(exc).__name__})",
                 ) from exc
             receipts.append(result)
-            if on_progress is not None:
-                await on_progress(plan, result)
+            await report(result)
         return tuple(receipts)
 
     async def publish(self, collections: Sequence[str]) -> None:

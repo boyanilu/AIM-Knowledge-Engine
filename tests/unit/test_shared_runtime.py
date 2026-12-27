@@ -153,9 +153,15 @@ async def test_cancelled_start_does_not_release_a_different_handle(tmp_path, mon
         await bound.start()
 
 
-async def test_cancelled_close_finishes_shared_client_shutdown(tmp_path, monkeypatch):
-    runtime = EngineRuntime(_config(tmp_path))
-    handle = runtime.bind("source", health_check=False)
+@pytest.mark.parametrize("shared, attempts", [(True, 1), (True, 2), (False, 2)])
+async def test_cancelled_close_finishes_client_shutdown(tmp_path, monkeypatch, shared, attempts):
+    config = _config(tmp_path)
+    runtime = EngineRuntime(config) if shared else None
+    handle = (
+        runtime.bind("source", health_check=False)
+        if runtime
+        else DataEngine(config, "source", health_check=False)
+    )
     await handle.start()
     entered = asyncio.Event()
     resume = asyncio.Event()
@@ -171,13 +177,41 @@ async def test_cancelled_close_finishes_shared_client_shutdown(tmp_path, monkeyp
     monkeypatch.setattr(handle.resources.embedding, "close", delayed_close)
     closing = asyncio.create_task(handle.aclose())
     await asyncio.wait_for(entered.wait(), timeout=5)
-    closing.cancel()
-    await asyncio.sleep(0)
+    for _ in range(attempts):
+        closing.cancel()
+        await asyncio.sleep(0)
     resume.set()
     with pytest.raises(asyncio.CancelledError):
         await closing
-    await asyncio.wait_for(runtime.aclose(), timeout=5)
+    if runtime:
+        await asyncio.wait_for(runtime.aclose(), timeout=5)
     assert closed.is_set()
+    with pytest.raises(StateError):
+        _ = handle.resources
+
+
+async def test_cancel_during_schema_cleanup_detaches_the_released_container(tmp_path, monkeypatch):
+    runtime = EngineRuntime(_config(tmp_path))
+    handle = runtime.bind("source", health_check=False)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    release = runtime._release
+
+    async def delayed_release():
+        entered.set()
+        await resume.wait()
+        await release()
+
+    monkeypatch.setattr(runtime, "_release", delayed_release)
+    initializing = asyncio.create_task(handle.init_schema())
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    initializing.cancel()
+    await asyncio.sleep(0)
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await initializing
+    await asyncio.wait_for(runtime.aclose(), timeout=5)
+    with pytest.raises(StateError):
+        _ = handle.resources
 
 
 async def test_config_integrity_and_unbound_search_engine(tmp_path):

@@ -1,16 +1,26 @@
 """A whole-source delete must also retire vectors with no surviving SQL owner."""
 
+import asyncio
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import exc as sa
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from aimlab.sag import DataEngine, EngineConfig
 from aimlab.sag.config import EmbeddingConfig, LLMConfig
 from aimlab.sag.core.adapters import VectorRecord
-from aimlab.sag.core.adapters.defaults import ESVectorStore
+from aimlab.sag.core.adapters.defaults import (
+    ESVectorStore,
+    LanceDBVectorStore,
+    OceanBaseVectorStoreAdapter,
+    ParadeDBVectorStoreAdapter,
+    PgVectorStoreAdapter,
+)
 from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient
-from aimlab.sag.exceptions import InvalidInputError, VectorSyncError
+from aimlab.sag.exceptions import InvalidInputError, ServiceUnavailableError, VectorSyncError
 from aimlab.sag.operations import DeleteDataSourceRequest, OperationContext
 
 SOURCE = "pilot's-array"
@@ -110,9 +120,105 @@ async def test_partition_sweep_retries_after_lost_acknowledgement(engine, monkey
     assert {row.id for row in rows} == {"keep", "space"}
 
 
+async def test_progress_write_lock_allows_exact_replay_after_committing_one_table(engine, tmp_path):
+    vector = engine.resources.vector
+    await _seed(vector)
+    record = VectorRecord("first", {"data_source_id": SOURCE}, {"vector": [0.25] * 16})
+    assert (await vector.upsert("entity_vectors", [record])).success_count == 1
+    request = _request()
+    progress_db = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'progress.db'}?timeout=0")
+
+    async def record_table(_plan, result):
+        if result is not None:
+            async with progress_db.begin() as connection:
+                await connection.exec_driver_sql(
+                    "INSERT INTO progress VALUES (?)", (result.position,)
+                )
+
+    try:
+        async with progress_db.begin() as blocker:
+            await blocker.exec_driver_sql("CREATE TABLE progress (position INTEGER)")
+            await blocker.exec_driver_sql("INSERT INTO progress VALUES (-1)")
+            failed = await engine.delete_data_source(request, on_vector_progress=record_table)
+        assert (
+            failed.status == "failed" and failed.retryable and failed.checkpoint == "delete_hidden"
+        )
+        assert not await vector.get_many("entity_vectors", ["first"])
+        assert await vector.get_many("source_chunks", ["orphan"])
+        completed = await engine.delete_data_source(request, on_vector_progress=record_table)
+        assert completed.status == "succeeded" and completed.checkpoint == "ready"
+        assert not await vector.get_many("source_chunks", ["orphan"])
+        assert await vector.get_many("source_chunks", ["keep"])
+        async with progress_db.connect() as connection:
+            positions = await connection.exec_driver_sql(
+                "SELECT position FROM progress ORDER BY position"
+            )
+            assert list(positions.scalars()) == [-1, 0, 1, 2, 3]
+
+        # Failing to report a repair must never overwrite the terminal receipt.
+        interrupted = AsyncMock(side_effect=sa.TimeoutError("pool busy"))
+        with pytest.raises(ServiceUnavailableError):
+            await engine.delete_data_source(request, on_vector_progress=interrupted)
+        assert await engine.get_operation_status(request.context.operation_id) == completed
+    finally:
+        await progress_db.dispose()
+
+
+class _Deadlock(Exception):
+    sqlstate = "40P01"
+
+
+@pytest.mark.parametrize(
+    "adapter, error",
+    [
+        (
+            LanceDBVectorStore,
+            sa.OperationalError("save progress", {}, OSError("temporary database lock")),
+        ),
+        (ESVectorStore, sa.DisconnectionError("connection lost")),
+        (PgVectorStoreAdapter, sa.DBAPIError("save progress", {}, _Deadlock())),
+        (
+            ParadeDBVectorStoreAdapter,
+            sa.DBAPIError("save progress", {}, Exception(), connection_invalidated=True),
+        ),
+        (
+            OceanBaseVectorStoreAdapter,
+            sa.OperationalError("save progress", {}, Exception(1213, "deadlock")),
+        ),
+    ],
+)
+async def test_delete_progress_failure_is_separate_from_backend_failures(adapter, error):
+    store = adapter()
+    names = AsyncMock(return_value={"entity_vectors", "source_chunks"})
+    delete = AsyncMock(return_value=1)
+    store._client = SimpleNamespace(
+        schema_table_names=names, schema_index_names=names, delete_partition=delete
+    )
+    with pytest.raises(ServiceUnavailableError) as failure:
+        await store.delete_partition(SOURCE, on_progress=AsyncMock(side_effect=[None, error]))
+    assert failure.value.retryable and failure.value.__cause__ is error
+    delete.assert_awaited_once_with("entity_vectors", SOURCE)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncio.CancelledError(),
+        InvalidInputError("invalid progress"),
+        ValueError("timeout must be positive"),
+        sa.IntegrityError("INSERT", {}, sqlite3.IntegrityError("duplicate key")),
+        sa.OperationalError("UPDATE", {"id": 1213}, sqlite3.OperationalError("no such column")),
+    ],
+)
+async def test_plan_callback_preserves_cancellation_and_permanent_errors(error):
+    store = ESVectorStore()
+    with pytest.raises(type(error)) as failure:
+        await store.delete_partition(SOURCE, on_progress=AsyncMock(side_effect=error))
+    assert failure.value is error
+
+
 async def test_direct_sweep_skips_missing_tables_and_refuses_invalid_ids(tmp_path):
     from aimlab.sag.config import LanceDBVectorConfig
-    from aimlab.sag.core.adapters.defaults import LanceDBVectorStore
 
     store = LanceDBVectorStore(LanceDBVectorConfig(path=str(tmp_path / "partial")))
     try:
