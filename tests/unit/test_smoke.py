@@ -30,11 +30,13 @@ def test_public_api_surface() -> None:
         SearchOutcome,
         SearchStrategyMetric,
         available_strategies,
+        document_configuration_digest,
     )
 
     assert set(aimlab.sag.__all__) == {
         "__version__",
         "available_strategies",
+        "document_configuration_digest",
         "DataEngine",
         "EngineCapabilities",
         "EngineConfig",

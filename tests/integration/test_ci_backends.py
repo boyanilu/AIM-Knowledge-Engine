@@ -1,5 +1,6 @@
 """Exercise real, disposable loopback services without any model credentials."""
 
+import asyncio
 import os
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from aimlab.sag.config import (
     RelationalConfig,
 )
 from aimlab.sag.core.adapters import Filter, VectorQuery
+from aimlab.sag.multimodal import ImageIndex
 from aimlab.sag.operations import (
     DeleteDataSourceRequest,
     OperationContext,
@@ -47,10 +49,10 @@ async def _config(models, tmp_path):
         from elasticsearch import AsyncElasticsearch
 
         hosts = [f"http://127.0.0.1:{int(os.environ['SAG_CI_ES_PORT'])}"]
-        # Text indices have fixed names. Refuse to provision a shared cluster.
+        # Even with unique namespaces, only provision the disposable CI cluster.
         async with AsyncElasticsearch(hosts, max_retries=0) as es:
             assert (await es.info())["cluster_name"] == "sag-ci-backend"
-        vector = ElasticsearchVectorConfig(hosts=hosts)
+        vector = ElasticsearchVectorConfig(hosts=hosts, namespace="aim_vectors_" + uuid4().hex)
     elif backend == "oceanbase":
         vector = OceanBaseVectorConfig(connection=OceanBaseConnectionConfig(**sql))
     else:
@@ -132,6 +134,25 @@ async def test_provision_write_restart_search_delete(tmp_path):
             lexical = VectorQuery(filters=filters, text="migration", limit=1)
             [word] = await store.query("source_chunks", lexical)
             assert word.id == stored.id
+
+            # Exercise the bound engine entry point as well as the image store.
+            images = ImageIndex.open(config.vector)
+            image = {
+                "id": f"{source_id}:pump.png",
+                "source_id": namespace,
+                "document_id": source_id,
+                "image_path": "pump.png",
+                "image_url": "/images/pump.png?publication=active",
+                "assets_dir": "doc.assets",
+                "vector": [1.0, 0, 0, 0],
+            }
+            try:
+                await asyncio.to_thread(images.merge, (namespace, source_id, "active"), 4, [image])
+                assert not await reopened.search_images(image["vector"], publications=("old",))
+                [hit] = await reopened.search_images(image["vector"], publications=("active",))
+                assert (hit["source_id"], hit["id"]) == (namespace, image["id"])
+            finally:
+                await asyncio.to_thread(images.delete_source, namespace)
 
             deleted = await reopened.delete_data_source(
                 DeleteDataSourceRequest(context=_context(namespace, 2), data_source_id=namespace)

@@ -1211,24 +1211,25 @@ class DataEngine:
         self, vector: list[float], *, top_k: int = 3, publications: tuple[str, ...] | None = None
     ) -> list[dict[str, Any]]:
         """Search only the bound data source, optionally limited to published revisions."""
-        from aimlab.sag.config import LanceDBVectorConfig, PgVectorConfig
-        from aimlab.sag.multimodal import ImageIndex, ImageScope
+        from aimlab.sag.multimodal import ImageIndex, ImageIndexInputError, ImageScope
 
         self._require_started()
         source = self._data_source_id
         if not source:
             raise InvalidInputError("Image search requires a bound data_source_id")
         config = self._config.vector
-        if not isinstance(config, (LanceDBVectorConfig, PgVectorConfig)):
-            raise ConfigError("Image search needs LanceDB or pgvector")
+        if config is None:
+            raise ConfigError("Image search requires a vector store")
+        try:
+            index = ImageIndex.open(config)
+        except ImageIndexInputError as exc:
+            raise ConfigError("The configured vector store cannot open an image index") from exc
         scope = ImageScope(
             source_ids=(source,),
             publications_by_source={source: publications} if publications is not None else None,
         )
         async with self._governor.slot(RuntimeResource.SEARCH):
-            return await asyncio.to_thread(
-                ImageIndex.open(config).search, vector, scope=scope, top_k=top_k
-            )
+            return await asyncio.to_thread(index.search, vector, scope=scope, top_k=top_k)
 
     @_normalize_errors("recall_vectors")
     async def recall_vectors(
