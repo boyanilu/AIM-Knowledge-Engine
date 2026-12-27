@@ -7,7 +7,7 @@ queries, column codecs and graph keys are confined to this module.
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from itertools import islice
 from typing import Any, cast
@@ -24,6 +24,7 @@ from sqlalchemy import (
     insert,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -155,8 +156,8 @@ async def inspect_imported_partition(
 class PublishedPartition:
     """Read one publication using the caller's session and maintenance lease.
 
-    A linked-only view omits events with no entity associations. It severs
-    parent links to omitted events, just as for parents in excluded articles.
+    A linked-only view omits events with no entity associations. All views
+    sever parent links to events outside the selected publication.
     """
 
     def __init__(
@@ -184,8 +185,6 @@ class PublishedPartition:
                     any_id(model.source_id, ids),
                     visible_generation(model),
                 )
-            # Early managed carriers may omit their embedded generation.
-            # Validate a recorded generation against the manifest when read.
             owner = Article.id if model is Article else ArticleSection.article_id
             query = (
                 select(model)
@@ -203,7 +202,18 @@ class PublishedPartition:
                 same_id(manifest.status, "ready"), manifest.active_generation_id.is_not(None)
             )
             if model is Article:
-                return query.where(same_id(Article.data_source_id, partition), or_(legacy, active))
+                # Early managed carriers may omit this field. When present, a
+                # staged carrier must not pass even an ID-only verification.
+                generation = Article.extra_data["sag_pipeline"]["generation_id"].as_string()
+                return query.where(
+                    same_id(Article.data_source_id, partition),
+                    or_(legacy, active),
+                    or_(
+                        generation.is_(None),
+                        same_id(generation, ""),
+                        same_id(generation, manifest.active_generation_id),
+                    ),
+                )
             return query.join(Article, same_id(Article.id, owner)).where(
                 same_id(Article.data_source_id, partition),
                 or_(
@@ -261,10 +271,10 @@ class PublishedPartition:
         """Check partition identity, document visibility and optional per-document counts."""
         if not self.articles or not await _active_partition(self.session, self.partition):
             raise ValidationError("Partition has no active inputs")
-        visible = await self.session.scalars(
-            self._queries["articles"].with_only_columns(Article.id)
+        visible = await self.session.scalar(
+            self._queries["articles"].with_only_columns(func.count(Article.id))
         )
-        if set(visible) != self.articles:
+        if visible != len(self.articles):
             raise ValidationError("Partition is missing published articles")
         if expected is not None:
             if self.articles != expected.keys():
@@ -308,9 +318,7 @@ class PublishedPartition:
     def _projection(self, kind: str, peers: bool) -> Any:
         model = _MODELS[kind]
         query = self._queries[kind].with_only_columns(*model.__table__.c)
-        if kind == "articles":
-            query = query.add_columns(SAGSourceManifest.active_generation_id)
-        elif kind == "chunks":
+        if kind == "chunks":
             return query.order_by(model.article_id, model.rank, model.id)
         elif kind == "events":
             parent = aliased(SourceEvent)
@@ -320,16 +328,15 @@ class PublishedPartition:
                     same_id(parent.id, SourceEvent.parent_id),
                     same_id(parent.data_source_id, self.partition),
                 ),
-            ).add_columns(parent.source_id.label("_parent_source"))
-            if self.linked_events_only:
-                eligible = (
-                    self._queries["events"]
-                    .with_only_columns(SourceEvent.id)
-                    .where(same_id(SourceEvent.id, parent.id))
-                    .correlate(parent)
-                    .exists()
-                )
-                query = query.add_columns(eligible.label("_parent_visible"))
+            ).add_columns(parent.id.label("_parent_key"))
+            eligible = (
+                self._queries["events"]
+                .with_only_columns(SourceEvent.id)
+                .where(same_id(SourceEvent.id, parent.id))
+                .correlate(parent)
+                .exists()
+            )
+            query = query.add_columns(eligible.label("_parent_visible"))
             if peers:
                 query = query.add_columns(parent.extra_data.label("parent_extra_data"))
             # A valid key alone cannot prove that an event references its own
@@ -376,18 +383,10 @@ class PublishedPartition:
             async for item in records.mappings():
                 row = dict(item)
                 _binding(kind, row)
-                if kind == "articles":
-                    active = row.pop("active_generation_id")
-                    generation = ((row.get("extra_data") or {}).get("sag_pipeline") or {}).get(
-                        "generation_id"
-                    )
-                    if generation and generation != active:
-                        raise ValidationError("Partition article has an unpublished generation")
-                elif kind == "events":
-                    parent = row.pop("_parent_source")
-                    if not row.pop("_parent_visible", True) or (
-                        parent and parent not in self.articles
-                    ):
+                if kind == "events":
+                    if row.pop("_parent_key") != row["parent_id"] and not self.linked_events_only:
+                        raise ValidationError("Partition has a dangling parent reference")
+                    if not row.pop("_parent_visible") and row["parent_id"] is not None:
                         row.update(parent_id=None, level=0)
                         if peers:
                             row["parent_extra_data"] = None
@@ -457,6 +456,38 @@ class PartitionConflict(ValidationError):
     """The proposed private installation does not match persisted rows."""
 
 
+async def _datetime_units(session: AsyncSession) -> dict[str, dict[str, int]]:
+    """Read the actual DATETIME resolution in microseconds once per MySQL import."""
+    if session.get_bind().dialect.name not in {"mysql", "mariadb"}:
+        return {}
+    kinds = {model.__table__.name: kind for kind, model in _MODELS.items()}
+    query = text(
+        "SELECT table_name, column_name, datetime_precision FROM information_schema.columns "
+        "WHERE table_schema = DATABASE() AND table_name IN :tables AND data_type = 'datetime'"
+    ).bindparams(bindparam("tables", expanding=True))
+    units: dict[str, dict[str, int]] = {}
+    for table, column, digits in await session.execute(query, {"tables": tuple(kinds)}):
+        units.setdefault(kinds[table], {})[column] = 10 ** (6 - int(digits))
+    return units
+
+
+def _stored_time(value: datetime, unit: int) -> datetime:
+    # MySQL DATETIME stores wall time. Truncate before binding so changing
+    # TIME_TRUNCATE_FRACTIONAL between checkpoints cannot change the outcome.
+    return value.replace(tzinfo=None, microsecond=value.microsecond // unit * unit)
+
+
+def _matches_field(stored: Any, value: Any, unit: int | None) -> bool:
+    if unit is None or not isinstance(value, datetime) or not isinstance(stored, datetime):
+        return stored == value
+    truncated = _stored_time(value, unit)
+    # Older imports let the server round half up, including across midnight.
+    return stored == truncated or (
+        2 * (value.microsecond % unit) >= unit
+        and stored - truncated == timedelta(microseconds=unit)
+    )
+
+
 class PartitionWriter:
     """Bulk-load an unpublished graph in dependency order.
 
@@ -472,6 +503,7 @@ class PartitionWriter:
         self.partition = partition
         self._pending: dict[str, list[Record]] = {}
         self._remaining = dict.fromkeys(PARTITION_KINDS, 0)
+        self._time_units: dict[str, dict[str, int]] = {}
         self._reserved = False
 
     async def reserve(
@@ -517,6 +549,7 @@ class PartitionWriter:
             if not any(self._remaining.values()):
                 source.name, source.description = name[:100], description
                 await self.session.flush()
+        self._time_units = await _datetime_units(self.session)
         self._reserved = True
         return self._remaining.copy()
 
@@ -547,9 +580,13 @@ class PartitionWriter:
         if kind == "events":
             query = query.where(SourceEvent.not_deleted())
         stored = (await self.session.execute(query)).mappings().all()
+        units = self._time_units.get(kind, {})
         if len(stored) != len(batch) or any(
             row["id"] not in expected
-            or any(row[key] != value for key, value in expected[row["id"]].items())
+            or any(
+                not _matches_field(row[key], value, units.get(key))
+                for key, value in expected[row["id"]].items()
+            )
             for row in stored
         ):
             raise PartitionConflict(f"Partition {kind} prefix does not match the saved import plan")
@@ -583,8 +620,13 @@ class PartitionWriter:
                 await self._check_prefix(kind, rows[:size])
                 self._remaining[kind] -= size
             if size != len(rows):
-                await self._validate_links(kind, rows[size:])
-                await self.session.execute(insert(_MODELS[kind].__table__), rows[size:])
+                pending = rows[size:]
+                await self._validate_links(kind, pending)
+                for key, unit in self._time_units.get(kind, {}).items():
+                    for row in pending:
+                        if isinstance(value := row.get(key), datetime):
+                            row[key] = _stored_time(value, unit)
+                await self.session.execute(insert(_MODELS[kind].__table__), pending)
         self._pending.clear()
 
     async def finish(self, parents: Iterable[tuple[str, str]] = ()) -> None:
