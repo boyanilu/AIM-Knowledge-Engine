@@ -381,7 +381,7 @@ async def test_slow_vector_write_keeps_its_operation_lease(tmp_path, model_respo
     "receipt_kind", ["process", "failed_process", "delete_source", "delete_range"]
 )
 async def test_range_deletion_invalidates_completed_input_receipts(
-    tmp_path, model_responses, monkeypatch, receipt_kind
+    tmp_path, model_responses, monkeypatch, receipt_kind, committed_receipt
 ):
     """终态回执也必须保留范围删除屏障，不能跨删除返回旧成功结果。"""
     from aimlab.sag.exceptions import LLMAuthError, StaleFenceError
@@ -422,8 +422,9 @@ async def test_range_deletion_invalidates_completed_input_receipts(
             terminal = await replay(replay_request)
             assert terminal.status == "succeeded"
 
+        committed = await committed_receipt(engine, terminal)
         model_calls = model_responses.extraction_calls
-        assert await replay(replay_request) == terminal
+        assert await replay(replay_request) == committed
         assert model_responses.extraction_calls == model_calls
 
         deletion = await engine.delete_data_source(
