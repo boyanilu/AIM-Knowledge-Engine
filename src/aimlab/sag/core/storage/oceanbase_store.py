@@ -30,6 +30,7 @@ from aimlab.sag.core.storage.index_schemas import (
     VectorValue,
     declared_schema_document,
     dimensions_for_index,
+    is_sql_vector_value,
     sql_schema_sample,
 )
 from aimlab.sag.core.storage.index_schemas import (
@@ -209,7 +210,12 @@ class OceanBaseVectorStore:
             )
 
         await self._load_vector_indexes(table)
-        self._ready_tables.add(table)
+        # A dimension probe must not authorize writes with a different model width.
+        configured = dimensions_for_index(self._storage_mode, index, self._embedding_dimensions)
+        if configured is None or configured == dimensions:
+            self._ready_tables.add(table)
+        else:
+            self._ready_tables.discard(table)
         return dimensions
 
     async def _load_vector_indexes(self, table: str) -> None:
@@ -521,7 +527,8 @@ class OceanBaseVectorStore:
     ) -> None:
         if not rows:
             return
-        await self._ensure_table(index, sql_schema_sample(index, rows))
+        sample = sql_schema_sample(index, rows, self._storage_mode, self._embedding_dimensions)
+        await self._ensure_table(index, sample)
         schema = INDEX_SCHEMAS.get(index)
         vector_fields = schema.vector_fields if schema else ()
         table = _table_ident(index)
@@ -541,7 +548,7 @@ class OceanBaseVectorStore:
                         continue
                     col = _ident(field)
                     cols.append(col)
-                    if _is_vector(value, declared=field in vector_fields):
+                    if is_sql_vector_value(schema, field, value):
                         placeholders.append(f":{col}")
                         params[col] = _vec_literal(value)  # 字符串 → OB 转 VECTOR
                     elif isinstance(value, (list, dict)):

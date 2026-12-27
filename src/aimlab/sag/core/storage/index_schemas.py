@@ -188,19 +188,42 @@ def prepare_vector_for_index(
 
 
 def sql_schema_sample(
-    index: str, rows: Sequence[tuple[str, dict[str, object]]]
+    index: str,
+    rows: Sequence[tuple[str, dict[str, object]]],
+    storage_mode: StorageMode,
+    embedding_dimensions: int | None,
 ) -> dict[str, object]:
-    """Infer a new table's width even when the first row has no embedding."""
-    first = rows[0][1]
+    """Validate every declared vector before any DDL can persist an incorrect width."""
+    sample = rows[0][1]
     schema = INDEX_SCHEMAS.get(index)
-    if schema is None or any(first.get(field) is not None for field in schema.vector_fields):
-        return first
+    if schema is None:
+        return sample
+    width = dimensions_for_index(storage_mode, index, embedding_dimensions)
     for _, document in rows:
         for field in schema.vector_fields:
-            if is_vector(value := document.get(field), declared=True):
-                # Use the later embedding for DDL only. The first row must stay null.
-                return {**first, field: value}
-    return first
+            value = document.get(field)
+            if value is None:
+                continue
+            if not is_vector(value, declared=True):
+                raise InvalidInputError(f"{index}.{field} requires a non-empty numeric vector")
+            if width is None:
+                width = len(value)
+                if document is not sample:
+                    # The later vector is for DDL only. Keep the first row unchanged.
+                    sample = {**sample, field: value}
+            elif len(value) != width:
+                raise InvalidInputError(
+                    f"{index}.{field} has {len(value)} dimensions, expected {width}"
+                )
+    return sample
+
+
+def is_sql_vector_value(schema: IndexSchema | None, field: str, value: object) -> bool:
+    """Apply the legacy length heuristic only outside the declared schema."""
+    if schema is not None and field in schema.vector_fields:
+        # Non-null vectors were already validated by sql_schema_sample.
+        return value is not None
+    return is_vector(value) and (schema is None or field not in schema.all_fields())
 
 
 def declared_schema_document(index: str, dimensions: int) -> dict[str, object]:

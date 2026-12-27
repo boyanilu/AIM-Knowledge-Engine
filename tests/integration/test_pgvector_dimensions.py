@@ -76,6 +76,36 @@ async def test_first_null_embedding_keeps_column_for_later_upserts(pg_table) -> 
         assert row["content_vector"] is not None
 
 
+async def test_pgvector_null_clear_checks_physical_width_even_after_inspection(pg_table) -> None:
+    engine, _ = pg_table
+    runtime = SimpleNamespace(engine=lambda: engine)
+    index = "source_chunks"
+    correct = pgvector_store.PgVectorStore(runtime=runtime, embedding_dimensions=16)
+    wrong = pgvector_store.PgVectorStore(runtime=runtime, embedding_dimensions=4)
+    row = {"heading_vector": [1.0] * 16}
+    await correct.index_document(index, row, "keep")
+    assert await wrong.validate_declared_table(index) == 16
+    with pytest.raises(StorageSchemaMismatchError):
+        await wrong.index_document(index, {"heading_vector": None}, "keep")
+    [kept] = await correct.get_documents(index, ["keep"], include_vector=True)
+    assert kept["heading_vector"] == row["heading_vector"]
+
+    await correct.delete_index(index)
+    await correct.index_document(index, row, "new")
+    assert await correct.validate_declared_table(index) == 16
+
+
+async def test_numeric_metadata_never_becomes_a_vector_column(pg_table) -> None:
+    engine, _ = pg_table
+    store = pgvector_store.PgVectorStore(runtime=SimpleNamespace(engine=lambda: engine))
+    metadata = list(range(2**53, 2**53 + 10))
+    document = {"references": metadata, "content_vector": [1.0, 2.0]}
+    await store.index_document("source_chunks", document, "chunk")
+    assert await store.validate_declared_table("source_chunks") == 2
+    [row] = await store.get_documents("source_chunks", ["chunk"])
+    assert row["references"] == metadata
+
+
 @pytest.mark.parametrize("dimensions", [1, 8, 2000, 2001, 2560])
 async def test_full_precision_pgvector_search(pg_table, dimensions: int) -> None:
     engine, table = pg_table

@@ -1113,8 +1113,30 @@ async def test_llm_identity_changes_with_structured_formatter_and_effective_prov
             await client.close()
 
 
+@pytest.mark.parametrize(
+    "dimensions, first, second",
+    [
+        (16, {"heading_vector": None}, {"content_vector": [1.0] * 4}),
+        (None, {"heading_vector": [1.0] * 2}, {"content_vector": [1.0] * 4}),
+        (None, {}, {"heading_vector": [1.0] * 2, "content_vector": [1.0] * 4}),
+        (None, {}, {"content_vector": []}),
+    ],
+)
+async def test_sql_rejects_invalid_batch_before_creating_columns(dimensions, first, second):
+    from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+    from aimlab.sag.core.storage.pgvector_store import PgVectorStore
+    from aimlab.sag.exceptions import InvalidInputError
+
+    for backend in (PgVectorStore, OceanBaseVectorStore):
+        # A missing runtime would raise ConfigError if validation reached any SQL.
+        store = backend(embedding_dimensions=dimensions)
+        with pytest.raises(InvalidInputError, match=r"source_chunks\.content_vector"):
+            await store.bulk_index("source_chunks", [{"id": "a", **first}, {"id": "b", **second}])
+
+
 @pytest.mark.parametrize("split_width", [None, 2])
 async def test_oceanbase_upsert_distinguishes_missing_and_null_vectors(monkeypatch, split_width):
+    import json
     from unittest.mock import AsyncMock, MagicMock
 
     from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
@@ -1125,7 +1147,7 @@ async def test_oceanbase_upsert_distinguishes_missing_and_null_vectors(monkeypat
     raw = OceanBaseVectorStore(runtime=runtime)
     monkeypatch.setattr(raw, "_ensure_table", AsyncMock())
     monkeypatch.setattr(raw, "_split_width", AsyncMock(return_value=split_width))
-    base = {"content_vector": [1.0, 0.0]}
+    base = {"content_vector": [1.0, 0.0], "references": list(range(2**53, 2**53 + 10))}
     await raw.index_document("source_chunks", base, "chunk")
     await raw.index_document("source_chunks", {**base, "heading_vector": None}, "chunk")
     omitted, cleared = write.await_args_list
@@ -1134,6 +1156,7 @@ async def test_oceanbase_upsert_distinguishes_missing_and_null_vectors(monkeypat
     assert "heading_vector" in str(sql).split("ON DUPLICATE KEY UPDATE")[1]
     assert params["heading_vector"] is None
     assert params["content_vector"] == omitted.args[1]["content_vector"]
+    assert json.loads(params["references"]) == base["references"]
 
 
 async def test_pgvector_adapter_explicitly_reads_and_decodes_named_vectors(monkeypatch):

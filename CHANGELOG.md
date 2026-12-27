@@ -27,6 +27,9 @@ for the public Python API and the exact engine revisions used by AIM Knowledge B
   Preserve float32 values when reading vectors from older OceanBase releases.
   Explicit null embeddings clear stale SQL vectors on retry. PostgreSQL keeps
   declared columns when the first row has no title embedding.
+  PostgreSQL and OceanBase reject mixed vector widths before creating tables
+  and check the configured width before clearing existing vectors. Numeric
+  metadata arrays retain their JSON types.
   Rebuild trial Elasticsearch and OceanBase indexes before switching versions.
   See [Chinese text search](README.md#中文全文检索与旧索引) and
   [OceanBase setup](docs/oceanbase.md).

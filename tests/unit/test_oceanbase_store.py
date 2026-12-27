@@ -47,7 +47,8 @@ def test_vector_ddl_uses_declared_width_and_table_local_index_names() -> None:
             names.add(name)
 
 
-async def test_existing_vector_indexes_are_discovered_by_column(monkeypatch) -> None:
+@pytest.fixture
+def existing_chunk_store(monkeypatch):
     from contextlib import asynccontextmanager
 
     from aimlab.sag.core.storage.index_schemas import declared_schema_document
@@ -108,12 +109,27 @@ async def test_existing_vector_indexes_are_discovered_by_column(monkeypatch) -> 
     async def exists(table):
         return True
 
-    store = OceanBaseVectorStore()
-    monkeypatch.setattr(store, "_table_exists", exists)
-    monkeypatch.setattr(store, "_engine", DB)
+    def make_store(dimensions=None):
+        store = OceanBaseVectorStore(embedding_dimensions=dimensions)
+        monkeypatch.setattr(store, "_table_exists", exists)
+        monkeypatch.setattr(store, "_engine", DB)
+        return store
+
+    return make_store
+
+
+async def test_existing_vector_indexes_are_discovered_by_column(existing_chunk_store) -> None:
+    store = existing_chunk_store()
     store._approx_cols = {"source_chunks.heading_vector", "entity_vectors.vector"}
     await store.validate_declared_table("source_chunks", 16)
     assert store._approx_cols == {"source_chunks.content_vector", "entity_vectors.vector"}
+
+
+async def test_physical_inspection_does_not_authorize_wrong_width(existing_chunk_store) -> None:
+    store = existing_chunk_store(dimensions=4)
+    assert await store.validate_declared_table("source_chunks") == 16
+    with pytest.raises(StorageSchemaMismatchError):
+        await store.index_document("source_chunks", {"heading_vector": None}, "keep")
 
 
 def test_projection_preserves_vector_precision_and_decodes_json() -> None:
