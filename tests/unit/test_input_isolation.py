@@ -411,12 +411,11 @@ async def test_cooperative_pause_persists_inflight_zero_event_chunks_and_reuses_
         task = asyncio.create_task(engine.process_source(request, cancellation=token))
         try:
             await asyncio.wait_for(entered.wait(), timeout=_STORAGE_TIMEOUT)
+            # cancel() sets the shared event before either worker can resume.
             token.cancel()
-            # In-flight requests finish after the pause signal has reached the kernel.
-            await asyncio.sleep(0.02)
             release.set()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=3)
+                await asyncio.wait_for(task, timeout=_STORAGE_TIMEOUT)
         finally:
             release.set()
             if not task.done():
@@ -1120,9 +1119,8 @@ async def test_pause_after_commit_starts_returns_actual_persisted_success(
         try:
             await asyncio.wait_for(entered.wait(), timeout=_STORAGE_TIMEOUT)
             token.cancel()
-            await asyncio.sleep(0.02)
             release.set()
-            result = await asyncio.wait_for(task, timeout=3)
+            result = await asyncio.wait_for(task, timeout=_STORAGE_TIMEOUT)
         finally:
             release.set()
             if not task.done():

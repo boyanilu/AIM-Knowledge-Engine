@@ -3689,9 +3689,13 @@ class DataEngine:
                         if existing != source_id:
                             raise StateError("Ambiguous data source identifier")
                         return source_id
-                    # A retired range has no DataSource row to lock. Its manifest
-                    # serializes recreation with a legacy delete's repair sweep,
-                    # including first adoption of input isolation by a new writer.
+                # A retired range has no DataSource row to lock. Serialize its
+                # recreation with a repair sweep using the SQLite file guard or
+                # the server's manifest row lock. Do not wait inside a read transaction.
+                async with (
+                    self._operations().write_coordination(),
+                    self._session_factory() as session,
+                ):
                     previous = await session.get(
                         SAGDataSourceManifest, source_id, with_for_update=True
                     )

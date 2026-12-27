@@ -415,7 +415,14 @@ class OperationStore:
                 yield False
                 return
             guard = (row.request_payload or {}).get(_INPUT_GUARD)
-            if guard is not None:
+            if guard is None:
+                await self._assert_legacy_allowed(session)
+            # Direct restores can provision a new owner without a ledger entry,
+            # even when the previous range used input isolation.
+            occupied = await session.scalar(
+                select(DataSource.id).where(DataSource.id == self._data_source_id).with_for_update()
+            )
+            if occupied is None and guard is not None:
                 # An input may have written vectors without publishing a new manifest yet.
                 # Its operation shares the range epoch even with a different input fence.
                 occupied = await session.scalar(
@@ -427,15 +434,6 @@ class OperationStore:
                         == guard["delete_epoch"],
                     )
                     .limit(1)
-                    .with_for_update()
-                )
-            else:
-                # A legacy stage writer has no ledger entry. Recreating the SQL owner
-                # alone is sufficient reason to leave the new partition untouched.
-                await self._assert_legacy_allowed(session)
-                occupied = await session.scalar(
-                    select(DataSource.id)
-                    .where(DataSource.id == self._data_source_id)
                     .with_for_update()
                 )
             if session.get_bind().dialect.name == "sqlite":
