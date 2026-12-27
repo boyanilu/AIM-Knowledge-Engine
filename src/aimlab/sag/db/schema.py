@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from typing import Literal
 
-from sqlalchemy import MetaData, inspect
+from sqlalchemy import MetaData, bindparam, inspect, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.interfaces import (
     ReflectedColumn,
@@ -16,6 +17,7 @@ from sqlalchemy.engine.interfaces import (
     ReflectedPrimaryKeyConstraint,
     ReflectedUniqueConstraint,
 )
+from sqlalchemy.exc import SAWarning
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.sql.elements import quoted_name
 from sqlalchemy.sql.schema import Table
@@ -150,11 +152,84 @@ def _ddl_metadata(storage_mode: StorageMode, dialect_name: str) -> MetaData:
     return ddl_metadata
 
 
+def _oceanbase_keys(
+    connection: Connection,
+    tables: frozenset[str],
+) -> tuple[dict[str, list[ReflectedIndex]], dict[str, list[ReflectedForeignKeyConstraint]]]:
+    """Read key definitions without parsing OceanBase-specific SHOW CREATE TABLE syntax."""
+    indexes: dict[str, list[ReflectedIndex]] = {name: [] for name in tables}
+    foreign: dict[str, list[ReflectedForeignKeyConstraint]] = {name: [] for name in tables}
+    names = {"tables": sorted(tables)}
+    index_sql = text(
+        "SELECT table_name, index_name, non_unique, column_name "
+        "FROM information_schema.statistics "
+        "WHERE table_schema = DATABASE() AND table_name IN :tables AND index_name <> 'PRIMARY' "
+        "ORDER BY table_name, index_name, seq_in_index"
+    ).bindparams(bindparam("tables", expanding=True))
+    for table, name, non_unique, column in connection.execute(index_sql, names):
+        group = indexes[table]
+        if not group or group[-1]["name"] != name:
+            group.append({"name": name, "column_names": [], "unique": not bool(non_unique)})
+        group[-1]["column_names"].append(column)
+    foreign_sql = text(
+        "SELECT k.table_name, k.constraint_name, k.column_name, k.referenced_table_name, "
+        "k.referenced_column_name, r.delete_rule, r.update_rule "
+        "FROM information_schema.key_column_usage k "
+        "JOIN information_schema.referential_constraints r "
+        "ON r.constraint_schema = k.constraint_schema AND r.table_name = k.table_name "
+        "AND r.constraint_name = k.constraint_name "
+        "WHERE k.table_schema = DATABASE() AND k.referenced_table_schema = DATABASE() "
+        "AND k.table_name IN :tables ORDER BY k.table_name, k.constraint_name, k.ordinal_position"
+    ).bindparams(bindparam("tables", expanding=True))
+    for table, name, column, target, ref_column, delete, update in connection.execute(
+        foreign_sql, names
+    ):
+        keys = foreign[table]
+        if not keys or keys[-1]["name"] != name:
+            keys.append(
+                {
+                    "name": name,
+                    "constrained_columns": [],
+                    "referred_schema": None,
+                    "referred_table": target,
+                    "referred_columns": [],
+                    "options": {"ondelete": delete, "onupdate": update},
+                }
+            )
+        keys[-1]["constrained_columns"].append(column)
+        keys[-1]["referred_columns"].append(ref_column)
+    return indexes, foreign
+
+
 def _read_snapshot(connection: Connection) -> RelationSnapshot:
     inspector = inspect(connection)
     names = frozenset(inspector.get_table_names())
     sag_names = names.intersection(set(COMMON_TABLE_NAMES))
-    columns = {name: inspector.get_columns(name) for name in sag_names}
+    # The same MySQL driver talks to two different servers. OceanBase adds
+    # BLOCK_SIZE / LOCAL and uses a different REFERENCES clause. SQLAlchemy
+    # parses the columns and PK but skips those keys when reflecting the DDL.
+    if (
+        sag_names
+        and connection.dialect.name == "mysql"
+        and "oceanbase" in str(connection.exec_driver_sql("SELECT VERSION()").scalar_one()).lower()
+    ):
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"Unknown schema content: '  (?:(?:UNIQUE )?KEY |CONSTRAINT )",
+                category=SAWarning,
+            )
+            columns = {name: inspector.get_columns(name) for name in sag_names}
+        indexes, foreign_keys = _oceanbase_keys(connection, sag_names)
+        # Unique keys are included in information_schema.statistics.
+        unique_constraints: dict[str, list[ReflectedUniqueConstraint]] = {
+            name: [] for name in sag_names
+        }
+    else:
+        columns = {name: inspector.get_columns(name) for name in sag_names}
+        indexes = {name: inspector.get_indexes(name) for name in sag_names}
+        foreign_keys = {name: inspector.get_foreign_keys(name) for name in sag_names}
+        unique_constraints = {name: inspector.get_unique_constraints(name) for name in sag_names}
     storage_mode_marker: str | None = None
     schema_version: int | None = None
     marker_columns = {item["name"] for item in columns.get("sag_schema_meta", [])}
@@ -169,9 +244,9 @@ def _read_snapshot(connection: Connection) -> RelationSnapshot:
         table_names=names,
         columns=columns,
         primary_keys={name: inspector.get_pk_constraint(name) for name in sag_names},
-        foreign_keys={name: inspector.get_foreign_keys(name) for name in sag_names},
-        indexes={name: inspector.get_indexes(name) for name in sag_names},
-        unique_constraints={name: inspector.get_unique_constraints(name) for name in sag_names},
+        foreign_keys=foreign_keys,
+        indexes=indexes,
+        unique_constraints=unique_constraints,
         storage_mode_marker=storage_mode_marker,
         schema_version=schema_version,
     )

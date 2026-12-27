@@ -6,7 +6,7 @@
   标量 → longtext/bigint/double/tinyint;其它 → json)。维度按首个向量长度确定(与 pgvector 一致)。
 - kNN:``cosine_distance(col, '[...]')``,``_score = 1 - 距离``;有向量索引时 ``ORDER BY ... APPROXIMATE``
   (ANN),否则精确暴力(仍正确);filter_query(ES bool/term/terms/range/exists)→ SQL WHERE。
-- BM25/词法退化为 ``LIKE``（非真 BM25），故不声明 LEXICAL_SEARCH。
+- V4.3.5 BP1 及以上的单列 NGRAM 全文索引使用 MATCH ... AGAINST，自然语言模式按 BM25 排序。
 
 前置:OceanBase **V4.3.3+**,且租户需配 ``ob_vector_memory_limit_percentage>0`` 方可建/用向量索引;
 未配置时索引创建失败 → 自动降级为精确检索(带告警),功能仍可用。
@@ -16,19 +16,30 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from datetime import date, datetime
-from typing import Any, TypeAlias, TypeGuard
+from typing import Any
 
 from sqlalchemy import text
 
 from aimlab.sag._safe_error import safe_error_type
-from aimlab.sag.exceptions import ConfigError, StorageModeError
+from aimlab.sag.core.storage.index_schemas import (
+    INDEX_SCHEMAS,
+    MODE_INDEX_NAMES,
+    VectorValue,
+    declared_schema_document,
+)
+from aimlab.sag.core.storage.index_schemas import (
+    is_vector as _is_vector,
+)
+from aimlab.sag.core.storage.lexical import split_lexical
+from aimlab.sag.core.storage.oceanbase_lexical import OceanBaseFullText, ranked_matches
+from aimlab.sag.exceptions import ConfigError, StorageModeError, StorageSchemaMismatchError
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("storage.oceanbase")
 
 _IDENT = re.compile(r"[^a-zA-Z0-9_]")
-_MIN_VECTOR_LEN = 8
 
 
 def _ident(name: str) -> str:
@@ -41,24 +52,13 @@ def _table_ident(index: str) -> str:
     return _ident(index)
 
 
-VectorValue: TypeAlias = list[int | float] | tuple[int | float, ...]
-
-
-def _is_vector(value: object) -> TypeGuard[VectorValue]:
-    return (
-        isinstance(value, (list, tuple))
-        and len(value) > _MIN_VECTOR_LEN
-        and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value)
-    )
-
-
 def _vec_literal(vec: VectorValue) -> str:
     """OceanBase 向量字面量:字符串 ``'[f0,f1,...]'``。"""
     return "[" + ",".join(repr(float(x)) for x in vec) + "]"
 
 
-def _col_type(value: Any) -> str:
-    if _is_vector(value):
+def _col_type(value: Any, *, declared: bool = False) -> str:
+    if _is_vector(value, declared=declared):
         return f"VECTOR({len(value)})"
     if isinstance(value, bool):
         return "tinyint(1)"
@@ -69,6 +69,28 @@ def _col_type(value: Any) -> str:
     if isinstance(value, str):
         return "longtext"
     return "json"
+
+
+def _select_columns(index: str, cols: Sequence[str]) -> str:
+    """OB renders VECTOR with six significant digits. Preserve stored float32 on reads."""
+    schema = INDEX_SCHEMAS.get(index)
+    vector_fields = schema.vector_fields if schema else ()
+    return ", ".join(
+        f"ARRAY_MAP(x -> CAST(x AS DOUBLE), `{col}`) AS `{col}`"
+        if col in vector_fields
+        else f"`{col}`"
+        for col in cols
+    )
+
+
+def _decode_row(index: str, row: dict[str, Any]) -> dict[str, Any]:
+    schema = INDEX_SCHEMAS.get(index)
+    if schema is not None:
+        for field in (*schema.vector_fields, *schema.array_fields, *schema.object_fields):
+            value = row.get(field)
+            if isinstance(value, str | bytes):
+                row[field] = json.loads(value)
+    return row
 
 
 def _doc_id(doc: dict[str, Any], explicit: str | None = None) -> str | None:
@@ -99,6 +121,7 @@ class OceanBaseVectorStore:
         self._embedding_dimensions = embedding_dimensions
         self._runtime = runtime
         self._ready_tables: set[str] = set()
+        self.fulltext = OceanBaseFullText()
         self._approx_cols: set[str] = set()  # "table.col" 已成功建向量索引 → 可用 APPROXIMATE
 
     # ── 底层:向量侧专属 OceanBase runtime────────────────────
@@ -109,8 +132,6 @@ class OceanBaseVectorStore:
 
     async def schema_table_names(self) -> frozenset[str]:
         """列出当前 database 中已存在的 SAG 正式向量表。"""
-        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
-
         async with self._engine().connect() as conn:
             rows = (
                 await conn.execute(
@@ -124,12 +145,6 @@ class OceanBaseVectorStore:
 
     async def validate_declared_table(self, index: str, dimensions: int | None = None) -> None:
         """只读校验已有 OceanBase 向量表的完整字段与维度。"""
-        from aimlab.sag.core.storage.index_schemas import (
-            INDEX_SCHEMAS,
-            declared_schema_document,
-        )
-        from aimlab.sag.exceptions import StorageSchemaMismatchError
-
         if index not in INDEX_SCHEMAS:
             return
         table = _table_ident(index)
@@ -148,7 +163,10 @@ class OceanBaseVectorStore:
             ).fetchall()
 
         actual = {
-            str(name): (str(type_name).lower(), str(column_key).upper())
+            str(name): (
+                re.sub(r"^bigint\(\d+\)$", "bigint", str(type_name).lower()),
+                str(column_key).upper(),
+            )
             for name, type_name, column_key in rows
         }
         vector_dimensions: set[int] = set()
@@ -165,7 +183,12 @@ class OceanBaseVectorStore:
         expected_document = declared_schema_document(index, dimensions)
         expected = {"id": "varchar(255)"}
         expected.update(
-            {_ident(field): _col_type(value).lower() for field, value in expected_document.items()}
+            {
+                field: _col_type(
+                    value, declared=field in INDEX_SCHEMAS[index].vector_fields
+                ).lower()
+                for field, value in expected_document.items()
+            }
         )
         diffs: list[str] = []
         for field, expected_type in expected.items():
@@ -183,10 +206,42 @@ class OceanBaseVectorStore:
                 diffs=diffs,
             )
 
+        await self._load_vector_indexes(table)
+        self._ready_tables.add(table)
+
+    async def _load_vector_indexes(self, table: str) -> None:
+        # SHOW INDEX reports the logical VECTOR column. information_schema.statistics
+        # exposes the auxiliary BTREEs and generated columns instead.
+        async with self._engine().connect() as conn:
+            rows = (await conn.execute(text(f"SHOW INDEX FROM `{table}`"))).mappings().all()
+            await self.fulltext.validate(conn, table, rows)
+        self._approx_cols = {key for key in self._approx_cols if not key.startswith(f"{table}.")}
+        for row in rows:
+            if (
+                row["Index_type"] == "VECTOR"
+                and str(row["Comment"]).lower() == "available"
+                and row.get("Visible", "YES") == "YES"
+            ):
+                self._approx_cols.add(f"{table}.{row['Column_name']}")
+
+    async def detect_lexical_support(self) -> bool:
+        """Inspect an existing vector database without creating tables or loading models."""
+        names = await self.schema_table_names()
+        async with self._engine().connect() as conn:
+            if not await self.fulltext.supported(conn):
+                return False
+            for table in MODE_INDEX_NAMES[self._storage_mode]:
+                if table not in names:
+                    self.fulltext.forget(table)
+                    continue
+                try:
+                    await self.fulltext.validate(conn, table)
+                except StorageSchemaMismatchError:
+                    return False
+        return self.fulltext.unavailable_reason is None
+
     async def create_declared_table(self, index: str, dimensions: int) -> None:
         """仅在物理表完全不存在时创建当前模式的完整表。"""
-        from aimlab.sag.core.storage.index_schemas import declared_schema_document
-
         table = _table_ident(index)
         if not await self._table_exists(table):
             await self._ensure_table(index, declared_schema_document(index, dimensions))
@@ -194,14 +249,9 @@ class OceanBaseVectorStore:
 
     # ── 纯 SQL 构建(可单测,不触发 I/O)───────────────────────
     @staticmethod
-    def _add_column_sql(table: str, col: str, value: Any) -> str:
-        return f"ALTER TABLE `{table}` ADD COLUMN `{col}` {_col_type(value)}"
-
-    @staticmethod
     def _vector_index_sql(table: str, col: str) -> str:
         return (
-            f"CREATE VECTOR INDEX `{table}_{col}_vidx` ON `{table}`(`{col}`) "
-            f"WITH (distance=cosine, type=hnsw)"
+            f"CREATE VECTOR INDEX `v_{col}` ON `{table}`(`{col}`) WITH (distance=cosine, type=hnsw)"
         )
 
     @staticmethod
@@ -228,8 +278,9 @@ class OceanBaseVectorStore:
     ) -> str:
         """kNN SQL。向量字面量内联(满足 OB "与常量向量比较" 的 APPROXIMATE 约束)。"""
         qv = _vec_literal(vector)
-        select_sql = ", ".join(f"`{c}`" for c in select_cols)
-        where_sql = f"WHERE {where}" if where else ""
+        select_sql = _select_columns(table, select_cols)
+        predicate = f"`{col}` IS NOT NULL"
+        where_sql = f"WHERE {where} AND {predicate}" if where else f"WHERE {predicate}"
         approx = "APPROXIMATE " if f"{table}.{col}" in self._approx_cols else ""
         return (
             # _score 对齐 ES ``similarity="cosine"`` 的 (1 + cos) / 2 语义，
@@ -252,6 +303,10 @@ class OceanBaseVectorStore:
 
         def _col(f: str) -> str:
             return "id" if f == "_id" else _ident(f.removesuffix(".keyword"))
+
+        def _exact(col: str) -> str:
+            # MySQL-mode default collations ignore case and trailing whitespace.
+            return f"BINARY `{col}`" if col == "id" or col.endswith("_id") else f"`{col}`"
 
         def _clause(node: Any) -> str:
             if not isinstance(node, dict):
@@ -281,7 +336,7 @@ class OceanBaseVectorStore:
                 col = _col(f)
                 if v is False:
                     return f"(`{col}` = 0 OR `{col}` IS NULL)"
-                return f"`{col}` = :{_p(v)}"
+                return f"{_exact(col)} = :{_p(v)}"
             if "terms" in node:
                 ((f, vals),) = node["terms"].items()
                 col = _col(f)
@@ -289,7 +344,7 @@ class OceanBaseVectorStore:
                 if not values:
                     return "1 = 0"
                 keys = ", ".join(f":{_p(v)}" for v in values)
-                return f"`{col}` IN ({keys})"
+                return f"{_exact(col)} IN ({keys})"
             if "range" in node:
                 ((f, conds),) = node["range"].items()
                 col = _col(f)
@@ -320,65 +375,52 @@ class OceanBaseVectorStore:
 
     # ── 建表 / 建列(按文档自动推断)─────────────────────────
     async def _ensure_table(self, index: str, document: dict[str, Any]) -> None:
-        from aimlab.sag.core.storage.index_schemas import (
-            INDEX_SCHEMAS,
-            MODE_INDEX_NAMES,
-            declared_schema_document,
-        )
         from aimlab.sag.exceptions import StorageError
 
-        mode = self._storage_mode
-        if index in INDEX_SCHEMAS and index not in MODE_INDEX_NAMES[mode]:
-            raise StorageError(f"storage_mode={mode} 禁止访问向量表 {index}")
-        schema_document = document
-        if index in INDEX_SCHEMAS:
+        table = _table_ident(index)
+        if table in self._ready_tables:
+            return
+        schema = INDEX_SCHEMAS.get(index)
+        vector_fields = schema.vector_fields if schema else ()
+        dimensions = self._embedding_dimensions
+        if schema:
+            if index not in MODE_INDEX_NAMES[self._storage_mode]:
+                raise StorageError(f"storage_mode={self._storage_mode} 禁止访问向量表 {index}")
             dimensions = next(
                 (
                     len(value)
-                    for field in INDEX_SCHEMAS[index].vector_fields
-                    if _is_vector(value := document.get(field))
+                    for field in vector_fields
+                    if _is_vector(value := document.get(field), declared=True)
                 ),
-                self._embedding_dimensions,
+                dimensions,
             )
             if dimensions is None:
                 raise StorageError(f"无法确定 {index} 的向量维度")
-            schema_document = {
-                **declared_schema_document(index, dimensions),
-                **document,
-            }
-        table = _table_ident(index)
-        table_existed = await self._table_exists(table)
+            document = declared_schema_document(index, dimensions)
+        if await self._table_exists(table):
+            await self.validate_declared_table(index, dimensions)
+            return
+        # Create all columns in one DDL. A failed per-column ALTER sequence
+        # otherwise leaves a partial table which a restart must reject.
+        columns = ["`id` VARCHAR(255) COLLATE utf8mb4_bin PRIMARY KEY"]
+        vector_columns = []
+        for field, value in document.items():
+            if field in ("_id", "id") or value is None:
+                continue
+            col = _ident(field)
+            sql_type = _col_type(value, declared=field in vector_fields)
+            columns.append(f"`{col}` {sql_type}")
+            if sql_type.startswith("VECTOR("):
+                vector_columns.append(col)
         async with self._engine().begin() as conn:
+            columns.extend(await self.fulltext.keys(conn, table))
             await conn.execute(
-                text(f"CREATE TABLE IF NOT EXISTS `{table}` (`id` VARCHAR(255) PRIMARY KEY)")
+                text(
+                    f"CREATE TABLE IF NOT EXISTS `{table}` ({', '.join(columns)}) DEFAULT CHARSET=utf8mb4"
+                )
             )
-            existing = {
-                r[0]
-                for r in (
-                    await conn.execute(
-                        text(
-                            "SELECT column_name FROM information_schema.columns "
-                            "WHERE table_name = :t AND table_schema = DATABASE()"
-                        ),
-                        {"t": table},
-                    )
-                ).fetchall()
-            }
-            for field, value in schema_document.items():
-                if field in ("_id", "id") or value is None:
-                    continue
-                col = _ident(field)
-                if col in existing:
-                    continue
-                if table_existed:
-                    from aimlab.sag.exceptions import StorageSchemaMismatchError
-
-                    raise StorageSchemaMismatchError(
-                        f"OceanBase 向量表 {table} 已存在但缺少字段 {col}；包不会执行 ALTER"
-                    )
-                await conn.execute(text(self._add_column_sql(table, col, value)))
-                if _is_vector(value):
-                    await self._try_create_vector_index(conn, table, col)
+            for col in vector_columns:
+                await self._try_create_vector_index(conn, table, col)
         self._ready_tables.add(table)
 
     async def _try_create_vector_index(self, conn: Any, table: str, col: str) -> None:
@@ -434,6 +476,8 @@ class OceanBaseVectorStore:
         if not rows:
             return
         await self._ensure_table(index, rows[0][1])
+        schema = INDEX_SCHEMAS.get(index)
+        vector_fields = schema.vector_fields if schema else ()
         table = _table_ident(index)
         async with self._engine().begin() as conn:
             for did, doc in rows:
@@ -445,7 +489,7 @@ class OceanBaseVectorStore:
                         continue
                     col = _ident(field)
                     cols.append(col)
-                    if _is_vector(value):
+                    if _is_vector(value, declared=field in vector_fields):
                         placeholders.append(f":{col}")
                         params[col] = _vec_literal(value)  # 字符串 → OB 转 VECTOR
                     elif isinstance(value, (list, dict)):
@@ -479,9 +523,9 @@ class OceanBaseVectorStore:
         sql = self._knn_sql(table, col, vector, cols, where, size)
         async with self._engine().connect() as conn:
             result = await conn.execute(text(sql), params)
-            return [dict(r._mapping) for r in result.fetchall()]
+            return [_decode_row(index, dict(r._mapping)) for r in result.fetchall()]
 
-    # ── search(match → LIKE 降级;term/terms 过滤)───────────
+    # ── search(列级 BM25 加权以及精确过滤)───────────
     async def search(
         self,
         index: str,
@@ -496,17 +540,11 @@ class OceanBaseVectorStore:
         table = _table_ident(index)
         if not await self._table_exists(table):
             return {"total": 0, "max_score": 0, "hits": []} if return_full_response else []
-        where, params = self._translate_filter(query if "bool" in (query or {}) else None)
+        where, params = self._translate_filter(query)
         sort = tuple(kwargs.pop("sort", ()))
-        match = self._extract_match(query)
-        if match:
-            f, txt = match
-            params["m"] = f"%{txt}%"
-            match_where = f"`{_ident(f)}` LIKE :m"
-            where = f"({where}) AND {match_where}" if where else match_where
+        lexical = split_lexical(query)
         cols = await self._scalar_columns(table, include_vector)
-        select_sql = ", ".join(f"`{c}`" for c in cols)
-        where_sql = f"WHERE {where}" if where else ""
+        select_sql = _select_columns(index, cols)
         order_sql = ""
         if sort:
             parts: list[str] = []
@@ -519,46 +557,40 @@ class OceanBaseVectorStore:
                     ]
                 )
             order_sql = "ORDER BY " + ", ".join(parts)
-        sql = (
-            f"SELECT {select_sql} FROM `{table}` {where_sql} "
-            f"{order_sql} LIMIT {int(size)} OFFSET {int(from_)}"
-        )
+        if lexical is not None:
+            if self.fulltext.unavailable_reason is not None:
+                raise ConfigError(f"OceanBase 词法检索不可用: {self.fulltext.unavailable_reason}")
+            sql = ranked_matches(
+                table,
+                *lexical,
+                params,
+                projection=select_sql,
+                where=where,
+                limit=int(size),
+                offset=int(from_),
+            )
+        else:
+            where_sql = f"WHERE {where}" if where else ""
+            sql = (
+                f"SELECT {select_sql} FROM `{table}` {where_sql} "
+                f"{order_sql} LIMIT {int(size)} OFFSET {int(from_)}"
+            )
         async with self._engine().connect() as conn:
-            rows = [dict(r._mapping) for r in (await conn.execute(text(sql), params)).fetchall()]
-        if return_full_response:
-            return {
-                "total": len(rows),
-                "max_score": 1.0 if rows else 0,
-                "hits": [
-                    {"id": r.get("id"), "score": 1.0, "source": r, "index": index} for r in rows
-                ],
-            }
-        return rows
-
-    @staticmethod
-    def _extract_match(query: dict[str, Any] | None) -> tuple[str, str] | None:
-        def _parse(node: dict[str, Any]) -> tuple[str, str] | None:
-            if "multi_match" in node:
-                mm = node["multi_match"]
-                fields = mm.get("fields", [])
-                first = fields[0].split("^")[0] if fields else ""
-                return (first, str(mm.get("query", ""))) if first else None
-            if "match" in node:
-                ((f, v),) = node["match"].items()
-                text_val = v.get("query") if isinstance(v, dict) else v
-                return f, str(text_val)
-            return None
-
-        if not query:
-            return None
-        found = _parse(query)
-        if found:
-            return found
-        if "bool" in query:
-            for c in query["bool"].get("must", []):
-                if isinstance(c, dict) and (parsed := _parse(c)):
-                    return parsed
-        return None
+            rows = [
+                _decode_row(index, dict(r._mapping))
+                for r in (await conn.execute(text(sql), params)).fetchall()
+            ]
+        scores = [float(row.pop("_score")) if lexical else 1.0 for row in rows]
+        if not return_full_response:
+            return rows
+        return {
+            "total": len(rows),
+            "max_score": max(scores, default=0),
+            "hits": [
+                {"id": row.get("id"), "score": score, "source": row, "index": index}
+                for row, score in zip(rows, scores, strict=True)
+            ],
+        }
 
     # ── 元信息 ──────────────────────────────────────────────
     async def _table_exists(self, table: str) -> bool:
@@ -583,37 +615,54 @@ class OceanBaseVectorStore:
                     {"t": table},
                 )
             ).fetchall()
-        return [c for c, dtype in rows if include_vector or str(dtype).lower() != "vector"]
+        return [
+            c for c, dtype in rows if include_vector or not str(dtype).lower().startswith("vector")
+        ]
 
     async def count_documents(self, index: str, query: dict[str, Any] | None = None) -> int:
         table = _table_ident(index)
         if not await self._table_exists(table):
             return 0
-        where, params = self._translate_filter(query if query and "bool" in query else None)
+        where, params = self._translate_filter(query)
         where_sql = f"WHERE {where}" if where else ""
         async with self._engine().connect() as conn:
             r = await conn.execute(text(f"SELECT count(*) FROM `{table}` {where_sql}"), params)
             return int(r.scalar() or 0)
 
     async def get_document(self, index: str, doc_id: str) -> dict[str, Any] | None:
+        rows = await self.get_documents(index, [doc_id], include_vector=False)
+        return rows[0] if rows else None
+
+    async def get_documents(
+        self,
+        index: str,
+        doc_ids: Sequence[str],
+        *,
+        include_vector: bool = False,
+    ) -> list[dict[str, Any]]:
         table = _table_ident(index)
-        if not await self._table_exists(table):
-            return None
-        cols = await self._scalar_columns(table, include_vector=False)
-        select_sql = ", ".join(f"`{c}`" for c in cols)
+        if not doc_ids or not await self._table_exists(table):
+            return []
+        cols = await self._scalar_columns(table, include_vector)
+        select_sql = _select_columns(index, cols)
+        params = {f"id{i}": value for i, value in enumerate(doc_ids)}
+        placeholders = ", ".join(f":{key}" for key in params)
+        # Keep the PK lookup usable, then exclude collation aliases.
+        sql = f"SELECT {select_sql} FROM `{table}` WHERE `id` IN ({placeholders})"
+        wanted = set(doc_ids)
         async with self._engine().connect() as conn:
-            r = await conn.execute(
-                text(f"SELECT {select_sql} FROM `{table}` WHERE `id` = :id"), {"id": doc_id}
-            )
-            row = r.fetchone()
-            return dict(row._mapping) if row else None
+            rows = (await conn.execute(text(sql), params)).mappings().all()
+        return [_decode_row(index, dict(row)) for row in rows if row["id"] in wanted]
 
     async def delete_document(self, index: str, doc_id: str) -> bool:
         table = _table_ident(index)
         if not await self._table_exists(table):
             return False
         async with self._engine().begin() as conn:
-            await conn.execute(text(f"DELETE FROM `{table}` WHERE `id` = :id"), {"id": doc_id})
+            await conn.execute(
+                text(f"DELETE FROM `{table}` WHERE `id` = :id AND BINARY `id` = :id"),
+                {"id": doc_id},
+            )
         return True
 
     async def update_document(self, index: str, doc_id: str, update_data: dict[str, Any]) -> bool:
@@ -632,6 +681,10 @@ class OceanBaseVectorStore:
         async with self._engine().begin() as conn:
             await conn.execute(text(f"DROP TABLE IF EXISTS `{_table_ident(index)}`"))
         self._ready_tables.discard(_table_ident(index))
+        self.fulltext.forget(index)
+        self._approx_cols = {
+            key for key in self._approx_cols if not key.startswith(f"{_table_ident(index)}.")
+        }
         return True
 
     async def close(self) -> None:

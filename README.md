@@ -58,6 +58,10 @@ async def find_diagram(config, source_id, publications, png_bytes):
 
 只传 `text` 可以用文字搜图，只传 `image` 和对应的 `mime_type` 可以用图搜图。图片向量由调用方显式写入。`aimlab.sag.multimodal.ImageIndex.open(config.vector)` 提供同步的批量写入、回读校验、检索、删除及旧库复制操作。在异步服务中请放到工作线程。参见[读写示例](tests/unit/test_multimodal_engine.py)与[旧图片库升级说明](docs/aim-compatibility.md#图片向量升级)。
 
+## OceanBase 检索
+
+OceanBase MySQL 模式可在 4.3.5.1 及以上版本使用内置全文索引。启动前请核对[版本、索引与旧试用库重建步骤](docs/oceanbase.md)。
+
 ## Windows 图片路径
 
 Markdown 正文中的 `C:\…`、`C:/…` 图片引用会触发 `unsupported_image_source`。请通过 `FileSource` 加载 Markdown 文件，并把图片放在文档目录内，使用 `![示意图](images/x.png)` 这样的相对路径。详见[问题记录、复现步骤与验证结果](docs/windows-image-paths.md)。

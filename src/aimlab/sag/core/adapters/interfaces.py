@@ -58,7 +58,9 @@ class VectorStore(Protocol):
     """Provider-neutral vector storage contract."""
 
     provider: str
-    capabilities: frozenset[Capability]
+
+    @property
+    def capabilities(self) -> frozenset[Capability]: ...
 
     async def upsert(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult: ...
 
