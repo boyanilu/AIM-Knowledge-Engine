@@ -4,21 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Iterator, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, TypeVar
 
 from aimlab.sag.core.adapters.models import (
     BulkResult,
     ModelReuseIdentity,
     PreparedEmbeddingInput,
+    VectorDeleteCallback,
     VectorHit,
     VectorQuery,
     VectorRecord,
+    VectorTableResult,
 )
 from aimlab.sag.core.ai.usage import measure_embedding_call
 from aimlab.sag.runtime import RuntimeGovernor, RuntimeResource
+
+_T = TypeVar("_T")
 
 
 async def _close(inner: Any) -> None:
@@ -159,14 +163,19 @@ class LimitedVectorStore:
         finally:
             self._write_guard.reset(token)
 
-    async def _write(self, operation: Callable[[], Awaitable[BulkResult]]) -> BulkResult:
+    async def _write(
+        self, operation: Callable[[], Awaitable[_T]], *, drain_on_cancel: bool = False
+    ) -> _T:
         guard = self._write_guard.get()
-        if guard is None:
+        if guard is None and not drain_on_cancel:
             async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
                 return await operation()
         # Match deletion's lock order: range/fence first, then vector capacity.
         # The guard covers only storage I/O, never embedding or model requests.
-        async with guard(), self._governor.slot(RuntimeResource.VECTOR_WRITE):
+        async with (
+            guard() if guard else nullcontext(),
+            self._governor.slot(RuntimeResource.VECTOR_WRITE),
+        ):
             work = asyncio.ensure_future(operation())
             try:
                 return await asyncio.shield(work)
@@ -187,6 +196,28 @@ class LimitedVectorStore:
     async def upsert(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
         return await self._write(lambda: self.inner.upsert(collection, records))
 
+    async def insert_many(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
+        return await self._write(lambda: self.inner.insert_many(collection, records))
+
+    def read_vector_batches(
+        self,
+        collection: str,
+        fields: Sequence[str],
+        *,
+        ids: Sequence[str] | None = None,
+        data_source_id: str | None = None,
+        required_fields: Sequence[str] = (),
+        batch_size: int = 500,
+    ) -> AsyncIterator[Any]:
+        return self.inner.read_vector_batches(
+            collection,
+            fields,
+            ids=ids,
+            data_source_id=data_source_id,
+            required_fields=required_fields,
+            batch_size=batch_size,
+        )
+
     async def get_many(self, collection: str, ids: Sequence[str]) -> list[VectorRecord]:
         return await self.inner.get_many(collection, ids)
 
@@ -196,6 +227,15 @@ class LimitedVectorStore:
     async def delete(self, collection: str, ids: Sequence[str]) -> BulkResult:
         return await self._write(lambda: self.inner.delete(collection, ids))
 
+    async def delete_partition(
+        self, data_source_id: str, *, on_progress: VectorDeleteCallback | None = None
+    ) -> tuple[VectorTableResult, ...]:
+        # The engine already holds the range guard for the entire partition.
+        return await self._write(
+            lambda: self.inner.delete_partition(data_source_id, on_progress=on_progress),
+            drain_on_cancel=True,
+        )
+
     async def publish(self, collections: Sequence[str]) -> None:
         async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
             await self.inner.publish(collections)
@@ -203,8 +243,8 @@ class LimitedVectorStore:
     async def schema_object_names(self) -> frozenset[str]:
         return await self.inner.schema_object_names()
 
-    async def validate_schema_object(self, name: str, dimensions: int | None) -> None:
-        await self.inner.validate_schema_object(name, dimensions)
+    async def validate_schema_object(self, name: str, dimensions: int | None) -> int | None:
+        return await self.inner.validate_schema_object(name, dimensions)
 
     async def create_schema_object(self, name: str, dimensions: int) -> None:
         async with self._governor.slot(RuntimeResource.VECTOR_WRITE):

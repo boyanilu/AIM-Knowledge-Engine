@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import ssl
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote_plus
 
 from sqlalchemy.ext.asyncio import (
@@ -16,6 +16,9 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+
+if TYPE_CHECKING:
+    from aimlab.sag.config import OceanBaseConnectionConfig, SQLTLSConfig
 
 
 class SqlRuntime:
@@ -50,6 +53,8 @@ class SqlRuntime:
         if self.provider == "sqlite":
             from sqlalchemy import event
 
+            busy_timeout_ms = int(getattr(self.config, "sqlite_busy_timeout_ms", 5000))
+            wal = getattr(self.config, "sqlite_wal", False)
             self._engine = create_async_engine(
                 self.database_url,
                 echo=self._echo,
@@ -57,20 +62,32 @@ class SqlRuntime:
             )
 
             @event.listens_for(self._engine.sync_engine, "connect")
-            def _enable_sqlite_fk(dbapi_conn: Any, _record: Any) -> None:
+            def _configure_sqlite(dbapi_conn: Any, _record: Any) -> None:
                 cursor = dbapi_conn.cursor()
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.close()
+                try:
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                    cursor.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+                    if wal:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                finally:
+                    cursor.close()
         else:
+            options: dict[str, Any] = {}
+            tls = getattr(self.config, "tls", None)
             if self.provider in ("postgres", "postgresql"):
-                connect_args = {
+                connect_args: dict[str, Any] = {
                     "server_settings": {"timezone": "UTC"},
                     "timeout": float(getattr(self.config, "connect_timeout", 10.0)),
                     "command_timeout": float(getattr(self.config, "command_timeout", 30.0)),
                 }
-                tls = getattr(self.config, "tls", None)
                 if tls is not None:
-                    connect_args["ssl"] = _postgres_ssl_context(tls)
+                    connect_args["ssl"] = sql_ssl_context(tls)
+            elif tls is not None:
+                from .mysql_tls import tls_creator
+
+                # SQLAlchemy does not apply URL parameters to a custom async creator.
+                options["async_creator"] = tls_creator(self.config, sql_ssl_context(tls))
+                connect_args = {}
             else:
                 connect_args = {
                     "init_command": "SET time_zone='+00:00'",
@@ -85,6 +102,7 @@ class SqlRuntime:
                 pool_recycle=self.config.pool_recycle,
                 pool_timeout=float(getattr(self.config, "pool_timeout", 30.0)),
                 connect_args=connect_args,
+                **options,
             )
         return self._engine
 
@@ -110,8 +128,8 @@ class SqlRuntime:
         self._session_factory = None
 
 
-def _postgres_ssl_context(config: Any) -> ssl.SSLContext:
-    """Translate the public PostgreSQL TLS contract to asyncpg safely."""
+def sql_ssl_context(config: SQLTLSConfig) -> ssl.SSLContext:
+    """Use the same certificate verification policy for each SQL transport."""
 
     if config.mode == "require":
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -126,3 +144,26 @@ def _postgres_ssl_context(config: Any) -> ssl.SSLContext:
             keyfile=config.client_key_file,
         )
     return context
+
+
+def mysql_connect(config: OceanBaseConnectionConfig) -> Any:
+    """Open a synchronous MySQL-protocol connection for the OceanBase image index."""
+    from pymysql import Connection
+
+    connection = Connection
+    options: dict[str, Any] = {}
+    if config.tls is not None:
+        from .mysql_tls import TLSConnection
+
+        connection = TLSConnection
+        options["ssl"] = sql_ssl_context(config.tls)
+    return connection(
+        host=config.host,
+        port=config.port,
+        user=config.user,
+        password=config.password,
+        database=config.database,
+        charset="utf8mb4",
+        autocommit=False,
+        **options,
+    )

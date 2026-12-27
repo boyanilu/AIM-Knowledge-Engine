@@ -389,7 +389,7 @@ async def test_cooperative_pause_persists_inflight_zero_event_chunks_and_reuses_
 
     from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
     from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
-    from aimlab.sag.pipeline import CancellationToken
+    from aimlab.sag.pipeline import CancellationToken, StageEventType, StageName
 
     request = _processing_request()
     token = CancellationToken()
@@ -434,10 +434,25 @@ async def test_cooperative_pause_persists_inflight_zero_event_chunks_and_reuses_
         assert paused.owner_id is None and paused.lease_expires_at is None
         assert paused.state.retryable
 
-        result = await engine.process_source(request, cancellation=CancellationToken())
+        # Changing only the observer cadence is safe on an old checkpoint.
+        options = request.extraction_options
+        execution = options.execution.model_copy(update={"progress_interval": 1})
+        resumed = request.model_copy(
+            update={"extraction_options": options.model_copy(update={"execution": execution})}
+        )
+        assert resumed.model_dump_json() == request.model_dump_json()
+        observed = []
+        result = await engine.process_source(
+            resumed, cancellation=CancellationToken(), observer=observed.append
+        )
         assert result.status == "succeeded"
         assert len(calls) == len(progress["target_chunk_ids"])
         assert set(Counter(calls).values()) == {1}
+        assert [
+            event.completed
+            for event in observed
+            if event.stage == StageName.EXTRACT and event.type == StageEventType.PROGRESS
+        ] == list(range(1, len(calls) + 1))
 
 
 async def _check_cancellation(monkeypatch, store, task, cancel, *, timeout):

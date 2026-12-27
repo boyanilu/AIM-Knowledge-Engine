@@ -4,6 +4,7 @@ Elasticsearch 存储客户端
 支持向量检索和全文检索
 """
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -12,7 +13,8 @@ from elasticsearch import AsyncElasticsearch
 from elasticsearch.exceptions import NotFoundError
 
 from aimlab.sag._safe_error import safe_error_summary, safe_error_type
-from aimlab.sag.exceptions import StorageError, StorageModeError
+from aimlab.sag.config import ES_NAMESPACE_PATTERN
+from aimlab.sag.exceptions import ConfigError, StorageError, StorageModeError
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("storage.elasticsearch")
@@ -33,10 +35,13 @@ class ESConfig:
     ca_certs: str | None = None
     client_cert: str | None = None
     client_key: str | None = None
+    namespace: str | None = None
 
 
 class ElasticsearchClient:
     """Elasticsearch异步客户端"""
+
+    _namespace: str | None = None
 
     def __init__(
         self,
@@ -54,6 +59,11 @@ class ElasticsearchClient:
         """
         if storage_mode not in ("normal", "lite"):
             raise StorageModeError("storage_mode 必须是 normal 或 lite")
+        if config.namespace is not None and not re.fullmatch(
+            ES_NAMESPACE_PATTERN, config.namespace
+        ):
+            raise ConfigError("Invalid Elasticsearch namespace")
+        self._namespace = config.namespace
         self._storage_mode = storage_mode
         self._embedding_dimensions = embedding_dimensions
         self.hosts: list[str]
@@ -91,6 +101,16 @@ class ElasticsearchClient:
         self._ensured_indices: set[str] = set()  # 已确保建过显式映射的索引
 
         logger.info("Elasticsearch客户端初始化完成", extra={"hosts": self.hosts})
+
+    def _physical_index(self, index: str) -> str:
+        """Keep schema and routing keys logical until the Elasticsearch API call."""
+        if self._namespace is None:
+            return index
+        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
+
+        if index not in INDEX_SCHEMAS:
+            raise StorageError("Unknown Elasticsearch index in a namespaced store")
+        return f"{self._namespace}-{index}"
 
     @staticmethod
     def _mapping_properties(index: str, dims: int) -> dict[str, Any]:
@@ -132,17 +152,19 @@ class ElasticsearchClient:
 
         names: set[str] = set()
         for name in INDEX_SCHEMAS:
-            if await self.client.indices.exists(index=name):
+            if await self.index_exists(name):
                 names.add(name)
         return frozenset(names)
 
-    async def validate_declared_index(self, index: str, dimensions: int | None = None) -> None:
+    async def validate_declared_index(
+        self, index: str, dimensions: int | None = None
+    ) -> int | None:
         """只读校验现有 mapping；不 put_mapping、不 reindex。"""
         from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
         from aimlab.sag.exceptions import StorageSchemaMismatchError
 
         if index not in INDEX_SCHEMAS or not await self.index_exists(index):
-            return
+            return None
         mapping = await self.get_mapping(index)
         actual = mapping.get("properties") or {}
         if dimensions is None:
@@ -173,6 +195,7 @@ class ElasticsearchClient:
             raise StorageSchemaMismatchError(
                 f"Elasticsearch 索引 {index} 不符合向量 schema 合同", diffs=diffs
             )
+        return dimensions
 
     async def create_declared_index(self, index: str, dimensions: int) -> None:
         """仅创建完全缺失的正式索引。"""
@@ -234,6 +257,9 @@ class ElasticsearchClient:
         这使得 Repository 可以统一使用 ElasticsearchClient 对象，既能调用自定义方法，
         也能调用原生方法。
         """
+        if self._namespace is not None:
+            # Arbitrary SDK methods bypass the generation's index mapping.
+            raise AttributeError(name)
         return getattr(self.client, name)
 
     async def index_document(
@@ -262,7 +288,7 @@ class ElasticsearchClient:
             await self._ensure_index_mapping(index, [document])
             source = {key: value for key, value in document.items() if key != "id"}
             response = await self.client.index(
-                index=index,
+                index=self._physical_index(index),
                 document=source,
                 id=doc_id or document.get("id"),
                 routing=routing,
@@ -274,7 +300,7 @@ class ElasticsearchClient:
 
     async def refresh_indexes(self, indexes: Sequence[str]) -> None:
         """Make completed writes searchable without exposing the raw ES client upstream."""
-        targets = tuple(dict.fromkeys(indexes))
+        targets = tuple(dict.fromkeys(self._physical_index(name) for name in indexes))
         if not targets:
             return
         try:
@@ -302,13 +328,54 @@ class ElasticsearchClient:
             文档内容，不存在返回None
         """
         try:
-            response = await self.client.get(index=index, id=doc_id)
+            response = await self.client.get(index=self._physical_index(index), id=doc_id)
             return response["_source"]
         except NotFoundError:
             return None
         except Exception as e:
             logger.error("获取文档失败", extra={"error_type": safe_error_type(e)})
             raise StorageError(safe_error_summary(e, label="获取文档失败")) from e
+
+    async def delete_partition(self, index: str, data_source_id: str) -> int:
+        """Delete across all shards, including legacy records with no routing key."""
+        from aimlab.sag.exceptions import StorageSchemaMismatchError
+
+        mapping = await self.get_mapping(index)
+        field = mapping.get("properties", {}).get("data_source_id", {})
+        if (
+            field.get("type") != "keyword"
+            or field.get("normalizer")
+            or field.get("null_value") == data_source_id
+            or field.get("index") is False
+            or field.get("ignore_above", len(data_source_id)) < len(data_source_id)
+        ):
+            raise StorageSchemaMismatchError("Partition deletion requires an exact data_source_id")
+        query = {"term": {"data_source_id": data_source_id}}
+        # A bulk failure can leave successfully indexed rows invisible until refresh.
+        physical = self._physical_index(index)
+        visible = await self.client.indices.refresh(index=physical)
+        if visible.get("_shards", {}).get("failed") != 0:
+            raise StorageError("Incomplete Elasticsearch refresh before partition deletion")
+        result = await self.client.delete_by_query(
+            index=physical,
+            query=query,
+            refresh=True,
+            conflicts="abort",
+        )
+        count = result.get("deleted")
+        if (
+            result.get("timed_out") is not False
+            or result.get("failures") != []
+            or result.get("version_conflicts") != 0
+            or type(count) is not int
+            or count < 0
+            or count != result.get("total")
+        ):
+            raise StorageError("Incomplete Elasticsearch partition deletion")
+        remaining = await self.client.count(index=physical, query=query)
+        if remaining.get("_shards", {}).get("failed") != 0 or remaining.get("count") != 0:
+            raise StorageError("Could not confirm an empty Elasticsearch partition")
+        return count
 
     async def delete_document(
         self,
@@ -327,7 +394,7 @@ class ElasticsearchClient:
             删除成功返回True
         """
         try:
-            await self.client.delete(index=index, id=doc_id, routing=routing)
+            await self.client.delete(index=self._physical_index(index), id=doc_id, routing=routing)
             return True
         except NotFoundError:
             return False
@@ -357,7 +424,7 @@ class ElasticsearchClient:
         """
         try:
             await self.client.update(
-                index=index,
+                index=self._physical_index(index),
                 id=doc_id,
                 doc=update_data,
             )
@@ -392,7 +459,7 @@ class ElasticsearchClient:
             if query is None:
                 query = {"match_all": {}}
 
-            response = await self.client.count(index=index, query=query)
+            response = await self.client.count(index=self._physical_index(index), query=query)
             return response["count"]
         except Exception as e:
             logger.error("统计文档数量失败", extra={"error_type": safe_error_type(e)})
@@ -412,8 +479,9 @@ class ElasticsearchClient:
             StorageError: 获取失败
         """
         try:
-            response = await self.client.indices.get_mapping(index=index)
-            return response.get(index, {}).get("mappings", {})
+            physical = self._physical_index(index)
+            response = await self.client.indices.get_mapping(index=physical)
+            return response.get(physical, {}).get("mappings", {})
         except Exception as e:
             logger.error("获取索引映射失败", extra={"error_type": safe_error_type(e)})
             raise StorageError(safe_error_summary(e, label="获取索引映射失败")) from e
@@ -446,7 +514,7 @@ class ElasticsearchClient:
         """
         try:
             search_params = {
-                "index": index,
+                "index": self._physical_index(index),
                 "query": query,
                 "size": size,
                 "from_": from_,
@@ -525,7 +593,7 @@ class ElasticsearchClient:
                 knn_query["filter"] = filter_query
 
             response = await self.client.search(
-                index=index,
+                index=self._physical_index(index),
                 knn=knn_query,
                 size=size,
                 timeout="300s",  # 添加查询级别超时，避免无限等待
@@ -533,7 +601,15 @@ class ElasticsearchClient:
                 routing=routing,
             )
 
-            return [{**hit["_source"], "_score": hit["_score"]} for hit in response["hits"]["hits"]]
+            # Bulk writes store the record ID in ES metadata, outside _source.
+            return [
+                {
+                    **hit["_source"],
+                    "id": hit.get("_id") or hit["_source"].get("id"),
+                    "_score": hit["_score"],
+                }
+                for hit in response["hits"]["hits"]
+            ]
         except NotFoundError:
             # 索引尚未创建(如实体/事项向量尚未写入)→ 视为无结果,不崩溃
             logger.warning(f"向量检索:索引 '{index}' 不存在,返回空结果")
@@ -542,12 +618,51 @@ class ElasticsearchClient:
             logger.error("向量检索失败", extra={"error_type": safe_error_type(e)})
             raise StorageError(safe_error_summary(e, label="向量检索失败")) from e
 
+    async def get_documents(
+        self,
+        index: str,
+        doc_ids: Sequence[str],
+        *,
+        include_vector: bool,
+        fields: Sequence[str],
+        routing: str | None,
+        required_fields: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Use a real-time routed read when possible, otherwise search all shards."""
+        source = [key for key in dict.fromkeys((*fields, *required_fields)) if key != "id"]
+        if routing is None:
+            response = await self.search(
+                index,
+                {"ids": {"values": list(doc_ids)}},
+                size=len(doc_ids),
+                source_includes=source,
+                return_full_response=True,
+            )
+            assert isinstance(response, dict)
+            rows = [{**(hit["source"] or {}), "id": hit["id"]} for hit in response["hits"]]
+        else:
+            result = await self.client.mget(
+                index=self._physical_index(index),
+                ids=list(doc_ids),
+                routing=routing,
+                source_includes=source,
+            )
+            rows = []
+            for item in result["docs"]:
+                if item.get("error"):
+                    raise StorageError("Elasticsearch document read failed")
+                if item.get("found"):
+                    rows.append({**item.get("_source", {}), "id": item["_id"]})
+        return [row for row in rows if all(row.get(key) is not None for key in required_fields)]
+
     async def bulk_index(
         self,
         index: str,
         documents: list[dict[str, Any]],
         return_details: bool = False,
         routing: str | None = None,
+        *,
+        insert_only: bool = False,
     ) -> int | dict[str, Any]:
         """
         批量索引文档
@@ -578,9 +693,12 @@ class ElasticsearchClient:
 
             await self._ensure_index_mapping(index, documents)
 
+            physical = self._physical_index(index)
+            action = "create" if insert_only else "index"
             actions = [
                 {
-                    "_index": index,
+                    "_op_type": action,
+                    "_index": physical,
                     "_source": {key: value for key, value in doc.items() if key != "id"},
                     "_id": doc.get("id"),
                     **({"_routing": routing} if routing else {}),
@@ -603,7 +721,7 @@ class ElasticsearchClient:
                         if isinstance(error, dict):
                             error_list.append(
                                 {
-                                    "id": error.get("index", {}).get("_id"),
+                                    "id": error.get(action, {}).get("_id"),
                                     "error": "provider item failure",
                                 }
                             )
@@ -650,7 +768,7 @@ class ElasticsearchClient:
         try:
             # Elasticsearch 8.x 不再使用 body 参数
             await self.client.indices.create(
-                index=index, mappings=mappings, settings=settings or {}
+                index=self._physical_index(index), mappings=mappings, settings=settings or {}
             )
             logger.info(f"索引创建成功: {index}")
             return True
@@ -669,7 +787,7 @@ class ElasticsearchClient:
             删除成功返回True
         """
         try:
-            await self.client.indices.delete(index=index)
+            await self.client.indices.delete(index=self._physical_index(index))
             logger.info(f"索引删除成功: {index}")
             return True
         except NotFoundError:
@@ -688,7 +806,7 @@ class ElasticsearchClient:
         Returns:
             存在返回True
         """
-        return bool(await self.client.indices.exists(index=index))
+        return bool(await self.client.indices.exists(index=self._physical_index(index)))
 
     async def index(
         self,
@@ -701,7 +819,7 @@ class ElasticsearchClient:
         await self._ensure_index_mapping(index, [document or {}])
         source = {key: value for key, value in (document or {}).items() if key != "id"}
         response = await self.client.index(
-            index=index,
+            index=self._physical_index(index),
             id=id or (document or {}).get("id"),
             document=source,
             routing=routing,
@@ -713,14 +831,14 @@ class ElasticsearchClient:
         return payload
 
     async def get(self, index: str, id: str, **kwargs: Any) -> dict[str, Any]:  # noqa: A002
-        response = await self.client.get(index=index, id=id, **kwargs)
+        response = await self.client.get(index=self._physical_index(index), id=id, **kwargs)
         payload = response.body
         if not isinstance(payload, dict):
             raise StorageError("获取文档失败: Elasticsearch 返回了无效响应")
         return payload
 
     async def delete(self, index: str, id: str, **kwargs: Any) -> dict[str, Any]:  # noqa: A002
-        response = await self.client.delete(index=index, id=id, **kwargs)
+        response = await self.client.delete(index=self._physical_index(index), id=id, **kwargs)
         payload = response.body
         if not isinstance(payload, dict):
             raise StorageError("删除文档失败: Elasticsearch 返回了无效响应")

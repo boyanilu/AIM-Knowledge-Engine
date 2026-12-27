@@ -602,9 +602,12 @@ async def test_elasticsearch_vector_search_uses_typed_sdk_parameters() -> None:
 
     client = object.__new__(ElasticsearchClient)
     client.client = MagicMock()
-    client.client.search = AsyncMock(
-        return_value={"hits": {"hits": [{"_source": {"id": "hit-1"}, "_score": 0.75}]}}
-    )
+    hits = [
+        {"_id": "hit-1", "_source": {"data_source_id": "source-1"}, "_score": 0.75},
+        {"_id": "hit-2", "_source": {"id": "stale"}, "_score": 0.5},
+        {"_source": {"id": "legacy"}, "_score": 0.25},
+    ]
+    client.client.search = AsyncMock(return_value={"hits": {"hits": hits}})
 
     assert await client.vector_search(
         "event_vectors_wide",
@@ -612,7 +615,11 @@ async def test_elasticsearch_vector_search_uses_typed_sdk_parameters() -> None:
         [0.1, 0.2],
         filter_query={"term": {"data_source_id": "source-1"}},
         routing="source-1",
-    ) == [{"id": "hit-1", "_score": 0.75}]
+    ) == [
+        {"id": "hit-1", "data_source_id": "source-1", "_score": 0.75},
+        {"id": "hit-2", "_score": 0.5},
+        {"id": "legacy", "_score": 0.25},
+    ]
     client.client.search.assert_awaited_once_with(
         index="event_vectors_wide",
         knn={
@@ -886,3 +893,35 @@ async def test_vector_create_does_not_swallow_unrelated_error() -> None:
             dimensions=16,
             create_missing=True,
         )
+
+
+def test_oceanbase_reflects_ordered_keys_without_trusting_ddl_fragments() -> None:
+    from unittest.mock import Mock
+
+    from aimlab.sag.db.schema import _fk_signature, _oceanbase_keys
+
+    connection = Mock()
+    connection.execute.side_effect = [
+        [
+            ("article", "unique", 0, "data_source_id"),
+            ("article", "unique", 0, "document_id"),
+            ("section", "unique", 1, "article_id"),
+        ],
+        [
+            ("article", "fk", "data_source_id", "source", "id", "RESTRICT", "CASCADE"),
+            ("article", "fk", "tenant", "source", "tenant", "RESTRICT", "CASCADE"),
+        ],
+    ]
+    indexes, foreign = _oceanbase_keys(connection, frozenset({"article", "section"}))
+    assert indexes["article"] == [
+        {"name": "unique", "unique": True, "column_names": ["data_source_id", "document_id"]}
+    ]
+    assert indexes["section"][0]["unique"] is False
+    assert not foreign["section"]
+    assert _fk_signature(foreign["article"][0]) == (
+        ("data_source_id", "tenant"),
+        "source",
+        ("id", "tenant"),
+        "RESTRICT",
+        "CASCADE",
+    )

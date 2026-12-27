@@ -7,7 +7,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from time import perf_counter
 from typing import Any, Literal, cast
 
 from aimlab.sag._safe_error import safe_error_summary
@@ -18,9 +19,11 @@ from aimlab.sag.core.adapters.models import (
     Filter,
     ModelReuseIdentity,
     PreparedEmbeddingInput,
+    VectorDeleteCallback,
     VectorHit,
     VectorQuery,
     VectorRecord,
+    VectorTableResult,
 )
 from aimlab.sag.exceptions import ConfigError, InvalidInputError, StateError
 
@@ -126,14 +129,37 @@ class _VectorStoreOperations:
 
     provider: str
     capabilities: frozenset[Capability]
+    _storage_mode: str
 
     def _raw(self) -> Any:
         raise NotImplementedError
 
     async def upsert(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
+        return await self._bulk_write(collection, records, insert_only=False)
+
+    async def insert_many(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
+        ids = {record.id for record in records}
+        if len(ids) != len(records) or "" in ids:
+            raise InvalidInputError("Insert requires unique non-empty IDs")
+        if any(
+            key in record.payload or key in record.vectors
+            for record in records
+            for key in ("id", "_id")
+        ):
+            raise InvalidInputError("Insert record payload cannot override the ID")
+        return await self._bulk_write(collection, records, insert_only=True)
+
+    async def _bulk_write(
+        self, collection: str, records: Sequence[VectorRecord], *, insert_only: bool
+    ) -> BulkResult:
         documents = [{"id": record.id, **record.payload, **record.vectors} for record in records]
         try:
-            detail = await self._raw().bulk_index(collection, documents, return_details=True)
+            detail = await self._raw().bulk_index(
+                collection,
+                documents,
+                return_details=True,
+                **({"insert_only": True} if insert_only else {}),
+            )
         except Exception as exc:  # noqa: BLE001 - contract returns per-item failures
             return BulkResult(
                 failed_items=tuple(
@@ -143,6 +169,28 @@ class _VectorStoreOperations:
 
         return _bulk_result_from_detail(records, detail)
 
+    def read_vector_batches(
+        self,
+        collection: str,
+        fields: Sequence[str],
+        *,
+        ids: Sequence[str] | None = None,
+        data_source_id: str | None = None,
+        required_fields: Sequence[str] = (),
+        batch_size: int = 500,
+    ) -> AsyncIterator[Any]:
+        from aimlab.sag.core.adapters.vector_io import read_batches
+
+        return read_batches(
+            self,
+            collection,
+            fields,
+            ids=ids,
+            data_source_id=data_source_id,
+            required_fields=required_fields,
+            batch_size=batch_size,
+        )
+
     async def get_many(self, collection: str, ids: Sequence[str]) -> list[VectorRecord]:
         raw = self._raw()
         batched = getattr(raw, "get_documents", None)
@@ -150,7 +198,7 @@ class _VectorStoreOperations:
             found: dict[str, VectorRecord] = {}
             options = (
                 {"include_vector": True}
-                if self.provider in {"lancedb", "pgvector", "paradedb"}
+                if self.provider in {"lancedb", "pgvector", "paradedb", "oceanbase"}
                 else {}
             )
             for document in await batched(collection, list(ids), **options):
@@ -173,6 +221,8 @@ class _VectorStoreOperations:
         source_kwargs: dict[str, object] = {}
         if self.provider == "es" and not request.include_vectors:
             source_kwargs["source_excludes"] = ["vector", "*_vector"]
+        if self.provider == "oceanbase" and request.include_vectors:
+            source_kwargs["include_vector"] = True
         raw_hits: list[dict[str, Any]]
         if request.vector is not None:
             raw_hits = await self._raw().vector_search(
@@ -349,6 +399,62 @@ class _VectorStoreOperations:
                 succeeded.append(record_id)
         return BulkResult(tuple(succeeded), tuple(failed))
 
+    async def delete_partition(
+        self, data_source_id: str, *, on_progress: VectorDeleteCallback | None = None
+    ) -> tuple[VectorTableResult, ...]:
+        from aimlab.sag.core.storage.index_schemas import MODE_INDEX_NAMES
+        from aimlab.sag.exceptions import StorageSchemaMismatchError, VectorSyncError
+
+        if (
+            not isinstance(data_source_id, str)
+            or not data_source_id
+            or data_source_id != data_source_id.strip()
+            or "\x00" in data_source_id
+        ):
+            raise InvalidInputError("delete_partition requires an exact nonblank data source ID")
+        collections = MODE_INDEX_NAMES[self._storage_mode]
+        kinds = {
+            "entity_vectors": "entities",
+            "event_vectors_wide": "events",
+            "event_entity_vectors": "associations",
+            "source_chunks": "chunks",
+        }
+        plan = tuple(kinds[name] for name in collections)
+        if on_progress is not None:
+            await on_progress(plan, None)
+        receipts = []
+        present = None
+        for position, collection in enumerate(collections):
+            try:
+                if present is None:
+                    present = await self.schema_object_names()
+                if collection not in present:
+                    result = VectorTableResult(position, None, None)
+                else:
+                    started = perf_counter()
+                    count = await self._raw().delete_partition(collection, data_source_id)
+                    if count is None and self.provider != "lancedb":
+                        raise StateError("missing partition deletion count")
+                    if count is not None and (type(count) is not int or count < 0):
+                        raise StateError("invalid partition deletion count")
+                    result = VectorTableResult(
+                        position, count, round((perf_counter() - started) * 1000)
+                    )
+            except (ConfigError, StorageSchemaMismatchError):
+                raise
+            except Exception as exc:
+                raise VectorSyncError(
+                    provider=self.provider,
+                    collection=collection if present is not None else "schema",
+                    failed_ids=(data_source_id,),
+                    retryable=True,
+                    reason=f"partition deletion failed ({type(exc).__name__})",
+                ) from exc
+            receipts.append(result)
+            if on_progress is not None:
+                await on_progress(plan, result)
+        return tuple(receipts)
+
     async def publish(self, collections: Sequence[str]) -> None:
         """Strongly consistent stores already expose completed writes to queries."""
         del collections
@@ -358,11 +464,10 @@ class _VectorStoreOperations:
             return await self._raw().schema_index_names()
         return await self._raw().schema_table_names()
 
-    async def validate_schema_object(self, name: str, dimensions: int | None) -> None:
+    async def validate_schema_object(self, name: str, dimensions: int | None) -> int | None:
         if self.provider == "es":
-            await self._raw().validate_declared_index(name, dimensions)
-        else:
-            await self._raw().validate_declared_table(name, dimensions)
+            return await self._raw().validate_declared_index(name, dimensions)
+        return await self._raw().validate_declared_table(name, dimensions)
 
     async def create_schema_object(self, name: str, dimensions: int) -> None:
         if self.provider == "es":
@@ -638,6 +743,7 @@ class ESVectorStore(_VectorStoreOperations):
                 raise ConfigError("ESVectorStore 需要显式注入 config")
             config = ESConfig(
                 hosts=self._config.hosts,
+                namespace=self._config.namespace,
                 username=self._config.username,
                 password=self._config.password,
                 timeout=self._config.timeout,
@@ -655,7 +761,9 @@ class ESVectorStore(_VectorStoreOperations):
             )
         return self._client
 
-    async def upsert(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
+    async def _bulk_write(
+        self, collection: str, records: Sequence[VectorRecord], *, insert_only: bool
+    ) -> BulkResult:
         """Keep ES routing internal while exposing only the neutral port."""
         batches: dict[str | None, list[VectorRecord]] = {}
         for record in records:
@@ -672,6 +780,7 @@ class ESVectorStore(_VectorStoreOperations):
                     documents,
                     return_details=True,
                     routing=route,
+                    **({"insert_only": True} if insert_only else {}),
                 )
             except Exception as exc:  # noqa: BLE001 - normalize provider errors
                 error_by_id.update({record.id: safe_error_summary(exc) for record in batch})
@@ -779,7 +888,12 @@ class LanceDBVectorStore(_VectorStoreOperations):
 
     provider = "lancedb"
     capabilities = frozenset(
-        {Capability.VECTOR_KNN, Capability.FILTERED_KNN, Capability.LEXICAL_SEARCH}
+        {
+            Capability.VECTOR_KNN,
+            Capability.FILTERED_KNN,
+            Capability.LEXICAL_SEARCH,
+            Capability.VECTOR_SCAN,
+        }
     )
 
     def __init__(

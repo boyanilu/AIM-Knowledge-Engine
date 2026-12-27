@@ -35,8 +35,23 @@ from aimlab.sag.pipeline import (
     StageInputError,
     TextSource,
     WriteStatus,
+    chunk_embedding_inputs,
+    event_embedding_inputs,
+    relation_embedding_input,
 )
 from aimlab.sag.pipeline.chunk import ChunkStage
+
+
+def test_native_embedding_inputs_preserve_text_roles() -> None:
+    assert chunk_embedding_inputs("Heading", "Body") == ("Heading", "Body")
+    assert chunk_embedding_inputs("", "Body") == ("Body", "Body")
+    assert chunk_embedding_inputs("Heading", "") == ("Heading", "")
+    assert chunk_embedding_inputs("Heading", None) == ("Heading", "Heading")
+    body = "事" * 500
+    assert event_embedding_inputs("Title", body + "尾") == ("Title", "Title\n\n" + body)
+    assert event_embedding_inputs("T", "body", max_length=2) == ("T", "T\n\nbo")
+    assert relation_embedding_input("Named", "e1", "n2") == "Named"
+    assert relation_embedding_input(None, "e1", "n2") == "e1-n2"
 
 
 def test_contract_json_round_trip_and_version_rejection() -> None:

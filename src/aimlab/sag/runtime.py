@@ -1,8 +1,8 @@
 """Instance-scoped runtime admission control.
 
 The governor bounds expensive work before it reaches model or storage providers.  It is
-deliberately local to one :class:`DataEngine`; deployment-level concurrency remains an
-explicit function of process count and these limits.
+local to an EngineRuntime or one standalone DataEngine. Independent runtime owners and
+processes each have their own limits.
 """
 
 from __future__ import annotations
@@ -112,7 +112,7 @@ class _Limiter:
 
 
 class RuntimeGovernor:
-    """Own all bounded resources for exactly one engine instance."""
+    """Own the concurrency budget for an independent engine or a shared runtime."""
 
     def __init__(self, limits: RuntimeLimits) -> None:
         timeout = limits.acquire_timeout_seconds

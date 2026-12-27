@@ -93,6 +93,9 @@ class ExtractionLimits(OptionsModel):
 
 class ExtractionExecutionOptions(OptionsModel):
     max_concurrency: int = Field(default=5, ge=1, le=100)
+    # Request-local observer cadence. It may change on replay without changing the
+    # durable request digest. Callers can reapply it after loading a saved request.
+    progress_interval: int = Field(default=10, ge=1, strict=True, exclude=True)
     # A few OpenAI-compatible gateways occasionally return an unclassified 400
     # for a valid content request.  Retry only that Chunk, then split it once;
     # known policy/configuration/context failures remain terminal.

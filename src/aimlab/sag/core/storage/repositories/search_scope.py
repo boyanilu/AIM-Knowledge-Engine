@@ -129,10 +129,8 @@ def get_active_generation_scope() -> ActiveGenerationScope | None:
     return _active_generation_scope_var.get()
 
 
-def _active_generation_vector_filter() -> Filter | None:
-    scope = get_active_generation_scope()
-    if scope is None:
-        return None
+def active_generation_vector_filter(scope: ActiveGenerationScope) -> Filter:
+    """Build the visibility filter for one manifest snapshot before vector ranking."""
     inactive = set(scope.inactive_data_source_ids)
     managed_by_source: dict[str, set[str]] = {}
     for data_source_id, source_id in scope.managed_sources:
@@ -231,9 +229,8 @@ def append_scope_filters(
         if time_range:
             if time_filter := build_time_range_filter(scope.start_time, scope.end_time):
                 filters.append(time_filter)
-    if active_generations:
-        if generation_filter := _active_generation_vector_filter():
-            filters.append(generation_filter)
+    if active_generations and (visibility := get_active_generation_scope()) is not None:
+        filters.append(active_generation_vector_filter(visibility))
 
 
 def active_generation_predicate(model: Any) -> Any | None:

@@ -606,7 +606,7 @@ class EventExtractor:
                     # API without mutating shared Engine state between concurrent jobs.
                     progress_callback = on_progress or self._on_progress
                     should_report = progress_callback is not None and (
-                        completed % 10 == 0 or completed == total
+                        completed % config.progress_interval == 0 or completed == total
                     )
                     snap_completed, snap_total = completed, total
 
