@@ -1,11 +1,13 @@
-"""Verify a non-editable install and optionally resolve the AIM API's SAG imports."""
+"""Verify a wheel's resources and offline behavior, then optionally check AIM imports."""
 
 from __future__ import annotations
 
 import argparse
 import ast
+import asyncio
 from importlib.metadata import distribution
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -66,6 +68,49 @@ def check_package() -> None:
     print(f"aimlab-sag {dist.version}: {len(actual)} matching package files in {installed}")
 
 
+async def check_aim_behavior(directory: str) -> None:
+    """Exercise the installed package with isolated data and precomputed embeddings."""
+    from aimlab.sag import DataEngine, EngineConfig, EngineRuntime
+    from aimlab.sag.config import EmbeddingConfig, LLMConfig
+    from aimlab.sag.storage import VectorRecord
+
+    vector = [1.0, 0.0] * 8
+    config = EngineConfig(
+        data_dir=directory,
+        storage_mode="normal",
+        llm=LLMConfig(model="offline", api_key="unused"),
+        embedding=EmbeddingConfig(model="offline", schema_dimensions=len(vector)),
+    )
+    await DataEngine(config, health_check=False).init_schema()
+    runtime = EngineRuntime(config)
+    try:
+        async with runtime.bind("first", health_check=False) as writer:
+            records = [
+                VectorRecord(
+                    key,
+                    {"data_source_id": key, "source_id": "doc", "generation_id": None},
+                    {"content_vector": vector},
+                )
+                for key in ("first", "peer")
+            ]
+            store = writer.resources.vector
+            receipt = await store.upsert("source_chunks", records)
+            if receipt.failure_count or set(receipt.succeeded_ids) != {"first", "peer"}:
+                raise SystemExit("Incomplete offline vector write")
+            await store.publish(("source_chunks",))
+        async with runtime.bind("peer", health_check=False) as reader:
+            first = await reader.recall_vectors(vector, sources={"first": ("doc",)}, top_k=1)
+            if [row.id for row in first.content] != ["first"]:
+                raise SystemExit("Offline scoped recall failed after reopen")
+            await reader.resources.vector.delete_partition("first")
+            both = await reader.recall_vectors(vector, sources={"first": None, "peer": None})
+            if [row.id for row in both.content] != ["peer"]:
+                raise SystemExit("Offline partition deletion affected the wrong records")
+    finally:
+        await runtime.aclose()
+    print("AIM behavior verified on temporary SQLite and LanceDB stores")
+
+
 def check_aim_imports(api: Path) -> None:
     # Inspect syntax only. Do not import AIM or load its environment or databases.
     imports: dict[str, set[str]] = {}
@@ -101,5 +146,7 @@ if __name__ == "__main__":
     parser.add_argument("--aim-api", type=Path, help="Path to AIM Knowledge Base apps/api")
     args = parser.parse_args()
     check_package()
+    with TemporaryDirectory(prefix="aim-wheel-") as directory:
+        asyncio.run(check_aim_behavior(directory))
     if args.aim_api:
         check_aim_imports(args.aim_api)
