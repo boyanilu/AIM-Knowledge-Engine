@@ -39,6 +39,23 @@ def pytest_collection_modifyitems(config, items) -> None:
 
 
 @pytest.fixture(scope="session")
+def openai_transport():
+    """Observe the transport used by the installed SDK, even if both packages exist."""
+    import httpx
+    import openai
+
+    # Older SDKs used httpx directly. OpenAI 3 switched to httpx2.
+    client = getattr(openai, "DefaultAsyncHttpxClient", httpx.AsyncClient)
+    if issubclass(client, httpx.AsyncClient):
+        return httpx.AsyncHTTPTransport
+
+    import httpx2
+
+    assert issubclass(client, httpx2.AsyncClient), "Unknown OpenAI transport"
+    return httpx2.AsyncHTTPTransport
+
+
+@pytest.fixture(scope="session")
 def llm_config():
     from aimlab.sag.config import LLMConfig
 

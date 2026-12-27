@@ -135,7 +135,7 @@ def local_models(*, rich=False):
             self.end_headers()
             try:
                 self.wfile.write(response)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

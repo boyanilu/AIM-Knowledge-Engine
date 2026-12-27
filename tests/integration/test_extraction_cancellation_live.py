@@ -6,7 +6,6 @@ import asyncio
 import json
 import time
 
-import httpx
 import pytest
 
 from aimlab.sag import DataEngine
@@ -26,7 +25,7 @@ pytestmark = pytest.mark.integration
 
 
 async def test_live_extraction_cancel_and_restart(
-    llm_config, embedding_config, tmp_path, monkeypatch
+    llm_config, embedding_config, tmp_path, monkeypatch, openai_transport
 ):
     config = EngineConfig(
         storage_mode="normal",
@@ -70,7 +69,7 @@ async def test_live_extraction_cancel_and_restart(
         # Instrument real HTTP transport; do not replace its network call or response.
         sent = asyncio.Event()
         requests = []
-        original_transport = httpx.AsyncHTTPTransport.handle_async_request
+        original_transport = openai_transport.handle_async_request
 
         async def transport(self, request):
             if not request.url.path.endswith("/chat/completions"):
@@ -104,7 +103,7 @@ async def test_live_extraction_cancel_and_restart(
             save_calls += 1
             return await original_save(*args, **kwargs)
 
-        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+        monkeypatch.setattr(openai_transport, "handle_async_request", transport)
         monkeypatch.setattr(engine._extractor, "_save_events", save)
         token = CancellationToken()
         observed = []
@@ -124,9 +123,7 @@ async def test_live_extraction_cancel_and_restart(
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            monkeypatch.setattr(
-                httpx.AsyncHTTPTransport, "handle_async_request", original_transport
-            )
+            monkeypatch.setattr(openai_transport, "handle_async_request", original_transport)
         assert len(requests) == 2, requests
         assert all(item["body_sent"] and item["transport_cancelled"] for item in requests), requests
         assert save_calls == 0
