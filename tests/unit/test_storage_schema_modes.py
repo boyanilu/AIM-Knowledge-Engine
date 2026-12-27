@@ -563,7 +563,7 @@ async def test_elasticsearch_mapping_uses_existing_logical_index_names() -> None
     assert chunk_properties["references"] == {"type": "keyword"}
 
 
-@pytest.mark.parametrize("old", ["implicit", "explicit", "search", "missing_standard"])
+@pytest.mark.parametrize("old", ["implicit", "explicit", "search", "disabled", "missing_standard"])
 async def test_elasticsearch_rejects_incompatible_text_analysis(old: str) -> None:
     from unittest.mock import AsyncMock
 
@@ -577,6 +577,8 @@ async def test_elasticsearch_rejects_incompatible_text_analysis(old: str) -> Non
         properties["content"]["analyzer"] = "standard"
     elif old == "search":
         properties["content"]["search_analyzer"] = "standard"
+    elif old == "disabled":
+        properties["content"]["index"] = False
     else:
         del properties["content"]["fields"]["standard"]
     client.index_exists = AsyncMock(return_value=True)

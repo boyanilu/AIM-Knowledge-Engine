@@ -173,6 +173,8 @@ class ElasticsearchClient:
                         f"!= {expected_mapping[key]!r}"
                     )
             if "analyzer" in expected_mapping:
+                if actual_mapping.get("index") is False:
+                    diffs.append(f"{index}.{field}.index: expected searchable text")
                 if actual_mapping.get("search_analyzer", "cjk") != "cjk":
                     diffs.append(f"{index}.{field}.search_analyzer: expected cjk")
                 standard = actual_mapping.get("fields", {}).get("standard", {})
