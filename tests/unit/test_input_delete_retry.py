@@ -166,7 +166,10 @@ async def test_retryable_range_delete_keeps_exact_replay_path(engine, monkeypatc
     assert result.status == "succeeded", result.failure_message
 
 
-async def test_ready_delete_replay_preserves_new_unpublished_input(engine, committed_receipt):
+@pytest.mark.parametrize("writer", ["admitted", "provisioned"])
+async def test_ready_delete_replay_preserves_new_unpublished_input(
+    engine, committed_receipt, writer
+):
     from aimlab.sag.core.adapters import VectorRecord
 
     instance, _ = engine
@@ -174,10 +177,14 @@ async def test_ready_delete_replay_preserves_new_unpublished_input(engine, commi
     result = await instance.delete_data_source(deletion)
     assert result.status == "succeeded"
     committed = await committed_receipt(instance, result)
-    # The new command has been admitted but has not published its manifest yet.
-    request = _processing_request("replacement")
-    request = request.model_copy(update={"context": _context("replacement", 3)})
-    await instance._operations().begin_process(request)
+    if writer == "admitted":
+        # A new command can own vectors before publishing a manifest.
+        request = _processing_request("replacement")
+        request = request.model_copy(update={"context": _context("replacement", 3)})
+        await instance._operations().begin_process(request)
+    else:
+        # An OCTX restore provisions the SQL owner and writes vectors directly.
+        assert await instance.ensure_data_source("replacement") == _RANGE_ID
     store = instance.resources.vector
     rows = [VectorRecord("new", {"data_source_id": _RANGE_ID}, {"content_vector": [1.0] * 32})]
     assert (await store.upsert("source_chunks", rows)).success_count == 1

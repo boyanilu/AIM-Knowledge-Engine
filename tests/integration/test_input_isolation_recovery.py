@@ -1274,10 +1274,11 @@ async def test_range_relation_delete_cannot_deadlock_new_admission(isolated_engi
         await asyncio.gather(deleting, adopting, return_exceptions=True)
 
 
-async def test_legacy_delete_replay_orders_before_first_input_adoption(isolated_engine):
+@pytest.mark.parametrize("isolation", [None, "input"])
+async def test_delete_replay_orders_before_reprovisioning(isolated_engine, isolation):
     """A missing owner row cannot let a new writer race a retired range's repair."""
     engine = isolated_engine
-    context = _request(engine).context.model_copy(update={"isolation": None})
+    context = _request(engine).context.model_copy(update={"isolation": isolation})
     deletion = DeleteDataSourceRequest(context=context, data_source_id=context.fence_scope)
     assert (await engine.delete_data_source(deletion)).status == "succeeded"
 
@@ -1290,8 +1291,7 @@ async def test_legacy_delete_replay_orders_before_first_input_adoption(isolated_
 
     async def adopt():
         attempted.set()
-        await engine.ensure_data_source("replacement")
-        return await engine._operations().begin_process(_request(engine))
+        return await engine.ensure_data_source("replacement")
 
     replay = asyncio.create_task(
         engine.delete_data_source(deletion, on_vector_progress=pause_sweep)
@@ -1306,7 +1306,8 @@ async def test_legacy_delete_replay_orders_before_first_input_adoption(isolated_
         resume.set()
         await asyncio.wait_for(asyncio.gather(replay, writer), timeout=10)
     assert replay.result().status == "succeeded"
-    assert writer.result().status == "accepted"
+    assert writer.result() == context.fence_scope
+    assert (await engine._operations().begin_process(_request(engine))).status == "accepted"
 
 
 async def test_default_range_delete_orders_before_expired_lease_admission(
