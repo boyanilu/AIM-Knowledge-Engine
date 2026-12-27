@@ -733,6 +733,15 @@ class LanceDBStore:
                     merged[rid] = (r, score)
         return sorted(merged.values(), key=lambda t: t[1], reverse=True)
 
+    @staticmethod
+    async def _has_icu_fts(tbl: Any, col: str) -> bool:
+        return any(
+            index.index_type == "FTS"
+            and list(index.columns) == [col]
+            and (getattr(index, "index_details", None) or {}).get("base_tokenizer") == "icu"
+            for index in await tbl.list_indices()
+        )
+
     async def _ensure_fts(self, tbl: Any, table: str, col: str) -> None:
         ready = self._fts_ready.setdefault(table, set())
         if col in ready:
@@ -742,13 +751,16 @@ class LanceDBStore:
                 return
             from lancedb.index import FTS
 
-            try:
-                await tbl.create_index(col, config=FTS())
-            except Exception as e:  # 已存在等 → 幂等
-                logger.debug(
-                    "FTS 索引创建跳过",
-                    extra={"error_type": safe_error_type(e)},
-                )
+            # ICU segments Chinese runs while retaining English word boundaries and stemming.
+            # Reuse the persisted index across engines. Replace only the legacy field index.
+            if not await self._has_icu_fts(tbl, col):
+                try:
+                    await tbl.create_index(col, config=FTS(base_tokenizer="icu"), replace=True)
+                except Exception:
+                    # A different engine may have committed the same upgrade concurrently.
+                    await tbl.checkout_latest()
+                    if not await self._has_icu_fts(tbl, col):
+                        raise
             ready.add(col)
 
     # ── 单文档 / 元信息 ──────────────────────────────────────
