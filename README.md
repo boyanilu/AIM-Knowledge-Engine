@@ -4,7 +4,7 @@
 
 AIM Knowledge Base 使用的独立知识引擎，源自 [zleap-sag 0.15.0](https://pypi.org/project/zleap-sag/0.15.0/#files)。引擎沿用 SAG 算法，支持文档解析、分块、索引、事件与实体抽取、向量和图谱检索。默认使用 SQLite 和 LanceDB，也支持 PostgreSQL 和 pgvector。
 
-[AIM 接入与验证](docs/aim-compatibility.md) · [参与贡献](CONTRIBUTING.md) · [中文 API](api.zh-CN.md) · [上游使用说明](README.upstream.md) · [示例](examples/) · [上游版本记录](CHANGELOG.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+[AIM 接入与验证](docs/aim-compatibility.md) · [参与贡献](CONTRIBUTING.md) · [中文 API](api.zh-CN.md) · [上游使用说明](README.upstream.md) · [示例](examples/) · [版本记录](CHANGELOG.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
 ## 从本仓库安装
 

@@ -2,6 +2,31 @@
 
 平台使用本仓库构建的 `aimlab-sag`，导入路径为 `aimlab.sag`。迁移独立调用方时，同步更新依赖、Python 导入、动态导入和发行包元数据查询。AIM 引擎从 0.0.1 开始独立编号。旧包的版本号仅用于追溯上游基线，迁移时请同时核对发行名、版本和来源。
 
+## 版本对应与公开接口
+
+引擎、AIM Knowledge Base 产品和 DSH 插件各自编号。平台升级引擎时，API、桌面后端和 DSH embedded 必须使用相同的引擎版本、源码提交与归档 SHA-256。桌面后端复用 API 的锁文件，DSH 的开发目录和随包目录各有一份锁文件。DSH local 通过平台接口访问知识库。
+
+| 平台版本或提交 | 引擎发行包 | 来源 |
+| --- | --- | --- |
+| `v0.0.7` | `zleap-sag 0.15.0` | 上游发行包 |
+| `a39d574` | `aimlab-sag 0.0.1` | `81624d1` |
+| `0e144aa` | `aimlab-sag 0.0.2` | `1ea1a00` |
+
+表中的开发提交只代表该次集成。部署时以同一平台提交的锁文件为准。每次更新归档都要运行平台的 `tests/test_dependency_policy.py`，并验证 DSH 启动握手和实际安装包。
+
+从 `0.1.0` 起，在引擎的 `0.x` 系列中，公开接口不兼容时提高次版本号，在[版本记录](../CHANGELOG.md)说明调用方改法。兼容的修复和新增能力提高修订号。产品或插件单独发版时无需变更引擎版本。
+
+公开入口包括 `aimlab.sag` 以及以下模块导出的接口。模块内部实现、私有成员、ORM 表和物理索引均不属于兼容承诺。
+
+| 入口（相对 `aimlab.sag`） | 责任 |
+| --- | --- |
+| 顶层、`config`、`exceptions`、`operations` | 引擎和共享运行时、配置、错误、操作与回执 |
+| `core.adapters`、`storage` | 后端协议、实例注册、批量读写、维度与世代管理 |
+| `pipeline`、`multimodal` | 解析和向量输入、图片指纹与图片索引 |
+| `readers`、`partitions`、`vector_rebuild` | 发布范围读取、分区快照与导入、可恢复的重建 |
+
+从 `0.0.2` 升级时，先停止共享存储的 API、Worker 和 embedded 进程并备份。不要让两个版本同时读取同一 LanceDB 全文索引。首次词法检索会按列重建旧索引，无需重新计算已有正文向量。旧 ES 和 OceanBase 试用库请保留原库，在新库重建并验证图文检索后再切换。回退时恢复配套代码、锁和同一时点的数据。自定义向量适配器请按[版本记录](../CHANGELOG.md)补全协议。
+
 ## 使用平台锁定的引擎
 
 使用已接入 `aimlab.sag` 的 [AIM Knowledge Base](https://github.com/boyanilu/AIM-Knowledge-Base) 隔离副本。平台通过源码归档 URL 固定本仓库的完整提交哈希，用 SHA-256 校验归档内容。请保留同一平台提交的 `apps/api/pyproject.toml` 和 `apps/api/uv.lock`。在副本的 `apps/api` 下执行以下命令。
@@ -34,12 +59,41 @@ uv run --no-sync python -c "import aimlab.sag as sag; from importlib.metadata im
 
 可在下文的独立测试实例上运行 `uv run --no-sync python -m pytest -q tests/integration/test_postgres_images.py`，覆盖旧表复制、并发重试、删除和版本隔离。测试用户必须有创建临时数据库的权限。
 
+## 图谱查询索引与 MySQL 旧库
+
+`DataEngine.init_schema()` 在关系库校验成功后尝试补建四个普通图谱索引。SQLite 和 PostgreSQL 还会创建两个时间表达式索引。这些索引不影响 schema 版本或兼容性检查，`start()` 不负责补建。已有索引会保留。
+
+在 MySQL 8.0.39 上，旧版平台创建的时间表达式索引可能让 `start_time` 为空的事件写入失败，报错 3751。升级前在目标 MySQL 8.0 库中执行以下只读检查。SQLAlchemy 反射可能把表达式误读为普通列。
+
+```sql
+SELECT DATABASE(), VERSION();
+SELECT INDEX_NAME, SEQ_IN_INDEX, COLUMN_NAME, EXPRESSION, NON_UNIQUE, INDEX_TYPE
+FROM INFORMATION_SCHEMA.STATISTICS
+WHERE TABLE_SCHEMA = DATABASE()
+  AND TABLE_NAME = 'source_event'
+  AND INDEX_NAME IN (
+    'idx_universe_event_effective_timeline',
+    'idx_universe_event_category_effective_timeline'
+  )
+ORDER BY INDEX_NAME, SEQ_IN_INDEX;
+SHOW CREATE TABLE source_event;
+```
+
+两个候选对象均为非唯一 BTREE 索引。按 `SEQ_IN_INDEX` 核对每一项，函数项的 `COLUMN_NAME` 应为空，`EXPRESSION` 应为 `COALESCE(start_time, created_time)`。
+
+| 索引名 | 各项顺序 |
+| --- | --- |
+| `idx_universe_event_effective_timeline` | `data_source_id`、函数项、`id` |
+| `idx_universe_event_category_effective_timeline` | `data_source_id`、`category`、函数项、`id` |
+
+若无匹配则无需处理。若发现候选索引，先核实创建来源，在隔离副本上验证恢复及写入。升级时停止旧平台写入，备份数据与索引定义。由管理员在维护窗口逐个确认并移除旧平台创建的匹配索引，保留同名但结构不同或来源不明的对象。MySQL 索引 DDL 会隐式提交。重新运行只读检查，启动新版本后验证含空开始时间的事件写入及时间线读取。回退旧平台前评估其重新创建索引的影响。
+
 ## 试装本地 wheel
 
 在引擎仓库根目录运行 `uv build --no-sources`。在已按上文同步的知识库副本中，将以下路径替换为实际 wheel 路径。
 
 ```sh
-uv pip install --no-deps --reinstall /path/to/aimlab_sag-0.0.2-py3-none-any.whl
+uv pip install --no-deps --reinstall /path/to/aimlab_sag-0.1.0-py3-none-any.whl
 uv pip check
 ```
 
@@ -49,7 +103,7 @@ uv pip check
 
 **SQLite 回执时间。** 官方 0.15.0 和本仓库都可能在提交事务前生成处理或删除回执。若提交恰好跨秒，首次回执的 `updated_at` 可能早于落库时间。验证幂等性时，先用 `get_operation_status` 读取已提交状态，核对首次回执的其余字段，再将重放回执与已提交状态逐字段比较，包括 `updated_at`。
 
-从引擎仓库根目录，用已安装候选 wheel 的 Python 执行以下检查。脚本会校验安装元数据、许可声明和依赖约束，比较包内文件和 `src/aimlab/sag`，并解析指定 API 源码中的 SAG 导入，不启动应用。
+从引擎仓库根目录，用已安装候选 wheel 的 Python 执行以下检查。脚本会校验安装元数据、许可声明和依赖约束，比较包内文件和 `src/aimlab/sag`，并解析指定 API 源码中的 SAG 导入。它用预先生成的向量在临时 SQLite 和 LanceDB 库验证写入、重开、限定范围召回和分区删除，不启动应用或调用模型。
 
 ```sh
 python -I scripts/check_install.py --aim-api /path/to/AIM-Knowledge-Base/apps/api
