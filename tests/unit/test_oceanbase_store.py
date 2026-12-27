@@ -6,8 +6,14 @@
 
 from __future__ import annotations
 
+from array import array
+
+import pytest
+
 from aimlab.sag.core.storage import oceanbase_store as ob
+from aimlab.sag.core.storage.oceanbase_projection import needs_split
 from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+from aimlab.sag.exceptions import StorageSchemaMismatchError
 
 VEC = [0.1 * i for i in range(16)]  # 长度 16 > 8 → 判定为向量
 
@@ -122,6 +128,45 @@ def test_projection_preserves_vector_precision_and_decodes_json() -> None:
         "references": ["a"],
         "content": "[0]",
     }
+
+
+def test_legacy_projection_restores_float32_and_nullable_columns() -> None:
+    # Two columns returned by OceanBase 4.3.3.1 for the vector below. Reading
+    # VECTOR directly instead would round the first component to 0.312346.
+    row = {
+        "id": "example",
+        "content_vector": b"[0.0000762641,-0.00011152,0,0.000000000000301426]",
+        "__low_content_vector": b"[-0.0000322461,-0.00000190735,0,-0.0000000000000712763]",
+        "heading_vector": None,
+        "__low_heading_vector": None,
+    }
+    assert ob._decode_row("source_chunks", row) == {
+        "id": "example",
+        "content_vector": array("f", [0.3123456789, -0.4567890123, 0, 1.2345678e-9]).tolist(),
+        "heading_vector": None,
+    }
+    with pytest.raises(StorageSchemaMismatchError):
+        ob._decode_row("source_chunks", {"content_vector": "[1]", "__low_content_vector": None})
+
+
+def test_legacy_sql_keeps_distance_and_binds_vectors_on_update() -> None:
+    assert needs_split("4.3.3.1")
+    assert needs_split("4.3.5.0")
+    assert not needs_split("4.3.5.1")
+    assert not needs_split("4.3.5.6")
+    projected = ob._select_columns("source_chunks", ["id", "content_vector"], 2560)
+    assert "ARRAY_MAP" not in projected and "REPEAT" not in projected
+    assert "AS `__low_content_vector`" in projected
+    assert "heading_vector" not in projected
+    sql = OceanBaseVectorStore._upsert_sql(
+        "entity_vectors", ["id", "name", "vector"], [":id", ":name", ":vector"], rebind=("vector",)
+    )
+    assert sql.endswith("ON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `vector` = :vector")
+    knn = OceanBaseVectorStore()._knn_sql(
+        "entity_vectors", "vector", [1.0, 2.0], ["id", "vector"], "", 1, 2
+    )
+    assert "AS `__low_vector`" in knn
+    assert knn.endswith("ORDER BY cosine_distance(`vector`, '[1.0,2.0]') LIMIT 1")
 
 
 def test_upsert_sql_mysql_on_duplicate_key() -> None:

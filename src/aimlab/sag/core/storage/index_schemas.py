@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, TypeAlias, TypeGuard
 
@@ -184,6 +185,22 @@ def prepare_vector_for_index(
             f"need>={LITE_EVENT_ENTITY_VECTOR_DIMENSIONS}"
         )
     return [float(value) for value in vector[:LITE_EVENT_ENTITY_VECTOR_DIMENSIONS]]
+
+
+def sql_schema_sample(
+    index: str, rows: Sequence[tuple[str, dict[str, object]]]
+) -> dict[str, object]:
+    """Infer a new table's width even when the first row has no embedding."""
+    first = rows[0][1]
+    schema = INDEX_SCHEMAS.get(index)
+    if schema is None or any(first.get(field) is not None for field in schema.vector_fields):
+        return first
+    for _, document in rows:
+        for field in schema.vector_fields:
+            if is_vector(value := document.get(field), declared=True):
+                # Use the later embedding for DDL only. The first row must stay null.
+                return {**first, field: value}
+    return first
 
 
 def declared_schema_document(index: str, dimensions: int) -> dict[str, object]:

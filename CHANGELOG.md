@@ -24,6 +24,9 @@ for the public Python API and the exact engine revisions used by AIM Knowledge B
   reject unpublished articles and out-of-scope parent events.
 - **Servers.** Configure TLS for MySQL-compatible connections. Store images on
   the selected backend and inspect vector dimensions before switching generations.
+  Preserve float32 values when reading vectors from older OceanBase releases.
+  Explicit null embeddings clear stale SQL vectors on retry. PostgreSQL keeps
+  declared columns when the first row has no title embedding.
   Rebuild trial Elasticsearch and OceanBase indexes before switching versions.
   See [Chinese text search](README.md#中文全文检索与旧索引) and
   [OceanBase setup](docs/oceanbase.md).

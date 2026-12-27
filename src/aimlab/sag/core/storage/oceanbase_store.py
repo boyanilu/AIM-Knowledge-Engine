@@ -18,7 +18,7 @@ import json
 import re
 from collections.abc import Sequence
 from datetime import date, datetime
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import text
 
@@ -26,14 +26,18 @@ from aimlab.sag._safe_error import safe_error_type
 from aimlab.sag.core.storage.index_schemas import (
     INDEX_SCHEMAS,
     MODE_INDEX_NAMES,
+    StorageMode,
     VectorValue,
     declared_schema_document,
+    dimensions_for_index,
+    sql_schema_sample,
 )
 from aimlab.sag.core.storage.index_schemas import (
     is_vector as _is_vector,
 )
 from aimlab.sag.core.storage.lexical import split_lexical
 from aimlab.sag.core.storage.oceanbase_lexical import OceanBaseFullText, ranked_matches
+from aimlab.sag.core.storage.oceanbase_projection import decode_vector, needs_split, select_columns
 from aimlab.sag.exceptions import ConfigError, StorageModeError, StorageSchemaMismatchError
 from aimlab.sag.utils import get_logger
 
@@ -71,22 +75,17 @@ def _col_type(value: Any, *, declared: bool = False) -> str:
     return "json"
 
 
-def _select_columns(index: str, cols: Sequence[str]) -> str:
-    """OB renders VECTOR with six significant digits. Preserve stored float32 on reads."""
+def _select_columns(index: str, cols: Sequence[str], split_width: int | None = None) -> str:
     schema = INDEX_SCHEMAS.get(index)
-    vector_fields = schema.vector_fields if schema else ()
-    return ", ".join(
-        f"ARRAY_MAP(x -> CAST(x AS DOUBLE), `{col}`) AS `{col}`"
-        if col in vector_fields
-        else f"`{col}`"
-        for col in cols
-    )
+    return select_columns(cols, schema.vector_fields if schema else (), split_width)
 
 
 def _decode_row(index: str, row: dict[str, Any]) -> dict[str, Any]:
     schema = INDEX_SCHEMAS.get(index)
     if schema is not None:
-        for field in (*schema.vector_fields, *schema.array_fields, *schema.object_fields):
+        for field in schema.vector_fields:
+            decode_vector(row, field)
+        for field in (*schema.array_fields, *schema.object_fields):
             value = row.get(field)
             if isinstance(value, str | bytes):
                 row[field] = json.loads(value)
@@ -117,11 +116,12 @@ class OceanBaseVectorStore:
     ) -> None:
         if storage_mode not in ("normal", "lite"):
             raise StorageModeError("storage_mode 必须是 normal 或 lite")
-        self._storage_mode = storage_mode
+        self._storage_mode = cast(StorageMode, storage_mode)
         self._embedding_dimensions = embedding_dimensions
         self._runtime = runtime
         self._ready_tables: set[str] = set()
         self.fulltext = OceanBaseFullText()
+        self._split_widths: dict[str, int | None] = {}
         self._approx_cols: set[str] = set()  # "table.col" 已成功建向量索引 → 可用 APPROXIMATE
 
     # ── 底层:向量侧专属 OceanBase runtime────────────────────
@@ -250,6 +250,30 @@ class OceanBaseVectorStore:
             await self._ensure_table(index, declared_schema_document(index, dimensions))
         await self.validate_declared_table(index, dimensions)
 
+    async def _split_width(self, table: str, columns: Sequence[str]) -> int | None:
+        """Cache physical dimensions for legacy vector upserts and projections."""
+        schema = INDEX_SCHEMAS.get(table)
+        if schema is None or not (
+            field := next((f for f in schema.vector_fields if f in columns), None)
+        ):
+            return None
+        if table not in self._split_widths:
+            async with self._engine().connect() as conn:
+                version, column_type = (
+                    await conn.execute(
+                        text(
+                            "SELECT OB_VERSION(), column_type FROM information_schema.columns "
+                            "WHERE table_schema = DATABASE() AND table_name = :table AND column_name = :field"
+                        ),
+                        {"table": table, "field": field},
+                    )
+                ).one()
+            width = re.fullmatch(r"vector\(([1-9]\d*)\)", str(column_type).lower())
+            if not width:
+                raise StorageSchemaMismatchError(f"OceanBase 向量列 {table}.{field} 维度不可用")
+            self._split_widths[table] = int(width[1]) if needs_split(str(version)) else None
+        return self._split_widths[table]
+
     # ── 纯 SQL 构建(可单测,不触发 I/O)───────────────────────
     @staticmethod
     def _vector_index_sql(table: str, col: str) -> str:
@@ -259,9 +283,17 @@ class OceanBaseVectorStore:
 
     @staticmethod
     def _upsert_sql(
-        table: str, cols: list[str], placeholders: list[str], *, insert_only: bool = False
+        table: str,
+        cols: list[str],
+        placeholders: list[str],
+        *,
+        insert_only: bool = False,
+        rebind: Sequence[str] = (),
     ) -> str:
-        updates = ", ".join(f"`{c}` = VALUES(`{c}`)" for c in cols if c != "id")
+        # Older OceanBase releases reject VALUES(vector_column) with error 4201.
+        updates = ", ".join(
+            f"`{c}` = :{c}" if c in rebind else f"`{c}` = VALUES(`{c}`)" for c in cols if c != "id"
+        )
         cols_sql = ", ".join(f"`{c}`" for c in cols)
         if insert_only:
             return f"INSERT INTO `{table}` ({cols_sql}) VALUES ({', '.join(placeholders)})"
@@ -282,10 +314,11 @@ class OceanBaseVectorStore:
         select_cols: list[str],
         where: str,
         size: int,
+        split_width: int | None = None,
     ) -> str:
         """kNN SQL。向量字面量内联(满足 OB "与常量向量比较" 的 APPROXIMATE 约束)。"""
         qv = _vec_literal(vector)
-        select_sql = _select_columns(table, select_cols)
+        select_sql = _select_columns(table, select_cols, split_width)
         predicate = f"`{col}` IS NOT NULL"
         where_sql = f"WHERE {where} AND {predicate}" if where else f"WHERE {predicate}"
         approx = "APPROXIMATE " if f"{table}.{col}" in self._approx_cols else ""
@@ -389,7 +422,7 @@ class OceanBaseVectorStore:
             return
         schema = INDEX_SCHEMAS.get(index)
         vector_fields = schema.vector_fields if schema else ()
-        dimensions = self._embedding_dimensions
+        dimensions = dimensions_for_index(self._storage_mode, index, self._embedding_dimensions)
         if schema:
             if index not in MODE_INDEX_NAMES[self._storage_mode]:
                 raise StorageError(f"storage_mode={self._storage_mode} 禁止访问向量表 {index}")
@@ -402,6 +435,8 @@ class OceanBaseVectorStore:
                 dimensions,
             )
             if dimensions is None:
+                if await self.validate_declared_table(index) is not None:
+                    return
                 raise StorageError(f"无法确定 {index} 的向量维度")
             document = declared_schema_document(index, dimensions)
         if await self._table_exists(table):
@@ -437,8 +472,8 @@ class OceanBaseVectorStore:
             self._approx_cols.add(f"{table}.{col}")
         except Exception as e:
             logger.warning(
-                "OceanBase 向量索引创建失败,降级为精确检索;"
-                "如需 ANN 请为租户设置 ob_vector_memory_limit_percentage>0",
+                "OceanBase 向量索引创建失败，使用精确检索。请检查版本对余弦索引、"
+                "向量维度的支持以及租户的 ob_vector_memory_limit_percentage 配置。",
                 extra={"error_type": safe_error_type(e)},
             )
 
@@ -486,17 +521,23 @@ class OceanBaseVectorStore:
     ) -> None:
         if not rows:
             return
-        await self._ensure_table(index, rows[0][1])
+        await self._ensure_table(index, sql_schema_sample(index, rows))
         schema = INDEX_SCHEMAS.get(index)
         vector_fields = schema.vector_fields if schema else ()
         table = _table_ident(index)
+        rebind = (
+            vector_fields
+            if not insert_only and await self._split_width(table, vector_fields)
+            else ()
+        )
         async with self._engine().begin() as conn:
             for did, doc in rows:
                 cols = ["id"]
                 placeholders = [":id"]
                 params: dict[str, Any] = {"id": did}
                 for field, value in doc.items():
-                    if field in ("_id", "id") or value is None:
+                    # An explicit null clears a stale embedding. Omitted fields stay untouched.
+                    if field in ("_id", "id") or (value is None and field not in vector_fields):
                         continue
                     col = _ident(field)
                     cols.append(col)
@@ -512,7 +553,9 @@ class OceanBaseVectorStore:
                     else:
                         placeholders.append(f":{col}")
                         params[col] = value
-                sql = self._upsert_sql(table, cols, placeholders, insert_only=insert_only)
+                sql = self._upsert_sql(
+                    table, cols, placeholders, insert_only=insert_only, rebind=rebind
+                )
                 await conn.execute(text(sql), params)
 
     # ── kNN ─────────────────────────────────────────────────
@@ -532,7 +575,9 @@ class OceanBaseVectorStore:
             return []
         where, params = self._translate_filter(filter_query)
         cols = await self._scalar_columns(table, include_vector)
-        sql = self._knn_sql(table, col, vector, cols, where, size)
+        sql = self._knn_sql(
+            table, col, vector, cols, where, size, await self._split_width(table, cols)
+        )
         async with self._engine().connect() as conn:
             result = await conn.execute(text(sql), params)
             return [_decode_row(index, dict(r._mapping)) for r in result.fetchall()]
@@ -556,7 +601,7 @@ class OceanBaseVectorStore:
         sort = tuple(kwargs.pop("sort", ()))
         lexical = split_lexical(query)
         cols = await self._scalar_columns(table, include_vector)
-        select_sql = _select_columns(index, cols)
+        select_sql = _select_columns(index, cols, await self._split_width(table, cols))
         order_sql = ""
         if sort:
             parts: list[str] = []
@@ -665,7 +710,7 @@ class OceanBaseVectorStore:
             cols = await self._scalar_columns(table, include_vector)
             if fields is not None:
                 cols = [name for name in cols if name in fields]
-        select_sql = _select_columns(index, cols)
+        select_sql = _select_columns(index, cols, await self._split_width(table, cols))
         params = {f"id{i}": value for i, value in enumerate(doc_ids)}
         placeholders = ", ".join(f":{key}" for key in params)
         # Keep the PK lookup usable, then exclude collation aliases.
@@ -713,6 +758,7 @@ class OceanBaseVectorStore:
         async with self._engine().begin() as conn:
             await conn.execute(text(f"DROP TABLE IF EXISTS `{_table_ident(index)}`"))
         self._ready_tables.discard(_table_ident(index))
+        self._split_widths.pop(_table_ident(index), None)
         self.fulltext.forget(index)
         self._approx_cols = {
             key for key in self._approx_cols if not key.startswith(f"{_table_ident(index)}.")

@@ -1113,6 +1113,29 @@ async def test_llm_identity_changes_with_structured_formatter_and_effective_prov
             await client.close()
 
 
+@pytest.mark.parametrize("split_width", [None, 2])
+async def test_oceanbase_upsert_distinguishes_missing_and_null_vectors(monkeypatch, split_width):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+
+    runtime = MagicMock()
+    write = AsyncMock()
+    runtime.engine.return_value.begin.return_value.__aenter__.return_value.execute = write
+    raw = OceanBaseVectorStore(runtime=runtime)
+    monkeypatch.setattr(raw, "_ensure_table", AsyncMock())
+    monkeypatch.setattr(raw, "_split_width", AsyncMock(return_value=split_width))
+    base = {"content_vector": [1.0, 0.0]}
+    await raw.index_document("source_chunks", base, "chunk")
+    await raw.index_document("source_chunks", {**base, "heading_vector": None}, "chunk")
+    omitted, cleared = write.await_args_list
+    assert "heading_vector" not in str(omitted.args[0])
+    sql, params = cleared.args
+    assert "heading_vector" in str(sql).split("ON DUPLICATE KEY UPDATE")[1]
+    assert params["heading_vector"] is None
+    assert params["content_vector"] == omitted.args[1]["content_vector"]
+
+
 async def test_pgvector_adapter_explicitly_reads_and_decodes_named_vectors(monkeypatch):
     from types import SimpleNamespace
 

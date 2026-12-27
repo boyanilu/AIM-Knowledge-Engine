@@ -14,12 +14,12 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import bindparam, text
 
 from aimlab.sag._safe_error import safe_error_type
-from aimlab.sag.core.storage.index_schemas import VectorValue
+from aimlab.sag.core.storage.index_schemas import StorageMode, VectorValue, sql_schema_sample
 from aimlab.sag.core.storage.index_schemas import is_vector as _is_vector
 from aimlab.sag.exceptions import ConfigError, StorageModeError
 from aimlab.sag.utils import get_logger
@@ -73,7 +73,7 @@ class PgVectorStore:
     ) -> None:
         if storage_mode not in ("normal", "lite"):
             raise StorageModeError("storage_mode 必须是 normal 或 lite")
-        self._storage_mode = storage_mode
+        self._storage_mode = cast(StorageMode, storage_mode)
         self._embedding_dimensions = embedding_dimensions
         self._runtime = runtime
         self._ready_tables: set[str] = set()
@@ -209,6 +209,7 @@ class PgVectorStore:
             INDEX_SCHEMAS,
             MODE_INDEX_NAMES,
             declared_schema_document,
+            dimensions_for_index,
         )
         from aimlab.sag.exceptions import StorageError
 
@@ -225,13 +226,16 @@ class PgVectorStore:
                     for field in vector_fields
                     if _is_vector(value := document.get(field), declared=True)
                 ),
-                self._embedding_dimensions,
+                dimensions_for_index(mode, index, self._embedding_dimensions),
             )
             if dimensions is None:
+                if await self.validate_declared_table(index) is not None:
+                    return
                 raise StorageError(f"无法确定 {index} 的向量维度")
+            # Missing values in the first row must not erase declared columns.
             schema_document = {
                 **declared_schema_document(index, dimensions),
-                **document,
+                **{key: value for key, value in document.items() if value is not None},
             }
         table = _table_ident(index)
         import json
@@ -333,7 +337,7 @@ class PgVectorStore:
 
         if not rows:
             return
-        await self._ensure_table(index, rows[0][1])
+        await self._ensure_table(index, sql_schema_sample(index, rows))
         table = _table_ident(index)
         vector_fields = INDEX_SCHEMAS[index].vector_fields if index in INDEX_SCHEMAS else ()
         import json
@@ -344,7 +348,8 @@ class PgVectorStore:
                 placeholders = [":id"]
                 params: dict[str, Any] = {"id": did}
                 for field, value in doc.items():
-                    if field in ("_id", "id") or value is None:
+                    # An explicit null clears a stale embedding. Omitted fields stay untouched.
+                    if field in ("_id", "id") or (value is None and field not in vector_fields):
                         continue
                     col = _ident(field)
                     cols.append(f'"{col}"')
