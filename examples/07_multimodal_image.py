@@ -17,7 +17,7 @@ It loads the repository root ``.env`` explicitly. Configure at least::
 back to the corresponding LLM/OpenAI credentials. Process environment variables
 override values from ``.env``. Run from the repository root::
 
-    uv run --package zleap-sag python packages/sag/examples/07_multimodal_image.py
+    uv run --package aimlab-sag python packages/sag/examples/07_multimodal_image.py
 
 The configured relational and vector backends receive real data. Each run uses
 the engine's newly created data-source scope, whose IDs are printed for inspection.
@@ -29,8 +29,8 @@ import asyncio
 import logging
 from pathlib import Path
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.pipeline import (
     ChunkOptions,
     ExtractionOptions,
     SearchOptions,

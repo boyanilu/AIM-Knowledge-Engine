@@ -10,9 +10,9 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.schema import CreateTable
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
-from zleap.sag.exceptions import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
+from aimlab.sag.exceptions import (
     StorageInitializationRequiredError,
     StorageModeMismatchError,
     StorageModeUndeterminedError,
@@ -39,8 +39,8 @@ def _tables(db_path) -> set[str]:
 
 
 def test_relation_manifests_use_separate_metadata_with_same_business_tables() -> None:
-    from zleap.sag.db.base import Base
-    from zleap.sag.db.schema import mode_metadata
+    from aimlab.sag.db.base import Base
+    from aimlab.sag.db.schema import mode_metadata
 
     normal = mode_metadata("normal")
     lite = mode_metadata("lite")
@@ -53,7 +53,7 @@ def test_relation_manifests_use_separate_metadata_with_same_business_tables() ->
 
 @pytest.mark.parametrize("mode", ("normal", "lite"))
 def test_postgresql_ddl_metadata_uses_schema_unique_index_names(mode: str) -> None:
-    from zleap.sag.db.schema import _ddl_metadata, mode_metadata
+    from aimlab.sag.db.schema import _ddl_metadata, mode_metadata
 
     contract_metadata = mode_metadata(mode)  # type: ignore[arg-type]
     ddl_metadata = _ddl_metadata(mode, "postgresql")  # type: ignore[arg-type]
@@ -80,7 +80,7 @@ def test_postgresql_ddl_metadata_uses_schema_unique_index_names(mode: str) -> No
 
 
 def test_mysql_ddl_metadata_preserves_contract_index_names() -> None:
-    from zleap.sag.db.schema import _ddl_metadata, mode_metadata
+    from aimlab.sag.db.schema import _ddl_metadata, mode_metadata
 
     contract_metadata = mode_metadata("normal")
 
@@ -91,14 +91,14 @@ def test_mysql_tinyint_one_matches_boolean_contract() -> None:
     from sqlalchemy import Boolean
     from sqlalchemy.dialects.mysql import TINYINT
 
-    from zleap.sag.db.schema import _type_signature
+    from aimlab.sag.db.schema import _type_signature
 
     assert _type_signature(TINYINT(display_width=1)) == _type_signature(Boolean())
     assert _type_signature(TINYINT(display_width=2)) != _type_signature(Boolean())
 
 
 def test_boolean_server_defaults_compile_for_postgresql() -> None:
-    from zleap.sag.db.models import (
+    from aimlab.sag.db.models import (
         ChatConversation,
         SAGDataSourceManifest,
         SAGSourceManifest,
@@ -302,7 +302,7 @@ async def test_unmanaged_table_with_valid_marker_is_ignored(tmp_path) -> None:
 
 
 async def test_server_start_contract_reports_missing_without_ddl(tmp_path) -> None:
-    from zleap.sag.db.schema import prepare_relation_schema
+    from aimlab.sag.db.schema import prepare_relation_schema
 
     db_path = tmp_path / "server-simulation.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
@@ -346,7 +346,7 @@ async def test_server_start_contract_reports_missing_without_ddl(tmp_path) -> No
 async def test_lancedb_creates_only_selected_manifest_when_dimensions_known(
     tmp_path, mode: str, expected: set[str]
 ) -> None:
-    from zleap.sag.core.storage.lancedb_store import LanceDBStore
+    from aimlab.sag.core.storage.lancedb_store import LanceDBStore
 
     config = _config(mode, tmp_path, tmp_path / f"{mode}.db", dimensions=16)
     async with DataEngine(config, health_check=False):
@@ -385,7 +385,7 @@ async def test_invalid_lancedb_schema_fails_before_relation_ddl(tmp_path) -> Non
 
 
 async def test_partial_common_vector_layout_is_ambiguous_before_ddl(tmp_path) -> None:
-    from zleap.sag.core.storage.lancedb_store import LanceDBStore
+    from aimlab.sag.core.storage.lancedb_store import LanceDBStore
 
     vector_dir = tmp_path / "lancedb"
     store = LanceDBStore(str(vector_dir))
@@ -403,7 +403,7 @@ async def test_partial_common_vector_layout_is_ambiguous_before_ddl(tmp_path) ->
 
 
 async def test_lite_vector_manifest_matches_lite_relation_marker(tmp_path) -> None:
-    from zleap.sag.core.storage.lancedb_store import LanceDBStore
+    from aimlab.sag.core.storage.lancedb_store import LanceDBStore
 
     db_path = tmp_path / "lite.db"
     config = _config("lite", tmp_path, db_path)
@@ -422,7 +422,7 @@ async def test_lite_vector_manifest_matches_lite_relation_marker(tmp_path) -> No
 
 async def test_direct_vector_store_does_not_inherit_previous_engine_mode(tmp_path) -> None:
     """DataEngine 的 storage_mode 不影响后续直接构造的 Store。"""
-    from zleap.sag.core.storage.lancedb_store import LanceDBStore
+    from aimlab.sag.core.storage.lancedb_store import LanceDBStore
 
     lite_config = _config("lite", tmp_path / "lite", tmp_path / "lite.db")
     async with DataEngine(lite_config, health_check=False):
@@ -446,7 +446,7 @@ async def test_direct_vector_store_does_not_inherit_previous_engine_mode(tmp_pat
 
 
 async def test_engine_rejects_storage_mode_hot_switch(tmp_path) -> None:
-    from zleap.sag.exceptions import ConfigError
+    from aimlab.sag.exceptions import ConfigError
 
     config = _config("normal", tmp_path, tmp_path / "normal.db")
     engine = DataEngine(config, health_check=False)
@@ -456,7 +456,7 @@ async def test_engine_rejects_storage_mode_hot_switch(tmp_path) -> None:
 
 
 async def test_lite_relation_accepts_shared_entity_index(tmp_path) -> None:
-    from zleap.sag.core.storage.lancedb_store import LanceDBStore
+    from aimlab.sag.core.storage.lancedb_store import LanceDBStore
 
     config = _config("lite", tmp_path, tmp_path / "lite.db")
     async with DataEngine(config, health_check=False):
@@ -472,7 +472,7 @@ async def test_lite_relation_accepts_shared_entity_index(tmp_path) -> None:
 @pytest.mark.parametrize("provider", ("pgvector", "oceanbase"))
 async def test_sql_vector_backends_use_startup_manifest(provider: str) -> None:
     """SQL 向量后端也要在启动阶段校验/创建，不等首次写入。"""
-    from zleap.sag.core.storage.schema import VectorModeState, prepare_vector_schema
+    from aimlab.sag.core.storage.schema import VectorModeState, prepare_vector_schema
 
     class FakeStore:
         def __init__(self) -> None:
@@ -528,7 +528,7 @@ async def test_sql_vector_backends_use_startup_manifest(provider: str) -> None:
 async def test_elasticsearch_mapping_uses_existing_logical_index_names() -> None:
     from unittest.mock import AsyncMock, MagicMock
 
-    from zleap.sag.core.storage.elasticsearch import ElasticsearchClient
+    from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient
 
     client = object.__new__(ElasticsearchClient)
     client.client = MagicMock()
@@ -563,11 +563,35 @@ async def test_elasticsearch_mapping_uses_existing_logical_index_names() -> None
     assert chunk_properties["references"] == {"type": "keyword"}
 
 
+@pytest.mark.parametrize("old", ["implicit", "explicit", "search", "disabled", "missing_standard"])
+async def test_elasticsearch_rejects_incompatible_text_analysis(old: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient
+
+    client = object.__new__(ElasticsearchClient)
+    properties = client._mapping_properties("source_chunks", 16)
+    if old == "implicit":
+        properties["content"] = {"type": "text"}
+    elif old == "explicit":
+        properties["content"]["analyzer"] = "standard"
+    elif old == "search":
+        properties["content"]["search_analyzer"] = "standard"
+    elif old == "disabled":
+        properties["content"]["index"] = False
+    else:
+        del properties["content"]["fields"]["standard"]
+    client.index_exists = AsyncMock(return_value=True)
+    client.get_mapping = AsyncMock(return_value={"properties": properties})
+    with pytest.raises(StorageSchemaMismatchError, match="source_chunks.content"):
+        await client.validate_declared_index("source_chunks", 16)
+
+
 def test_elasticsearch_connection_config_applies_bounded_pool_and_keeps_credentials_out_of_url(
     monkeypatch,
 ) -> None:
-    from zleap.sag.core.storage import elasticsearch as elasticsearch_module
-    from zleap.sag.core.storage.elasticsearch import ElasticsearchClient, ESConfig
+    from aimlab.sag.core.storage import elasticsearch as elasticsearch_module
+    from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient, ESConfig
 
     captured: dict[str, object] = {}
 
@@ -598,13 +622,16 @@ def test_elasticsearch_connection_config_applies_bounded_pool_and_keeps_credenti
 async def test_elasticsearch_vector_search_uses_typed_sdk_parameters() -> None:
     from unittest.mock import AsyncMock, MagicMock
 
-    from zleap.sag.core.storage.elasticsearch import ElasticsearchClient
+    from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient
 
     client = object.__new__(ElasticsearchClient)
     client.client = MagicMock()
-    client.client.search = AsyncMock(
-        return_value={"hits": {"hits": [{"_source": {"id": "hit-1"}, "_score": 0.75}]}}
-    )
+    hits = [
+        {"_id": "hit-1", "_source": {"data_source_id": "source-1"}, "_score": 0.75},
+        {"_id": "hit-2", "_source": {"id": "stale"}, "_score": 0.5},
+        {"_source": {"id": "legacy"}, "_score": 0.25},
+    ]
+    client.client.search = AsyncMock(return_value={"hits": {"hits": hits}})
 
     assert await client.vector_search(
         "event_vectors_wide",
@@ -612,7 +639,11 @@ async def test_elasticsearch_vector_search_uses_typed_sdk_parameters() -> None:
         [0.1, 0.2],
         filter_query={"term": {"data_source_id": "source-1"}},
         routing="source-1",
-    ) == [{"id": "hit-1", "_score": 0.75}]
+    ) == [
+        {"id": "hit-1", "data_source_id": "source-1", "_score": 0.75},
+        {"id": "hit-2", "_score": 0.5},
+        {"id": "legacy", "_score": 0.25},
+    ]
     client.client.search.assert_awaited_once_with(
         index="event_vectors_wide",
         knn={
@@ -632,7 +663,7 @@ async def test_elasticsearch_vector_search_uses_typed_sdk_parameters() -> None:
 async def test_elasticsearch_vector_search_includes_vectors_when_explicitly_requested() -> None:
     from unittest.mock import AsyncMock, MagicMock
 
-    from zleap.sag.core.storage.elasticsearch import ElasticsearchClient
+    from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient
 
     client = object.__new__(ElasticsearchClient)
     client.client = MagicMock()
@@ -653,7 +684,7 @@ async def test_elasticsearch_vector_search_includes_vectors_when_explicitly_requ
 async def test_elasticsearch_vector_search_caps_num_candidates() -> None:
     from unittest.mock import AsyncMock, MagicMock
 
-    from zleap.sag.core.storage.elasticsearch import ElasticsearchClient
+    from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient
 
     client = object.__new__(ElasticsearchClient)
     client.client = MagicMock()
@@ -675,8 +706,8 @@ async def test_elasticsearch_adapter_methods_unwrap_and_validate_sdk_responses()
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
-    from zleap.sag.core.storage.elasticsearch import ElasticsearchClient
-    from zleap.sag.exceptions import StorageError
+    from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient
+    from aimlab.sag.exceptions import StorageError
 
     client = object.__new__(ElasticsearchClient)
     client.client = MagicMock()
@@ -695,7 +726,7 @@ async def test_elasticsearch_adapter_methods_unwrap_and_validate_sdk_responses()
 
 
 def test_vector_mappings_match_declared_index_schema_contract() -> None:
-    from zleap.sag.core.storage.elasticsearch import ElasticsearchClient
+    from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient
 
     dense = {
         "type": "dense_vector",
@@ -703,7 +734,12 @@ def test_vector_mappings_match_declared_index_schema_contract() -> None:
         "index": True,
         "similarity": "cosine",
     }
-    text_keyword = {"type": "text", "fields": {"keyword": {"type": "keyword"}}}
+    text = {
+        "type": "text",
+        "analyzer": "cjk",
+        "fields": {"standard": {"type": "text", "analyzer": "standard"}},
+    }
+    text_keyword = {**text, "fields": {**text["fields"], "keyword": {"type": "keyword"}}}
     expected = {
         "entity_vectors": {
             "entity_id": {"type": "keyword"},
@@ -712,7 +748,7 @@ def test_vector_mappings_match_declared_index_schema_contract() -> None:
             "type": {"type": "keyword"},
             "name": text_keyword,
             "normalized_name": text_keyword,
-            "description": {"type": "text"},
+            "description": text,
             "vector": dense,
             "created_time": {"type": "date"},
         },
@@ -734,8 +770,8 @@ def test_vector_mappings_match_declared_index_schema_contract() -> None:
             "reference": {"type": "object", "enabled": False},
             "extra_data": {"type": "object", "enabled": False},
             "title": text_keyword,
-            "summary": {"type": "text"},
-            "content": {"type": "text"},
+            "summary": text,
+            "content": text,
             "title_vector": dense,
             "content_vector": dense,
             "category": {"type": "keyword"},
@@ -770,7 +806,7 @@ def test_vector_mappings_match_declared_index_schema_contract() -> None:
             "generation_id": {"type": "keyword"},
             "rank": {"type": "integer"},
             "heading": text_keyword,
-            "content": {"type": "text"},
+            "content": text,
             "heading_vector": dense,
             "content_vector": dense,
             "chunk_type": {"type": "keyword"},
@@ -787,16 +823,16 @@ def test_vector_mappings_match_declared_index_schema_contract() -> None:
 
 
 def test_sql_vector_table_names_are_not_rewritten_by_mode() -> None:
-    from zleap.sag.core.storage.oceanbase_store import _table_ident as oceanbase_table
-    from zleap.sag.core.storage.pgvector_store import _table_ident as pgvector_table
+    from aimlab.sag.core.storage.oceanbase_store import _table_ident as oceanbase_table
+    from aimlab.sag.core.storage.pgvector_store import _table_ident as pgvector_table
 
     assert pgvector_table("entity_vectors") == "entity_vectors"
     assert oceanbase_table("event_vectors_wide") == "event_vectors_wide"
 
 
 def test_boolean_sequences_are_not_misclassified_as_vectors() -> None:
-    from zleap.sag.core.storage.lancedb_store import _is_vector as is_lancedb_vector
-    from zleap.sag.core.storage.pgvector_store import _is_vector as is_pgvector_vector
+    from aimlab.sag.core.storage.lancedb_store import _is_vector as is_lancedb_vector
+    from aimlab.sag.core.storage.pgvector_store import _is_vector as is_pgvector_vector
 
     booleans = [True] * 16
     assert is_lancedb_vector(booleans) is False
@@ -805,8 +841,16 @@ def test_boolean_sequences_are_not_misclassified_as_vectors() -> None:
     assert is_pgvector_vector([0.0] * 16) is True
 
 
+def test_short_pgvector_embeddings_require_a_declared_vector_field() -> None:
+    from aimlab.sag.core.storage.pgvector_store import _col_type
+
+    assert _col_type([0.25] * 8, declared=True) == "vector(8)"
+    assert _col_type([0.25] * 8) == "jsonb"
+    assert _col_type([True], declared=True) == "jsonb"
+
+
 async def test_vector_concurrent_create_is_rescanned_and_validated() -> None:
-    from zleap.sag.core.storage.schema import prepare_vector_schema
+    from aimlab.sag.core.storage.schema import prepare_vector_schema
 
     class RacingStore:
         def __init__(self) -> None:
@@ -850,7 +894,7 @@ async def test_vector_concurrent_create_is_rescanned_and_validated() -> None:
 
 
 async def test_vector_create_does_not_swallow_unrelated_error() -> None:
-    from zleap.sag.core.storage.schema import prepare_vector_schema
+    from aimlab.sag.core.storage.schema import prepare_vector_schema
 
     class BrokenStore:
         async def schema_table_names(self) -> frozenset[str]:
@@ -878,3 +922,35 @@ async def test_vector_create_does_not_swallow_unrelated_error() -> None:
             dimensions=16,
             create_missing=True,
         )
+
+
+def test_oceanbase_reflects_ordered_keys_without_trusting_ddl_fragments() -> None:
+    from unittest.mock import Mock
+
+    from aimlab.sag.db.schema import _fk_signature, _oceanbase_keys
+
+    connection = Mock()
+    connection.execute.side_effect = [
+        [
+            ("article", "unique", 0, "data_source_id"),
+            ("article", "unique", 0, "document_id"),
+            ("section", "unique", 1, "article_id"),
+        ],
+        [
+            ("article", "fk", "data_source_id", "source", "id", "RESTRICT", "CASCADE"),
+            ("article", "fk", "tenant", "source", "tenant", "RESTRICT", "CASCADE"),
+        ],
+    ]
+    indexes, foreign = _oceanbase_keys(connection, frozenset({"article", "section"}))
+    assert indexes["article"] == [
+        {"name": "unique", "unique": True, "column_names": ["data_source_id", "document_id"]}
+    ]
+    assert indexes["section"][0]["unique"] is False
+    assert not foreign["section"]
+    assert _fk_signature(foreign["article"][0]) == (
+        ("data_source_id", "tenant"),
+        "source",
+        ("id", "tenant"),
+        "RESTRICT",
+        "CASCADE",
+    )

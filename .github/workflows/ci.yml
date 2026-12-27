@@ -2,18 +2,46 @@ name: CI
 
 on:
   push:
+    branches: [main, dev]
   pull_request:
+    # A PR can be retargeted without changing its commits.
+    types: [opened, reopened, synchronize, edited]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  routing:
+    name: PR routing
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Check the target branch and release source
+        shell: bash
+        env:
+          HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+        run: |
+          if [[ "$GITHUB_BASE_REF" == "dev" ]]; then
+            exit 0
+          fi
+          if [[ "$GITHUB_BASE_REF" == "main" && "$GITHUB_HEAD_REF" == "dev" &&
+                -n "$HEAD_REPOSITORY_ID" && "$HEAD_REPOSITORY_ID" == "$GITHUB_REPOSITORY_ID" ]]; then
+            exit 0
+          fi
+          echo "::error::Open changes against dev. Only this repository's dev branch can target main."
+          exit 1
+
   test:
+    needs: routing
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.routing.result == 'success') }}
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -29,6 +57,11 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONUNBUFFERED: "1"
       PYTHON_DOTENV_DISABLED: "1"
+      # Retry transient downloads in the package clients, never the tests.
+      PIP_RETRIES: "6"
+      PIP_TIMEOUT: "60"
+      UV_HTTP_RETRIES: "5"
+      UV_HTTP_TIMEOUT: "60"
       SAG_UPSTREAM_WHEEL: build/upstream/zleap_sag-0.15.0-py3-none-any.whl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,7 +79,7 @@ jobs:
           if [[ "${{ matrix.python }}" == "3.11" ]]; then
             export UV_CONSTRAINT=tests/aim-constraints.txt
           fi
-          wheels=(dist/*.whl)
+          wheels=(dist/aimlab_sag-*.whl)
           uv pip install "${wheels[0]}[dev]"
           uv pip check
           uv run --no-sync python -I scripts/check_install.py
@@ -63,15 +96,25 @@ jobs:
       - name: Start disposable PostgreSQL and pgvector for recovery and upgrade tests
         if: runner.os == 'Linux' && matrix.python == '3.12'
         run: |
-          docker run -d --name sag-isolation -p 127.0.0.1:5432:5432 \
+          image=pgvector/pgvector:pg16
+          for attempt in 1 2 3; do
+            if docker pull "$image"; then break; fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            echo "::warning::Failed to pull $image on attempt $attempt, retrying"
+            sleep "$((attempt * 5))"
+          done
+          docker run -d --name sag-isolation -p 127.0.0.1::5432 \
             -e POSTGRES_USER=sag_isolation -e POSTGRES_PASSWORD=local-test-only \
-            pgvector/pgvector:pg16
+            "$image"
+          endpoint="$(docker port sag-isolation 5432/tcp)"
+          [[ "$endpoint" =~ ^127\.0\.0\.1:([0-9]+)$ ]]
+          port="${BASH_REMATCH[1]}"
           for attempt in {1..60}; do
             if docker exec sag-isolation pg_isready -h 127.0.0.1 -U sag_isolation; then
               docker exec sag-isolation createdb -U sag_isolation sag_upgrade
               docker exec sag-isolation psql -U sag_isolation -d sag_upgrade -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector'
-              echo "SAG_ISOLATION_TEST_PG_PORT=5432" >> "$GITHUB_ENV"
-              echo "SAG_UPGRADE_PG_PORT=5432" >> "$GITHUB_ENV"
+              echo "SAG_ISOLATION_TEST_PG_PORT=$port" >> "$GITHUB_ENV"
+              echo "SAG_UPGRADE_PG_PORT=$port" >> "$GITHUB_ENV"
               exit 0
             fi
             sleep 1

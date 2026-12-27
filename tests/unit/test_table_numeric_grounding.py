@@ -3,8 +3,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import cast
 
-from zleap.sag.db import SourceEvent
-from zleap.sag.modules.extract.grounding import retain_numerically_grounded_events
+from aimlab.sag.db import SourceEvent
+from aimlab.sag.modules.extract.grounding import retain_numerically_grounded_events
 
 
 def _event(*, content: str, entity_description: str = "") -> SourceEvent:

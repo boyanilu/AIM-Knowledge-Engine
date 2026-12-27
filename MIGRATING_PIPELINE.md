@@ -13,7 +13,7 @@ result = await engine.search("question", strategy="multi", top_k=5)
 Now:
 
 ```python
-from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
 chunk_ref = await engine.ingest("doc.md")
 event_ref = await engine.extract(chunk_ref)
@@ -58,7 +58,7 @@ Search strategy names and the untyped parameter bag are replaced:
 `strategy_options` are removed in favor of typed fields:
 
 ```python
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     GraphSearchOptions,
     SearchOptions,
     SearchOutputOptions,
@@ -89,7 +89,7 @@ through the engine-local registry; profiles never fall through to an old generic
 single `sag_extract` strategy and typed fields:
 
 ```python
-from zleap.sag.pipeline import ExtractionLimits, ExtractionOptions
+from aimlab.sag.pipeline import ExtractionLimits, ExtractionOptions
 
 options = ExtractionOptions(
     strategy="sag_extract",
@@ -127,7 +127,7 @@ remain unchanged.
 Article summaries are optional:
 
 ```bash
-pip install "zleap-sag[summary]"
+pip install ".[summary]"
 ```
 
 `enable_article_summary=True` lazily uses Sumy for text/article sources and caches by

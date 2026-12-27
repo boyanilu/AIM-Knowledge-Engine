@@ -1,6 +1,6 @@
 # HTTP 与 HTTPS 图片混排
 
-这份语料用来验证 `zleap-sag` 在同一份 Markdown 中同时处理 HTTP 图片和 HTTPS 图片。
+这份语料用来验证 `aimlab-sag` 在同一份 Markdown 中同时处理 HTTP 图片和 HTTPS 图片。
 
 ## 渠道概览
 

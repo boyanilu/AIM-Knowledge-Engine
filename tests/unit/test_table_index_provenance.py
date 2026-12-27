@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from zleap.sag._pipeline_adapters import BuiltinIndexAdapter
-from zleap.sag.db import ArticleSection, SourceChunk
-from zleap.sag.pipeline import (
+from aimlab.sag._pipeline_adapters import BuiltinIndexAdapter
+from aimlab.sag.db import ArticleSection, SourceChunk
+from aimlab.sag.pipeline import (
     ChunkItem,
     ChunkOptions,
     ChunkSet,

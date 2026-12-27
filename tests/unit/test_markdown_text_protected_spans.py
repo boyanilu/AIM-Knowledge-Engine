@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from zleap.sag.modules.load.chunking import BlockType, MarkdownTextChunker, StructuredBlock
+from aimlab.sag.modules.load.chunking import BlockType, MarkdownTextChunker, StructuredBlock
 
 
 async def _contents(raw: str, section_max_tokens: int) -> list[str]:

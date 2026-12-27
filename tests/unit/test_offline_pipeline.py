@@ -14,25 +14,25 @@ from datetime import UTC, datetime
 
 import pytest
 
-import zleap.sag._operation_store as operation_store_module
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.db import SAGDataSourceManifest
-from zleap.sag.exceptions import (
+import aimlab.sag._operation_store as operation_store_module
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.db import SAGDataSourceManifest
+from aimlab.sag.exceptions import (
     CursorExpiredError,
     CursorInvalidError,
     OperationConflictError,
     StaleFenceError,
     StorageError,
 )
-from zleap.sag.observability import EngineEvent, OperationEvent, SearchEvent
-from zleap.sag.operations import (
+from aimlab.sag.observability import EngineEvent, OperationEvent, SearchEvent
+from aimlab.sag.operations import (
     DeleteDataSourceRequest,
     DeleteSourceRequest,
     OperationContext,
     ProcessSourceRequest,
 )
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     ArticleSource,
     ChunkOptions,
     ChunkSetRef,
@@ -64,7 +64,7 @@ from zleap.sag.pipeline import (
     StageName,
     StalePipelineReferenceError,
 )
-from zleap.sag.queries import SearchPageRequest
+from aimlab.sag.queries import SearchPageRequest
 
 _DIM = 32
 
@@ -142,7 +142,7 @@ async def test_isolated_pipeline_cannot_commit_after_delete_admission(
     """Invalidate after preparation, while the original relation rows still exist."""
     from sqlalchemy import select
 
-    from zleap.sag.db import SourceChunk, SourceEvent
+    from aimlab.sag.db import SourceChunk, SourceEvent
 
     data_source_id = "11111111-1111-1111-1111-111111111111"
     source_id = "22222222-2222-2222-2222-222222222222"
@@ -206,9 +206,9 @@ async def test_isolated_pipeline_cannot_commit_after_delete_admission(
 async def test_adopted_range_rejects_legacy_stage_writes(stub_ai, tmp_path, entry):
     from sqlalchemy import select
 
-    from zleap.sag.db import SourceChunk, SourceEvent
-    from zleap.sag.pipeline import ExtractionError
-    from zleap.sag.pipeline import IndexError as PipelineIndexError
+    from aimlab.sag.db import SourceChunk, SourceEvent
+    from aimlab.sag.pipeline import ExtractionError
+    from aimlab.sag.pipeline import IndexError as PipelineIndexError
 
     data_source_id = "11111111-1111-1111-1111-111111111111"
     source = ArticleSource(
@@ -252,7 +252,7 @@ async def test_adopted_range_rejects_legacy_stage_writes(stub_ai, tmp_path, entr
 async def test_isolated_public_delete_preserves_other_input(stub_ai, tmp_path):
     from sqlalchemy import select
 
-    from zleap.sag.db import EventEntity, SourceEvent
+    from aimlab.sag.db import EventEntity, SourceEvent
 
     data_source_id = "11111111-1111-1111-1111-111111111111"
 
@@ -329,11 +329,11 @@ def stub_ai(monkeypatch):
         return _CANNED_EXTRACTION
 
     monkeypatch.setattr(
-        "zleap.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get",
+        "aimlab.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get",
         _get_adapter_embedding,
         raising=True,
     )
-    from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+    from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
 
     monkeypatch.setattr(BaseLLMClient, "chat_with_schema", _chat_with_schema, raising=True)
     monkeypatch.setattr(LLMRetryClient, "chat_with_schema", _chat_with_schema, raising=True)
@@ -361,11 +361,11 @@ def _sample_file(tmp_path) -> str:
 
 
 async def test_durable_process_source_replays_exact_terminal_result(
-    stub_ai, monkeypatch, tmp_path
+    stub_ai, monkeypatch, tmp_path, committed_receipt
 ) -> None:
     from sqlalchemy import select
 
-    from zleap.sag.db import (
+    from aimlab.sag.db import (
         SAGDataSourceManifest,
         SAGSourceManifest,
         SourceChunk,
@@ -407,6 +407,7 @@ async def test_durable_process_source_replays_exact_terminal_result(
         ),
     ) as engine:
         first = await engine.process_source(request, observer=stage_events.append)
+        committed = await committed_receipt(engine, first)
         replay = await engine.process_source(request)
         status = await engine.get_operation_status(request.context.operation_id)
 
@@ -419,8 +420,8 @@ async def test_durable_process_source_replays_exact_terminal_result(
         assert first.result is not None
         assert first.result["chunk_ref"]["chunk_ids"]
         assert first.result["event_ref"]["event_ids"]
-        assert replay == first
-        assert status == first
+        assert replay == committed
+        assert status == committed
         assert first.attempts == 1
         assert [event.kind for event in operation_events] == [
             "started",
@@ -581,6 +582,7 @@ async def test_durable_process_source_replays_exact_terminal_result(
 async def test_operation_status_and_store_mutations_are_namespace_scoped(
     stub_ai,
     tmp_path,
+    committed_receipt,
 ) -> None:
     namespace_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     namespace_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -611,6 +613,7 @@ async def test_operation_status_and_store_mutations_are_namespace_scoped(
     async with DataEngine(config, data_source_id=namespace_b) as engine_b:
         completed = await engine_b.process_source(request)
         assert completed.status == "succeeded"
+        committed = await committed_receipt(engine_b, completed)
 
     async with DataEngine(config, data_source_id=namespace_a) as engine_a:
         assert await engine_a.get_operation_status(operation_id) is None
@@ -624,7 +627,7 @@ async def test_operation_status_and_store_mutations_are_namespace_scoped(
             )
 
     async with DataEngine(config, data_source_id=namespace_b) as engine_b:
-        assert await engine_b.get_operation_status(operation_id) == completed
+        assert await engine_b.get_operation_status(operation_id) == committed
 
 
 async def test_durable_process_retry_reuses_prepared_llm_output(
@@ -707,7 +710,7 @@ _CANCEL_WINDOWS = (
 
 
 async def test_process_cancel_between_side_effect_and_checkpoint_recovers_exactly(
-    stub_ai, monkeypatch, tmp_path
+    stub_ai, monkeypatch, tmp_path, committed_receipt
 ) -> None:
     """硬超时取消落在「副作用已生效、检查点未提交」窗口后仍能精确恢复。
 
@@ -723,7 +726,7 @@ async def test_process_cancel_between_side_effect_and_checkpoint_recovers_exactl
     """
     from sqlalchemy import select
 
-    from zleap.sag.db import SAGSourceManifest, SourceChunk, SourceEvent
+    from aimlab.sag.db import SAGSourceManifest, SourceChunk, SourceEvent
 
     for index, (
         cancelled_target,
@@ -842,8 +845,9 @@ async def test_process_cancel_between_side_effect_and_checkpoint_recovers_exactl
             assert recovered.result["chunk_ref"]["chunk_ids"]
             assert recovered.result["event_ref"]["event_ids"]
 
+            committed = await committed_receipt(engine, recovered)
             replay = await engine.process_source(request)
-            assert replay == recovered
+            assert replay == committed
 
             assert parses == expected_parses, (
                 f"target={cancelled_target} 解析执行 {parses} 次，"
@@ -901,7 +905,7 @@ async def test_terminal_failed_generation_cleanup_survives_cleanup_outage(
 ) -> None:
     from sqlalchemy import func, select
 
-    from zleap.sag.db import SAGOperation, SourceChunk
+    from aimlab.sag.db import SAGOperation, SourceChunk
 
     data_source_id = "77777777-7777-7777-7777-777777777777"
     source_id = "88888888-8888-8888-8888-888888888888"
@@ -1056,7 +1060,7 @@ async def test_search_rejects_out_of_scope_backend_hits_before_return_or_snapsho
 ) -> None:
     from sqlalchemy import func, select
 
-    from zleap.sag.db import SAGSearchSession
+    from aimlab.sag.db import SAGSearchSession
 
     namespace = "11111111-2222-3333-4444-555555555555"
     request = SearchRequest(
@@ -1368,6 +1372,7 @@ async def test_durable_source_and_namespace_delete_are_replayable(
     stub_ai,
     monkeypatch,
     tmp_path,
+    committed_receipt,
 ) -> None:
     monkeypatch.setattr(operation_store_module, "_DELETE_BATCH_SIZE", 1)
     data_source_id = "55555555-5555-5555-5555-555555555555"
@@ -1405,12 +1410,13 @@ async def test_durable_source_and_namespace_delete_are_replayable(
             source_id=source_id,
         )
         deleted = await engine.delete_source(source_delete)
+        committed = await committed_receipt(engine, deleted)
         replay = await engine.delete_source(source_delete)
         assert deleted.status == "succeeded"
         assert deleted.result is not None
         assert deleted.result["existed"] is True
         assert deleted.result["deleted_chunks"] == indexed.chunk_count
-        assert replay == deleted
+        assert replay == committed
         assert await engine.read_chunk(source_id, indexed.chunk_ids[0]) is None
 
         namespace_delete = DeleteDataSourceRequest(
@@ -1429,7 +1435,8 @@ async def test_durable_source_and_namespace_delete_are_replayable(
         assert namespace_result.status == "succeeded"
         assert namespace_result.result is not None
         assert namespace_result.result["target"] == "data_source"
-        assert await engine.delete_data_source(namespace_delete) == namespace_result
+        committed = await committed_receipt(engine, namespace_result)
+        assert await engine.delete_data_source(namespace_delete) == committed
         with pytest.raises(StaleFenceError):
             await engine.delete_source(source_delete)
 
@@ -1450,8 +1457,8 @@ async def test_batched_delete_retries_after_vector_failure_without_losing_relati
     monkeypatch,
     tmp_path,
 ) -> None:
-    from zleap.sag.core.adapters import BulkResult, FailedItem
-    from zleap.sag.db import SAGOperation
+    from aimlab.sag.core.adapters import BulkResult, FailedItem
+    from aimlab.sag.db import SAGOperation
 
     monkeypatch.setattr(operation_store_module, "_DELETE_BATCH_SIZE", 1)
     data_source_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
@@ -1584,7 +1591,7 @@ async def test_vector_search_applies_chunk_source_type_and_time_scope_before_rec
 ) -> None:
     from sqlalchemy import update
 
-    from zleap.sag.db import SourceEvent
+    from aimlab.sag.db import SourceEvent
 
     async with DataEngine(_config(tmp_path)) as engine:
         ing = await engine.ingest(_sample_file(tmp_path))
@@ -1682,7 +1689,7 @@ async def test_lite_unknown_dimensions_are_inferred_for_event_vectors(stub_ai, t
         return LiteEmbeddingClient()
 
     stub_ai.setattr(
-        "zleap.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get",
+        "aimlab.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get",
         get_lite_embedding,
         raising=True,
     )
@@ -1735,7 +1742,7 @@ def _install_tracking_embedding(stub_ai, embedding: _TrackingEmbeddingClient) ->
         return embedding
 
     stub_ai.setattr(
-        "zleap.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get",
+        "aimlab.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get",
         get_tracking_embedding,
         raising=True,
     )
@@ -1749,7 +1756,7 @@ async def test_index_embedding_batches_run_concurrently_capped_by_governor(
     批间并发是单文档吞吐的关键；上限必须来自 governor 配置，否则批任务会在
     governor 信号量上排队，超过 acquire 超时后被误判为资源耗尽。
     """
-    from zleap.sag.config import RuntimeLimits
+    from aimlab.sag.config import RuntimeLimits
 
     embedding = _TrackingEmbeddingClient(hold_seconds=0.02)
     _install_tracking_embedding(stub_ai, embedding)
@@ -1781,7 +1788,7 @@ async def test_index_embedding_batches_stay_sequential_when_concurrency_is_one(
     stub_ai, tmp_path
 ) -> None:
     """embedding_concurrency=1 时保持严格串行——需要温和请求节奏的部署以配置还原旧行为。"""
-    from zleap.sag.config import RuntimeLimits
+    from aimlab.sag.config import RuntimeLimits
 
     embedding = _TrackingEmbeddingClient()
     _install_tracking_embedding(stub_ai, embedding)
@@ -1817,7 +1824,7 @@ async def test_offline_full_pipeline_ingest_extract_search(stub_ai, tmp_path) ->
         # 实体图已 populate:默认实体类型已播种,in-set 实体(organization/person)被保留
         from sqlalchemy import func, select
 
-        from zleap.sag.db.models import Entity, EntityType
+        from aimlab.sag.db.models import Entity, EntityType
 
         async with engine._session_factory() as s:
             entity_count = (await s.execute(select(func.count()).select_from(Entity))).scalar()
@@ -1923,8 +1930,8 @@ async def test_chunk_retry_exhaustion_keeps_previous_source_snapshot(
 ) -> None:
     from sqlalchemy import select
 
-    from zleap.sag.core.ai.base import BaseLLMClient
-    from zleap.sag.db.models import SourceEvent
+    from aimlab.sag.core.ai.base import BaseLLMClient
+    from aimlab.sag.db.models import SourceEvent
 
     document = (
         "# Atomic batch\n\n"
@@ -2045,7 +2052,7 @@ async def test_index_sequential_retry_reuses_relations_and_replace_is_explicit(
         changed = await engine.chunk(
             await engine.parse(FileSource(path=str(changed_path), descriptor=descriptor))
         )
-        from zleap.sag.pipeline import StalePipelineReferenceError
+        from aimlab.sag.pipeline import StalePipelineReferenceError
 
         with pytest.raises(StalePipelineReferenceError):
             await engine.index(changed, descriptor)
@@ -2064,7 +2071,7 @@ async def test_index_sequential_retry_reuses_relations_and_replace_is_explicit(
 
         from sqlalchemy import select
 
-        from zleap.sag.db import SourceEvent
+        from aimlab.sag.db import SourceEvent
 
         async with engine._session_factory() as session:
             statuses = list(
@@ -2082,8 +2089,8 @@ async def test_index_sequential_retry_reuses_relations_and_replace_is_explicit(
 async def test_index_rejects_reusing_a_source_id_in_another_data_source(stub_ai, tmp_path) -> None:
     from uuid import uuid4
 
-    from zleap.sag.db import DataSource
-    from zleap.sag.pipeline import StageInputError
+    from aimlab.sag.db import DataSource
+    from aimlab.sag.pipeline import StageInputError
 
     doc = _sample_file(tmp_path)
     async with DataEngine(_config(tmp_path)) as engine:
@@ -2127,9 +2134,9 @@ async def test_index_vector_failure_restores_relations_and_vectors(
 ) -> None:
     from sqlalchemy import select
 
-    from zleap.sag.core.adapters import BulkResult, FailedItem
-    from zleap.sag.db import SourceChunk, SourceEvent
-    from zleap.sag.pipeline import IndexError as PipelineIndexError
+    from aimlab.sag.core.adapters import BulkResult, FailedItem
+    from aimlab.sag.db import SourceChunk, SourceEvent
+    from aimlab.sag.pipeline import IndexError as PipelineIndexError
 
     doc = _sample_file(tmp_path)
     async with DataEngine(_config(tmp_path)) as engine:
@@ -2220,10 +2227,10 @@ async def test_extract_vector_failure_is_explicit_and_restores_old_state(
 ) -> None:
     from sqlalchemy import func, select
 
-    from zleap.sag.core.adapters import BulkResult, FailedItem
-    from zleap.sag.core.ai.base import BaseLLMClient
-    from zleap.sag.db import Article, ArticleParseStatus, Entity, EventEntity, SourceEvent
-    from zleap.sag.pipeline import ExtractionError
+    from aimlab.sag.core.adapters import BulkResult, FailedItem
+    from aimlab.sag.core.ai.base import BaseLLMClient
+    from aimlab.sag.db import Article, ArticleParseStatus, Entity, EventEntity, SourceEvent
+    from aimlab.sag.pipeline import ExtractionError
 
     async with DataEngine(_config(tmp_path)) as engine:
         initial = await engine.ingest(_sample_file(tmp_path))
@@ -2407,9 +2414,9 @@ async def test_drop_event_commits_survivors_and_links_with_real_schema_parser(
 
     from sqlalchemy import select
 
-    from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-    from zleap.sag.core.ai.models import LLMResponse
-    from zleap.sag.db.models import SourceChunk, SourceEvent
+    from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+    from aimlab.sag.core.ai.models import LLMResponse
+    from aimlab.sag.db.models import SourceChunk, SourceEvent
 
     class Client(BaseLLMClient):
         def __init__(self):
@@ -2465,9 +2472,9 @@ async def test_drop_event_commits_survivors_and_links_with_real_schema_parser(
     async def get_embedding(self):
         return _FakeEmbeddingClient()
 
-    monkeypatch.setattr("zleap.sag.core.adapters.defaults.OpenAILLMAdapter._get", get_llm)
+    monkeypatch.setattr("aimlab.sag.core.adapters.defaults.OpenAILLMAdapter._get", get_llm)
     monkeypatch.setattr(
-        "zleap.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get", get_embedding
+        "aimlab.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get", get_embedding
     )
     async with DataEngine(_config(tmp_path)) as engine:
         chunks = await engine.ingest(_sample_file(tmp_path), max_tokens=32)
@@ -2557,10 +2564,10 @@ async def test_chunk_checkpoint_reuses_success_and_empty_after_restart(
 ):
     from sqlalchemy import select
 
-    from zleap.sag.db import SourceEvent
-    from zleap.sag.exceptions import LLMTimeoutError
-    from zleap.sag.modules.extract.extractor import ChunkExtractionSuccess
-    from zleap.sag.modules.extract.processor import ExtractionGenerationStats
+    from aimlab.sag.db import SourceEvent
+    from aimlab.sag.exceptions import LLMTimeoutError
+    from aimlab.sag.modules.extract.extractor import ChunkExtractionSuccess
+    from aimlab.sag.modules.extract.processor import ExtractionGenerationStats
 
     request = _chunk_resume_request(parent=parent)
     calls = {}
@@ -2664,7 +2671,7 @@ async def test_chunk_checkpoint_reuses_success_and_empty_after_restart(
 async def test_chunk_checkpoint_pause_flushes_and_resumes_immediately(
     stub_ai, monkeypatch, tmp_path
 ):
-    from zleap.sag.pipeline import CancellationToken
+    from aimlab.sag.pipeline import CancellationToken
 
     request = _chunk_resume_request()
     token = CancellationToken()
@@ -2704,7 +2711,7 @@ async def test_chunk_checkpoint_pause_flushes_and_resumes_immediately(
 
 @pytest.mark.parametrize("change", ["model", "chunk", "entities"])
 async def test_chunk_checkpoint_rejects_changed_inputs(stub_ai, monkeypatch, tmp_path, change):
-    from zleap.sag.pipeline import CancellationToken
+    from aimlab.sag.pipeline import CancellationToken
 
     request = _chunk_resume_request()
     token = CancellationToken()
@@ -2728,7 +2735,7 @@ async def test_chunk_checkpoint_rejects_changed_inputs(stub_ai, monkeypatch, tmp
         if change != "model":
             from sqlalchemy import update
 
-            from zleap.sag.db import EntityType, SourceChunk
+            from aimlab.sag.db import EntityType, SourceChunk
 
             async with engine._session_factory() as session:
                 if change == "chunk":
@@ -2752,7 +2759,7 @@ async def test_chunk_checkpoint_rejects_changed_inputs(stub_ai, monkeypatch, tmp
 async def test_chunk_checkpoint_write_failure_never_commits(stub_ai, monkeypatch, tmp_path):
     from sqlalchemy import select
 
-    from zleap.sag.db import SourceEvent
+    from aimlab.sag.db import SourceEvent
 
     request = _chunk_resume_request()
     async with DataEngine(_config(tmp_path), data_source_id="resume-ds") as engine:
@@ -2798,14 +2805,14 @@ async def test_chunk_checkpoint_write_failure_never_commits(stub_ai, monkeypatch
 async def test_chunk_checkpoint_accumulates_reported_usage_without_recounting_cache(
     monkeypatch, tmp_path
 ):
-    from zleap.sag.core.ai.base import LLMRetryClient
-    from zleap.sag.core.ai.models import LLMResponse, LLMUsage
-    from zleap.sag.exceptions import LLMTimeoutError
+    from aimlab.sag.core.ai.base import LLMRetryClient
+    from aimlab.sag.core.ai.models import LLMResponse, LLMUsage
+    from aimlab.sag.exceptions import LLMTimeoutError
 
     async def embedding(self):
         return _FakeEmbeddingClient()
 
-    monkeypatch.setattr("zleap.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get", embedding)
+    monkeypatch.setattr("aimlab.sag.core.adapters.defaults.OpenAIEmbeddingAdapter._get", embedding)
     calls = 0
     timeout_once = True
 
@@ -2859,7 +2866,7 @@ async def test_chunk_checkpoint_accumulates_reported_usage_without_recounting_ca
 async def test_chunk_checkpoint_terminal_failure_keeps_summary_but_does_not_retry(
     stub_ai, monkeypatch, tmp_path
 ):
-    from zleap.sag.exceptions import LLMConfigurationError
+    from aimlab.sag.exceptions import LLMConfigurationError
 
     request = _chunk_resume_request()
     calls = 0

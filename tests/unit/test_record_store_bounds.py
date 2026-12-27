@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from zleap.sag._record_store import KnowledgeRecordStore
-from zleap.sag.exceptions import InvalidInputError
+from aimlab.sag._record_store import KnowledgeRecordStore
+from aimlab.sag.exceptions import InvalidInputError
 
 
 def _store() -> KnowledgeRecordStore:

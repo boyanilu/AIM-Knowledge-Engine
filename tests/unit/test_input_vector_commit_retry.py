@@ -8,15 +8,15 @@ import pytest
 from openai.types import CreateEmbeddingResponse
 from sqlalchemy import select
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.core.adapters.models import Filter, VectorQuery
-from zleap.sag.core.ai.base import BaseLLMClient, LLMRetryClient
-from zleap.sag.core.ai.embedding import EmbeddingClient
-from zleap.sag.db import Entity, EventEntity, SourceEvent
-from zleap.sag.exceptions import StorageError
-from zleap.sag.operations import OperationContext, ProcessSourceRequest
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.core.adapters.models import Filter, VectorQuery
+from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
+from aimlab.sag.core.ai.embedding import EmbeddingClient
+from aimlab.sag.db import Entity, EventEntity, SourceEvent
+from aimlab.sag.exceptions import AIAuthError, AITransientError, StorageError
+from aimlab.sag.operations import OperationContext, ProcessSourceRequest
+from aimlab.sag.pipeline import (
     ExtractionExecutionOptions,
     ExtractionOptions,
     IndexOptions,
@@ -84,7 +84,7 @@ def _config(tmp_path):
     )
 
 
-def _request(data_source_id, *, isolated=True, vector_batch_size=50):
+def _request(data_source_id, *, isolated=True, vector_batch_size=50, embedding_batch_size=10):
     operation_id = str(uuid4())
     return ProcessSourceRequest(
         context=OperationContext(
@@ -109,7 +109,9 @@ def _request(data_source_id, *, isolated=True, vector_batch_size=50):
             contract="minimal",
             enable_article_summary=False,
             enable_parent_summary=False,
-            execution=ExtractionExecutionOptions(vector_batch_size=vector_batch_size),
+            execution=ExtractionExecutionOptions(
+                vector_batch_size=vector_batch_size, embedding_batch_size=embedding_batch_size
+            ),
         ),
     )
 
@@ -162,7 +164,7 @@ def _inject_partial_failure(
 
 @pytest.mark.parametrize("repository_name", ["events", "event_entities"])
 async def test_prepared_retry_preserves_shared_entities_and_stable_results(
-    tmp_path, monkeypatch, models, repository_name
+    tmp_path, monkeypatch, models, committed_receipt, repository_name
 ):
     data_source_id = str(uuid4())
     a, b = _request(data_source_id), _request(data_source_id)
@@ -186,6 +188,7 @@ async def test_prepared_retry_preserves_shared_entities_and_stable_results(
         calls_before_resume = len(models)
         resumed = await engine.process_source(a)
         assert resumed.status == "succeeded", resumed.failure_message
+        committed = await committed_receipt(engine, resumed)
         assert len(models) == calls_before_resume
         assert await _relations(engine, a) == (first_events, first_associations)
         assert await _relations(engine, b) == b_relations
@@ -193,7 +196,7 @@ async def test_prepared_retry_preserves_shared_entities_and_stable_results(
         assert published_a.status == "ready" and published_a.event_count == 2
         published_b = await engine.source_state(b.source.descriptor.source_id)
         assert published_b.status == "ready" and published_b.event_count == 2
-        assert await engine.process_source(a) == resumed
+        assert await engine.process_source(a) == committed
         assert len(models) == calls_before_resume
 
         async with engine._session_factory() as session:
@@ -211,6 +214,54 @@ async def test_prepared_retry_preserves_shared_entities_and_stable_results(
                 VectorQuery(filters=Filter.eq("data_source_id", data_source_id), limit=100),
             )
             assert {hit.id for hit in hits} == ids
+
+
+@pytest.mark.parametrize("failure", ["transient", "mixed", "unknown", "legacy"])
+async def test_event_embedding_retry_uses_all_final_errors(tmp_path, monkeypatch, models, failure):
+    data_source_id = str(uuid4())
+    request = _request(data_source_id, isolated=failure != "legacy", embedding_batch_size=1)
+    async with DataEngine(_config(tmp_path), data_source_id=data_source_id) as engine:
+        embedding = engine.resources.embedding
+        batch, single = embedding.batch_generate, embedding.generate
+        vector = engine.resources.vector
+        write = vector.upsert
+        attempted, writes = [], []
+
+        async def batch_failure(texts):
+            if texts[0].startswith("Migration phase"):
+                raise AITransientError("provider busy")
+            return await batch(texts)
+
+        async def fallback(text):
+            attempted.append(text)
+            if text == "Migration phase 1":
+                raise AITransientError("rate limited")
+            if failure == "mixed":
+                raise AIAuthError("unauthorized")
+            if failure == "unknown":
+                raise RuntimeError("unclassified")
+            return await single(text)
+
+        async def observe_write(collection, records):
+            if collection == engine._repositories.events.INDEX_NAME:
+                writes.append(collection)
+            return await write(collection, records)
+
+        monkeypatch.setattr(embedding, "batch_generate", batch_failure)
+        monkeypatch.setattr(embedding, "generate", fallback)
+        monkeypatch.setattr(vector, "upsert", observe_write)
+        first = await engine.process_source(request)
+        assert {"Migration phase 0", "Migration phase 1"} <= set(attempted)
+        assert first.status == "failed" and first.checkpoint == "extract_prepared"
+        assert first.retryable is (failure == "transient")
+        assert not writes
+        calls = len(models)
+
+    # A new instance must resume the prepared commit without another extraction.
+    async with DataEngine(_config(tmp_path), data_source_id=data_source_id) as engine:
+        result = await engine.process_source(request)
+        assert result.status == ("succeeded" if failure == "transient" else "failed")
+        assert len(models) == calls
 
 
 @pytest.mark.parametrize("failure", ["permanent", "mixed", "mixed_batches", "unknown", "legacy"])

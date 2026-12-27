@@ -23,11 +23,11 @@ from typing import Any
 
 import pytest
 
-from zleap.sag.exceptions import LLMStructuredOutputError
-from zleap.sag.modules.search.catalog import builtin_executor_specs
-from zleap.sag.modules.search.orchestrator import SearchOrchestrator
-from zleap.sag.modules.search.registry import SearchExecutorRegistry, SearchProfileRegistry
-from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+from aimlab.sag.exceptions import LLMStructuredOutputError
+from aimlab.sag.modules.search.catalog import builtin_executor_specs
+from aimlab.sag.modules.search.orchestrator import SearchOrchestrator
+from aimlab.sag.modules.search.registry import SearchExecutorRegistry, SearchProfileRegistry
+from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
 
 # 事项标题向量与 query 向量 [1,0] 的余弦即 x 分量，故分数 = 第一维。
 EVENTS: dict[str, dict[str, Any]] = {
@@ -238,7 +238,7 @@ class BaselineStack:
         )
 
     def orchestrator(self) -> SearchOrchestrator:
-        from zleap.sag.core.prompt.manager import PromptManager
+        from aimlab.sag.core.prompt.manager import PromptManager
 
         specs = builtin_executor_specs(
             session_factory=object(),

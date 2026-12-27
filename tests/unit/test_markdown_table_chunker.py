@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from zleap.sag.modules.load.chunking import BlockType, MarkdownTableChunker, StructuredBlock
+from aimlab.sag.modules.load.chunking import BlockType, MarkdownTableChunker, StructuredBlock
 
 
 async def test_table_chunker_emits_reusable_header_and_complete_rows() -> None:

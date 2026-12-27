@@ -5,17 +5,17 @@ import json
 
 import pytest
 
-from zleap.sag.core.adapters import Capability
-from zleap.sag.exceptions import StateError, ValidationError
-from zleap.sag.modules.search.catalog import builtin_executor_specs
-from zleap.sag.modules.search.orchestrator import SearchOrchestrator
-from zleap.sag.modules.search.planning import SearchPlanResolver
-from zleap.sag.modules.search.registry import (
+from aimlab.sag.core.adapters import Capability
+from aimlab.sag.exceptions import StateError, ValidationError
+from aimlab.sag.modules.search.catalog import builtin_executor_specs
+from aimlab.sag.modules.search.orchestrator import SearchOrchestrator
+from aimlab.sag.modules.search.planning import SearchPlanResolver
+from aimlab.sag.modules.search.registry import (
     SearchExecutorRegistry,
     SearchExecutorSpec,
     SearchProfileRegistry,
 )
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     GraphSearchOptions,
     MissingSearchCapabilityError,
     RankingOptions,

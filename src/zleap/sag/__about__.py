@@ -1,3 +1,0 @@
-"""Single source of truth for the package version (read by hatchling)."""
-
-__version__ = "0.15.0"

@@ -3,14 +3,14 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "zleap-sag"
+name = "aimlab-sag"
 dynamic = ["version"]
-description = "Local-first memory & knowledge engine for AI agents"
+description = "AIM Knowledge Engine — local-first SAG indexing and retrieval for AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE", "LICENSES/*.txt", "THIRD_PARTY_NOTICES.md"]
-authors = [{ name = "Zleap Team", email = "contact@zleap.ai" }]
+authors = [{ name = "aimlab" }]
 keywords = ["ai-agents", "memory", "rag", "knowledge-graph", "retrieval", "llm", "vector-database"]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -25,9 +25,10 @@ classifiers = [
 dependencies = [
   "pydantic>=2.5",
   "pydantic-settings>=2.6",        # 校验边界 SagBaseSettings(validation.py,顶层导入链)
-  "sqlalchemy[asyncio]>=2.0",
+  "sqlalchemy[asyncio]>=2.0.16",
   "aiosqlite>=0.19",               # 默认关系库 SQLite 驱动(零服务)
-  "lancedb>=0.16",                 # 默认本地嵌入式向量后端(零服务)
+  "lancedb>=0.34",                 # ICU 全文索引
+  "filelock>=3.16,<4",             # cross-process image table creation and schema upgrades
   "aiohttp>=3.14.3",               # rerank 客户端(core/ai/rerank.py);排除已知解析器漏洞版本
   "openai>=1.6",
   "numpy>=1.26",                   # 向量相似度计算
@@ -43,9 +44,10 @@ dependencies = [
 [project.optional-dependencies]
 # 生产存储后端(按需安装)
 es         = ["elasticsearch>=8,<9"]  # 向量+全文切 Elasticsearch
-mysql      = ["aiomysql>=0.2", "cryptography>=50"]  # 关系库切 MySQL/OceanBase(cryptography 供 caching_sha2 认证)
+mysql      = ["aiomysql>=0.2", "pymysql>=1.1", "cryptography>=50"]  # 关系库切 MySQL/OceanBase(cryptography 供 caching_sha2 认证)
 postgres   = ["asyncpg>=0.29", "psycopg2-binary>=2.9"]  # 关系库切 PostgreSQL(可配 pgvector 单库)
 # 能力扩展
+multimodal = ["dashscope>=2.1.2,<3"]
 litellm    = ["litellm>=1.40,<2"]     # 多 provider LLM(LLMConfig(provider="litellm"));锁大版本防行为漂移
 summary    = ["sumy[chinese]>=0.12,<0.13"]  # 可选抽取式文章摘要
 tables     = [
@@ -56,8 +58,9 @@ tables     = [
 ]
 # 便捷聚合
 all        = [
+  "dashscope>=2.1.2,<3",
   "elasticsearch>=8,<9",
-  "aiomysql>=0.2", "cryptography>=50",
+  "aiomysql>=0.2", "pymysql>=1.1", "cryptography>=50",
   "asyncpg>=0.29", "psycopg2-binary>=2.9",
   "litellm>=1.40,<2",
   "sumy[chinese]>=0.12,<0.13",
@@ -67,9 +70,10 @@ all        = [
   "openpyxl>=3.1.5,<4",
 ]
 dev        = [
+  "dashscope>=2.1.2,<3",
   # 全量测试需要 ES/MySQL 包在场(集成路径与真库对拍)
   "elasticsearch>=8,<9",
-  "aiomysql>=0.2", "cryptography>=50",
+  "aiomysql>=0.2", "pymysql>=1.1", "cryptography>=50",
   "asyncpg>=0.29", "psycopg2-binary>=2.9",
   "sumy[chinese]>=0.12,<0.13",
   "markitdown[xlsx]>=0.1.5,<0.2",
@@ -98,16 +102,16 @@ Upstream      = "https://github.com/Zleap-AI/zleap/tree/main/packages/sag"
 
 # ── 版本:单一来源 ─────────────────────────────────────────────
 [tool.hatch.version]
-path = "src/zleap/sag/__about__.py"
+path = "src/aimlab/sag/__about__.py"
 
 # ── 构建:src-layout 包选择 ────────────────────────────────────
-# packages 指向 src/zleap/sag,hatchling 会连同包内非 .py 资源(prompts/*.yaml、
+# packages 指向 src/aimlab/sag,hatchling 会连同包内非 .py 资源(prompts/*.yaml、
 # tokenizer/assets/*.json)一并打进 wheel；违禁词词库仍按下方资源合同显式包含。
 [tool.hatch.build.targets.wheel]
-packages = ["src/zleap"]
+packages = ["src/aimlab"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"src/zleap/sag/modules/guard/toolgood_words/BannedWords.txt" = "zleap/sag/modules/guard/toolgood_words/BannedWords.txt"
+"src/aimlab/sag/modules/guard/toolgood_words/BannedWords.txt" = "aimlab/sag/modules/guard/toolgood_words/BannedWords.txt"
 
 [tool.hatch.build.targets.sdist]
 exclude = [
@@ -120,7 +124,7 @@ exclude = [
 [tool.ruff]
 line-length = 100
 extend-exclude = [
-  "src/zleap/sag/modules/guard/toolgood_words/ToolGood.Words.*.py",
+  "src/aimlab/sag/modules/guard/toolgood_words/ToolGood.Words.*.py",
 ]
 
 [tool.ruff.lint]
@@ -134,14 +138,14 @@ ignore = ["E501"]
 python_version = "3.11"
 ignore_missing_imports = true
 follow_imports = "silent"          # 只对下面 files 严格,穿透到 vendored 核心时不报错
-# PEP 420 命名空间包:显式声明 src 为包基,避免 zleap.sag 被误当作 sag
+# PEP 420 命名空间包:显式声明 src 为包基,避免 aimlab.sag 被误当作 sag
 namespace_packages = true
 explicit_package_bases = true
 mypy_path = "src"
-files = ["src/zleap/sag", "scripts/check_install.py"]
+files = ["src/aimlab/sag", "scripts/check_install.py"]
 check_untyped_defs = true
 # ToolGood.Words 是带超大生成数据的第三方源码，作为不可修改的供应商边界处理。
-exclude = ['src/zleap/sag/modules/guard/toolgood_words/ToolGood\.Words\..*\.py']
+exclude = ['src/aimlab/sag/modules/guard/toolgood_words/ToolGood\.Words\..*\.py']
 
 # Recent NumPy wheels expose typing syntax newer than the package's minimum
 # Python target. NumPy is a checked dependency boundary, not part of SAG's public types.
@@ -157,5 +161,5 @@ testpaths = ["tests"]
 markers = ["integration: cross-process, storage, or live model tests"]
 
 [tool.coverage.run]
-source = ["zleap.sag"]
+source = ["aimlab.sag"]
 omit = ["*/tests/*"]

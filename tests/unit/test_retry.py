@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from zleap.sag.exceptions import InvalidInputError
-from zleap.sag.utils.retry import retry_async
+from aimlab.sag.exceptions import InvalidInputError
+from aimlab.sag.utils.retry import retry_async
 
 
 @pytest.mark.asyncio

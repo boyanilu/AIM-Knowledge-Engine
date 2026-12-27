@@ -5,16 +5,16 @@ from collections.abc import Sequence
 
 import pytest
 
-from zleap.sag.exceptions import SagError
-from zleap.sag.guard import (
+from aimlab.sag.exceptions import SagError
+from aimlab.sag.guard import (
     GuardCapability,
     GuardLevel,
     GuardPolicy,
     GuardText,
     GuardVerdict,
 )
-from zleap.sag.guard.adapter import GuardedSearchAdapter, _graph_nodes, _prune_graph
-from zleap.sag.pipeline import (
+from aimlab.sag.guard.adapter import GuardedSearchAdapter, _graph_nodes, _prune_graph
+from aimlab.sag.pipeline import (
     GraphClue,
     GraphNode,
     PathAnalysisResult,

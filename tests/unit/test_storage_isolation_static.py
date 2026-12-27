@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-PACKAGE_ROOT = Path(__file__).parents[2] / "src" / "zleap" / "sag"
+PACKAGE_ROOT = Path(__file__).parents[2] / "src" / "aimlab" / "sag"
 
 
 def test_business_modules_do_not_import_global_storage_getters() -> None:
@@ -54,7 +54,7 @@ def test_removed_storage_compatibility_modules_stay_removed() -> None:
 def test_sql_vector_backends_do_not_import_relational_global_engine() -> None:
     for filename in ("pgvector_store.py", "oceanbase_store.py"):
         text = (PACKAGE_ROOT / "core" / "storage" / filename).read_text(encoding="utf-8")
-        assert "zleap.sag.db.base" not in text
+        assert "aimlab.sag.db.base" not in text
         assert "get_engine" not in text
 
 

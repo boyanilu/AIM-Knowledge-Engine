@@ -8,8 +8,8 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
-from zleap.sag.db import Entity
-from zleap.sag.modules.extract.parser import EntityValueParser, ParseContext, ResultParser
+from aimlab.sag.db import Entity
+from aimlab.sag.modules.extract.parser import EntityValueParser, ParseContext, ResultParser
 
 
 def test_value_raw_accepts_numeric_llm_values_and_normalizes_unit() -> None:

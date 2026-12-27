@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from zleap.sag.config import GuardConfig
-from zleap.sag.guard import GuardLevel, GuardText
-from zleap.sag.guard.providers.toolgood import ToolgoodGuard, _load_keywords
+from aimlab.sag.config import GuardConfig
+from aimlab.sag.guard import GuardLevel, GuardText
+from aimlab.sag.guard.providers.toolgood import ToolgoodGuard, _load_keywords
 
 
 def test_keyword_parser_handles_bom_comments_blanks_and_duplicates(tmp_path) -> None:

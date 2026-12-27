@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
-from zleap.sag.modules.load.parser import MarkdownParser
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
+from aimlab.sag.modules.load.parser import MarkdownParser
+from aimlab.sag.pipeline import (
     ChunkOptions,
     ChunkSet,
     EmptyPolicy,
@@ -107,8 +107,8 @@ async def test_standard_chunking_preserves_fine_grained_sections() -> None:
 
 
 async def test_index_uses_deterministic_generation_scoped_section_ids() -> None:
-    from zleap.sag._pipeline_adapters import BuiltinIndexAdapter
-    from zleap.sag.db import ArticleSection, SourceChunk
+    from aimlab.sag._pipeline_adapters import BuiltinIndexAdapter
+    from aimlab.sag.db import ArticleSection, SourceChunk
 
     class Session:
         def __init__(self) -> None:

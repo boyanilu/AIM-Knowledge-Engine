@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from zleap.sag._extraction_progress import ExtractionCheckpointWriteError
-from zleap.sag.engine import DataEngine
-from zleap.sag.exceptions import (
+from aimlab.sag._extraction_progress import ExtractionCheckpointWriteError
+from aimlab.sag.engine import DataEngine
+from aimlab.sag.exceptions import (
     ExtractError,
     LLMConfigurationError,
     LLMContentPolicyError,
@@ -20,27 +20,27 @@ from zleap.sag.exceptions import (
     LLMTimeoutError,
     ValidationError,
 )
-from zleap.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
-from zleap.sag.modules.extract.extractor import (
+from aimlab.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
+from aimlab.sag.modules.extract.extractor import (
     ArticleSummaryBatchError,
     ChunkBatchExtractionError,
     ChunkExtractionSuccess,
     EventExtractor,
 )
-from zleap.sag.modules.extract.parser import ResultParser
-from zleap.sag.modules.extract.processor import (
+from aimlab.sag.modules.extract.parser import ResultParser
+from aimlab.sag.modules.extract.processor import (
     EventProcessor,
     ExtractionGenerationStats,
     ExtractionRetryExhausted,
 )
-from zleap.sag.modules.extract.schema import ExtractionValidationIssue
-from zleap.sag.pipeline import (
+from aimlab.sag.modules.extract.schema import ExtractionValidationIssue
+from aimlab.sag.pipeline import (
     CancellationToken,
     ExtractionBatchFailure,
     ItemFailure,
     RelatedEventContextOptions,
 )
-from zleap.sag.utils import estimate_tokens
+from aimlab.sag.utils import estimate_tokens
 
 
 def _config(**overrides) -> ExtractConfig:
@@ -94,6 +94,22 @@ def test_heading_strict_isolates_neighbour_context_but_keeps_intra_chunk_context
     )
 
 
+async def test_default_progress_reports_each_tenth_chunk_and_final_remainder() -> None:
+    chunks = [SimpleNamespace(id=f"c{i}", rank=i, source_type="ARTICLE") for i in range(12)]
+    cached = {
+        chunk.id: ChunkExtractionSuccess(events=(), stats=ExtractionGenerationStats())
+        for chunk in chunks
+    }
+    observed = []
+    await _extractor()._process_chunks_with_agents(
+        chunks,
+        _config(chunk_ids=tuple(cached)),
+        cached_chunks=cached,
+        on_progress=lambda completed, total: observed.append((completed, total)),
+    )
+    assert observed == [(10, 12), (12, 12)]
+
+
 async def test_concurrent_progress_uses_monotonic_completion_count(monkeypatch, caplog) -> None:
     extractor = _extractor()
     chunks = [
@@ -113,7 +129,7 @@ async def test_concurrent_progress_uses_monotonic_completion_count(monkeypatch, 
 
     monkeypatch.setattr(extractor, "extract_from_chunk", extract_from_chunk)
 
-    with caplog.at_level(logging.INFO, logger="zleap.sag.extract.extractor"):
+    with caplog.at_level(logging.INFO, logger="aimlab.sag.extract.extractor"):
         await extractor._process_chunks_with_agents(
             chunks,
             _config(chunk_ids=("c1", "c2"), max_concurrency=2),
@@ -142,7 +158,7 @@ async def test_failed_chunk_has_one_completion_progress_log(monkeypatch, caplog)
 
     monkeypatch.setattr(extractor, "extract_from_chunk", fail_extract)
 
-    with caplog.at_level(logging.ERROR, logger="zleap.sag.extract.extractor"):
+    with caplog.at_level(logging.ERROR, logger="aimlab.sag.extract.extractor"):
         _, failures, _, _ = await extractor._process_chunks_with_agents(
             [chunk],
             _config(chunk_ids=("c1",), max_concurrency=1),
@@ -181,7 +197,7 @@ async def test_extract_from_chunk_logs_traceback_and_chunk_context(monkeypatch, 
 
     monkeypatch.setattr(extractor, "_load_chunk_content", fail_load)
 
-    with caplog.at_level(logging.ERROR, logger="zleap.sag.extract.extractor"):
+    with caplog.at_level(logging.ERROR, logger="aimlab.sag.extract.extractor"):
         with pytest.raises(ExtractError):
             await extractor.extract_from_chunk(
                 chunk,
@@ -571,7 +587,7 @@ async def test_chunk_batch_preserves_validation_retries(monkeypatch, recover) ->
             embedding=object(),
             prompt_manager=SimpleNamespace(
                 language="zh",
-                prompts_dir=Path(__file__).parents[2] / "src/zleap/sag/prompts",
+                prompts_dir=Path(__file__).parents[2] / "src/aimlab/sag/prompts",
             ),
             config=config,
             session_factory=object(),

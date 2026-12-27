@@ -8,12 +8,12 @@ from uuid import uuid4
 
 from sqlalchemy import select, update
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag._maintenance_store import MaintenanceStore
-from zleap.sag.config import EmbeddingConfig, LLMConfig
-from zleap.sag.db import SAGOperation
-from zleap.sag.operations import OperationContext, ProcessSourceRequest
-from zleap.sag.pipeline import SourceDescriptor, TextSource
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag._maintenance_store import MaintenanceStore
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag.db import SAGOperation
+from aimlab.sag.operations import OperationContext, ProcessSourceRequest
+from aimlab.sag.pipeline import SourceDescriptor, TextSource
 
 
 def _config(tmp_path) -> EngineConfig:

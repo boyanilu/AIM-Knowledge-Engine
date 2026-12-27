@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from zleap.sag._pipeline_adapters import BuiltinIndexAdapter
-from zleap.sag.db import ArticleSection, SourceChunk
-from zleap.sag.modules.load.chunking.assembler.generic import PolicyBasedSourceChunkAssembler
-from zleap.sag.modules.load.chunking.types import InputDocument, SectionDraft
-from zleap.sag.pipeline import (
+from aimlab.sag._pipeline_adapters import BuiltinIndexAdapter
+from aimlab.sag.db import ArticleSection, SourceChunk
+from aimlab.sag.modules.load.chunking.assembler.generic import PolicyBasedSourceChunkAssembler
+from aimlab.sag.modules.load.chunking.types import InputDocument, SectionDraft
+from aimlab.sag.pipeline import (
     CancellationToken,
     ChunkItem,
     ChunkOptions,

@@ -10,11 +10,11 @@ from typing import Any
 import openai
 import pytest
 
-from zleap.sag.core.ai import factory
-from zleap.sag.core.ai.embedding import EmbeddingClient
-from zleap.sag.exceptions import AIAuthError, AIError, AITransientError, ConfigError
-from zleap.sag.modules.load.processor import DocumentProcessor
-from zleap.sag.utils.batch import EmbeddingBatchProcessor
+from aimlab.sag.core.ai import factory
+from aimlab.sag.core.ai.embedding import EmbeddingClient
+from aimlab.sag.exceptions import AIAuthError, AIError, AITransientError, ConfigError
+from aimlab.sag.modules.load.processor import DocumentProcessor
+from aimlab.sag.utils.batch import EmbeddingBatchProcessor
 
 
 class FakeEmbeddings:
@@ -106,7 +106,7 @@ async def test_embedding_retry_is_owned_by_sag(monkeypatch: pytest.MonkeyPatch) 
         assert delay == 0.5
 
     FakeOpenAI.responses = [_Unavailable("provider body"), _response((0, [1.0, 2.0]))]
-    monkeypatch.setattr("zleap.sag.core.ai.embedding.asyncio.sleep", no_sleep)
+    monkeypatch.setattr("aimlab.sag.core.ai.embedding.asyncio.sleep", no_sleep)
     client = EmbeddingClient(
         model="embedding-model",
         api_key="secret",
@@ -218,7 +218,7 @@ async def test_embedding_unknown_error_keeps_raw_text_for_diagnosis(
         raise RuntimeError(secret)
 
     client.client.embeddings.create = fail_create
-    with caplog.at_level(logging.ERROR, logger="zleap.sag.ai.embedding"):
+    with caplog.at_level(logging.ERROR, logger="aimlab.sag.ai.embedding"):
         with pytest.raises(AIError) as exc_info:
             await client.generate("private document text")
 
@@ -322,8 +322,8 @@ async def test_factory_rejects_removed_dimensions_option() -> None:
 
 
 async def test_adapter_preserves_explicit_null_request_dimension() -> None:
-    from zleap.sag.config import EmbeddingConfig
-    from zleap.sag.core.adapters.defaults import OpenAIEmbeddingAdapter
+    from aimlab.sag.config import EmbeddingConfig
+    from aimlab.sag.core.adapters.defaults import OpenAIEmbeddingAdapter
 
     FakeOpenAI.responses = [_response((0, [1.0, 2.0]))]
     adapter = OpenAIEmbeddingAdapter(
@@ -344,7 +344,7 @@ async def test_adapter_preserves_explicit_null_request_dimension() -> None:
 async def test_prepared_embedding_input_is_the_input_sent_by_single_and_batch(monkeypatch):
     import json
 
-    from zleap.sag.core.ai import embedding
+    from aimlab.sag.core.ai import embedding
 
     monkeypatch.setattr(embedding, "_token_encoding", lambda: None)
     FakeOpenAI.responses = [_response((0, [1.0, 2.0])), _response((0, [3.0, 4.0]))]
@@ -372,7 +372,7 @@ async def test_prepared_embedding_input_is_the_input_sent_by_single_and_batch(mo
 
 
 async def test_embedding_identity_tracks_endpoint_dimensions_and_tokenizer_not_secrets(monkeypatch):
-    from zleap.sag.core.ai import embedding
+    from aimlab.sag.core.ai import embedding
 
     monkeypatch.setattr(embedding, "_token_encoding", lambda: None)
     common = {
@@ -406,7 +406,7 @@ async def test_embedding_identity_tracks_endpoint_dimensions_and_tokenizer_not_s
 
 @pytest.mark.parametrize("batch", [False, True])
 async def test_short_embedding_does_not_initialize_optional_reuse_tokenizer(monkeypatch, batch):
-    from zleap.sag.core.ai import embedding
+    from aimlab.sag.core.ai import embedding
 
     def unexpected_tokenizer():
         raise AssertionError("short embedding must not initialize the reuse tokenizer")

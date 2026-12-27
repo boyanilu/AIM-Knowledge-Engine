@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from zleap.sag._sqlite_write_guard import sqlite_coordination_path, sqlite_write_guard
-from zleap.sag.config import RelationalConfig
-from zleap.sag.core.storage.runtime import SqlRuntime
+from aimlab.sag._sqlite_write_guard import sqlite_coordination_path, sqlite_write_guard
+from aimlab.sag.config import RelationalConfig
+from aimlab.sag.core.storage.runtime import SqlRuntime
 
 
 async def _assert_excluded(database_path: str, contender_path: str, data_source_id: str):
@@ -163,7 +163,7 @@ async def test_non_sqlite_guard_is_a_no_op(tmp_path):
 _CHILD = r"""
 import asyncio
 import sys
-from zleap.sag._sqlite_write_guard import sqlite_write_guard
+from aimlab.sag._sqlite_write_guard import sqlite_write_guard
 
 sys.stdout.reconfigure(newline="\n")
 

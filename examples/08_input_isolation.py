@@ -10,9 +10,9 @@ import asyncio
 from hashlib import sha256
 from uuid import uuid4
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.operations import OperationContext, ProcessSourceRequest
-from zleap.sag.pipeline import (
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.operations import OperationContext, ProcessSourceRequest
+from aimlab.sag.pipeline import (
     CancellationToken,
     ChunkOptions,
     ExtractionOptions,

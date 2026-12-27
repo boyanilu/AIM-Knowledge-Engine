@@ -9,21 +9,23 @@
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from zleap.sag.config import EmbeddingConfig, EngineConfig, LLMConfig, RerankConfig
-from zleap.sag.core.adapters import Capability
-from zleap.sag.engine import _derive_search_capabilities
-from zleap.sag.modules.search.catalog import _production_capabilities, builtin_executor_specs
-from zleap.sag.modules.search.orchestrator import SearchOrchestrator
-from zleap.sag.modules.search.planning import SearchPlanResolver
-from zleap.sag.modules.search.registry import (
+from aimlab.sag import available_strategies
+from aimlab.sag.config import EmbeddingConfig, EngineConfig, LLMConfig, RerankConfig
+from aimlab.sag.core.adapters import Capability, registry
+from aimlab.sag.engine import _derive_search_capabilities
+from aimlab.sag.modules.search.catalog import _production_capabilities, builtin_executor_specs
+from aimlab.sag.modules.search.orchestrator import SearchOrchestrator
+from aimlab.sag.modules.search.planning import SearchPlanResolver
+from aimlab.sag.modules.search.registry import (
     SearchExecutorRegistry,
     SearchProfileRegistry,
 )
-from zleap.sag.pipeline import (
+from aimlab.sag.pipeline import (
     EntityRecallOptions,
     MissingSearchCapabilityError,
     QueryProcessingOptions,
@@ -32,6 +34,7 @@ from zleap.sag.pipeline import (
     SearchRequest,
     SearchResult,
     SearchScope,
+    StageInputError,
 )
 
 LANCEDB_LIKE = frozenset(
@@ -117,6 +120,49 @@ async def test_missing_rerank_rejected_at_plan_stage() -> None:
     assert exc_info.value.code == "missing_search_capability:rerank"
     assert "RERANK_MODEL" in exc_info.value.message
     assert tracking["production"].calls == 0
+
+
+@pytest.mark.parametrize("provider", ["lancedb", "es", "pgvector", "oceanbase"])
+@pytest.mark.parametrize("mode", ["normal", "lite"])
+async def test_available_strategies_matches_real_builtin_gate(provider, mode) -> None:
+    vector = registry.create_vector_store(provider)
+    available = vector.capabilities | ALWAYS
+    executors, _ = _build_executors(available)
+    profiles = SearchProfileRegistry.with_builtins()
+    orchestrator = SearchOrchestrator(
+        profiles=profiles,
+        executors=executors,
+        available_capabilities=available,
+        storage_mode=mode,
+    )
+    report = available_strategies(vector, storage_mode=mode)
+    assert report == available_strategies(provider, storage_mode=mode)
+    assert set(report) == set(profiles.names())
+    for name, missing in report.items():
+        request = _request(strategy=name, return_type="chunk")
+        if not missing:
+            assert (await orchestrator.search(request)).stats["strategy"]["resolved"] == name
+        elif name == "vector" and mode == "lite":
+            with pytest.raises(StageInputError) as unsupported:
+                await orchestrator.search(request)
+            assert missing == (unsupported.value.code,)
+        else:
+            with pytest.raises(MissingSearchCapabilityError) as absent:
+                await orchestrator.search(request)
+            assert absent.value.code == f"missing_search_capability:{','.join(missing)}"
+
+
+def test_available_strategies_tracks_runtime_capabilities_and_model_configuration():
+    vector = SimpleNamespace(capabilities=PGVECTOR_LIKE)
+    assert available_strategies(vector)["full_expand"] == ("lexical_search",)
+    vector.capabilities = LANCEDB_LIKE
+    report = available_strategies(vector)
+    assert not report["full_expand"]
+    assert report["pruned_expand_jev"] == ("jev",)
+    assert report["pruned_expand_rerank"] == ("rerank",)
+    report.clear()
+    assert not any(available_strategies(vector, jev=True, rerank=True).values())
+    assert available_strategies(vector)["pruned_expand_jev"] == ("jev",)
 
 
 async def test_configured_rerank_passes_gate() -> None:

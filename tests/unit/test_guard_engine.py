@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from zleap.sag import DataEngine
-from zleap.sag.config import EmbeddingConfig, EngineConfig, GuardConfig, LLMConfig
-from zleap.sag.guard import GuardText, GuardVerdict
-from zleap.sag.guard.adapter import GuardedSearchAdapter
+from aimlab.sag import DataEngine
+from aimlab.sag.config import EmbeddingConfig, EngineConfig, GuardConfig, LLMConfig
+from aimlab.sag.guard import GuardText, GuardVerdict
+from aimlab.sag.guard.adapter import GuardedSearchAdapter
 
 
 class WarmupGuard:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from zleap.sag.guard import (
+from aimlab.sag.guard import (
     ContentGuard,
     GuardCapability,
     GuardLevel,

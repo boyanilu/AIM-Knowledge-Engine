@@ -5,13 +5,13 @@ from __future__ import annotations
 import pytest
 from test_input_isolation import _image_analysis_response, _image_processing_request
 
-from zleap.sag import DataEngine
-from zleap.sag.modules.load.images.fetcher import ImageLoadError
+from aimlab.sag import DataEngine
+from aimlab.sag.modules.load.images.fetcher import ImageLoadError
 
 
 @pytest.mark.parametrize("failure_code", ["image_fetch_timeout", "image_fetch_failed"])
 async def test_evicted_image_reread_failure_allows_same_operation_retry(
-    tmp_path, monkeypatch, failure_code
+    tmp_path, monkeypatch, committed_receipt, failure_code
 ):
     request, config, first = _image_processing_request(
         tmp_path, content="![first](diagram.png)\n\n![second](other.png)"
@@ -56,4 +56,5 @@ async def test_evicted_image_reread_failure_allows_same_operation_retry(
         resumed = await engine.process_source(request)
         assert resumed.status == "succeeded", resumed
         assert resumed.attempts == failed.attempts + 1
-        assert await engine.process_source(request) == resumed
+        committed = await committed_receipt(engine, resumed)
+        assert await engine.process_source(request) == committed

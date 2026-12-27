@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from zleap.sag.core.adapters import (
+from aimlab.sag.core.adapters import (
     Capability,
     MissingCapabilityError,
     defaults,
@@ -12,7 +12,7 @@ from zleap.sag.core.adapters import (
     registry,
     require_capability,
 )
-from zleap.sag.exceptions import ConfigError
+from aimlab.sag.exceptions import ConfigError
 
 
 # ── registry:默认 provider 与显式选择 ──────────────────────────────
@@ -49,7 +49,7 @@ def test_construction_has_no_side_effects() -> None:
 
 async def test_physical_single_postgres_uses_two_independent_runtimes() -> None:
     """相同目标表示物理单库，不表示复用 engine/连接池。"""
-    from zleap.sag.config import (
+    from aimlab.sag.config import (
         EmbeddingConfig,
         EngineConfig,
         LLMConfig,
@@ -57,7 +57,7 @@ async def test_physical_single_postgres_uses_two_independent_runtimes() -> None:
         PostgresConnectionConfig,
         RelationalConfig,
     )
-    from zleap.sag.core.resources import build_container
+    from aimlab.sag.core.resources import build_container
 
     cfg = EngineConfig(
         storage_mode="normal",
@@ -81,7 +81,7 @@ async def test_physical_single_postgres_uses_two_independent_runtimes() -> None:
 
 async def test_physical_single_oceanbase_uses_two_independent_runtimes() -> None:
     """OceanBase 单库也只共享物理目标，不共享 engine/连接池。"""
-    from zleap.sag.config import (
+    from aimlab.sag.config import (
         EmbeddingConfig,
         EngineConfig,
         LLMConfig,
@@ -89,7 +89,7 @@ async def test_physical_single_oceanbase_uses_two_independent_runtimes() -> None
         OceanBaseVectorConfig,
         RelationalConfig,
     )
-    from zleap.sag.core.resources import build_container
+    from aimlab.sag.core.resources import build_container
 
     cfg = EngineConfig(
         storage_mode="normal",
@@ -127,7 +127,7 @@ def test_all_relational_vector_combinations_construct_without_coupling(
     expected_vector_provider: str,
 ) -> None:
     """四种关系库 × 四种向量库均可独立组合，构造阶段不连接网络。"""
-    from zleap.sag.config import (
+    from aimlab.sag.config import (
         ElasticsearchVectorConfig,
         EmbeddingConfig,
         EngineConfig,
@@ -139,7 +139,7 @@ def test_all_relational_vector_combinations_construct_without_coupling(
         PostgresConnectionConfig,
         RelationalConfig,
     )
-    from zleap.sag.core.resources import build_container
+    from aimlab.sag.core.resources import build_container
 
     vectors = {
         "lancedb": LanceDBVectorConfig(path="/tmp/sag-combination-lancedb"),
@@ -174,8 +174,8 @@ def test_all_relational_vector_combinations_construct_without_coupling(
 
 async def test_neutral_vector_store_contract_on_lancedb(tmp_path) -> None:
     """Repository-facing contract contains no ES response shape or DSL."""
-    from zleap.sag.config import LanceDBVectorConfig
-    from zleap.sag.core.adapters import Filter, VectorQuery, VectorRecord
+    from aimlab.sag.config import LanceDBVectorConfig
+    from aimlab.sag.core.adapters import Filter, VectorQuery, VectorRecord
 
     store = defaults.LanceDBVectorStore(
         LanceDBVectorConfig(path=str(tmp_path / "vectors")),
@@ -237,7 +237,7 @@ async def test_neutral_vector_store_contract_on_lancedb(tmp_path) -> None:
 @pytest.mark.parametrize("provider", ["es", "lancedb", "pgvector", "oceanbase"])
 async def test_all_vector_providers_expose_the_same_neutral_contract(provider: str) -> None:
     """All provider adapters expose one DTO contract without a public raw escape hatch."""
-    from zleap.sag.core.adapters import Filter, VectorQuery, VectorRecord, VectorStore
+    from aimlab.sag.core.adapters import Filter, VectorQuery, VectorRecord, VectorStore
 
     class FakeProviderBackend:
         def __init__(self) -> None:
@@ -317,6 +317,9 @@ async def test_all_vector_providers_expose_the_same_neutral_contract(provider: s
     store._client = backend
 
     assert isinstance(store, VectorStore)
+    if provider == "oceanbase":
+        assert store.lexical_unavailable_reason == "oceanbase_fts_not_validated"
+        assert Capability.LEXICAL_SEARCH not in store.capabilities
     assert not hasattr(store, "raw")
     result = await store.upsert(
         "entity_vectors",
@@ -353,7 +356,7 @@ async def test_all_vector_providers_expose_the_same_neutral_contract(provider: s
 
 
 async def test_es_publish_failure_is_retryable_vector_sync_error() -> None:
-    from zleap.sag.exceptions import VectorSyncError
+    from aimlab.sag.exceptions import VectorSyncError
 
     class FailingRefreshBackend:
         async def refresh_indexes(self, indexes):
@@ -371,7 +374,7 @@ async def test_es_publish_failure_is_retryable_vector_sync_error() -> None:
 
 
 async def test_es_bulk_failure_without_item_ids_marks_the_batch_failed() -> None:
-    from zleap.sag.core.adapters import VectorRecord
+    from aimlab.sag.core.adapters import VectorRecord
 
     class FailingBulkBackend:
         async def bulk_index(self, collection, documents, **kwargs):
@@ -400,7 +403,7 @@ async def test_es_bulk_failure_without_item_ids_marks_the_batch_failed() -> None
 
 
 async def test_entity_exact_name_uses_es_keyword_filter() -> None:
-    from zleap.sag.core.storage.repositories import EntityVectorRepository
+    from aimlab.sag.core.storage.repositories import EntityVectorRepository
 
     class CapturingSearchBackend:
         query = None
@@ -427,7 +430,7 @@ async def test_entity_exact_name_uses_es_keyword_filter() -> None:
 
 
 async def test_non_es_distinct_query_pages_until_limit_is_unique() -> None:
-    from zleap.sag.core.storage.repositories import EventEntityRepository
+    from aimlab.sag.core.storage.repositories import EventEntityRepository
 
     class PagingBackend:
         def __init__(self) -> None:
@@ -455,7 +458,7 @@ async def test_non_es_distinct_query_pages_until_limit_is_unique() -> None:
 
 
 async def test_es_distinct_query_uses_backend_collapse() -> None:
-    from zleap.sag.core.storage.repositories import EventEntityRepository
+    from aimlab.sag.core.storage.repositories import EventEntityRepository
 
     class CollapsingBackend:
         collapse = None
@@ -476,7 +479,7 @@ async def test_es_distinct_query_uses_backend_collapse() -> None:
 
 
 async def test_time_range_search_without_bounds_uses_match_all() -> None:
-    from zleap.sag.core.storage.repositories import EventVectorRepository
+    from aimlab.sag.core.storage.repositories import EventVectorRepository
 
     class MatchAllBackend:
         query = None
@@ -506,7 +509,7 @@ async def test_time_range_search_without_bounds_uses_match_all() -> None:
 
 
 async def test_filter_sort_is_delegated_before_backend_limit() -> None:
-    from zleap.sag.core.storage.repositories import SourceChunkRepository
+    from aimlab.sag.core.storage.repositories import SourceChunkRepository
 
     class SortingBackend:
         sort = None
@@ -535,17 +538,17 @@ async def test_filter_sort_is_delegated_before_backend_limit() -> None:
 
 
 def test_vector_query_rejects_post_limit_sorting() -> None:
-    from zleap.sag.core.adapters import VectorQuery
-    from zleap.sag.exceptions import InvalidInputError
+    from aimlab.sag.core.adapters import VectorQuery
+    from aimlab.sag.exceptions import InvalidInputError
 
     with pytest.raises(InvalidInputError, match="sort"):
         VectorQuery(vector=[1.0, 0.0], sort=(("created_time", "desc"),))
 
 
 async def test_repository_write_failure_reports_provider_collection_and_ids() -> None:
-    from zleap.sag.core.adapters import BulkResult, FailedItem
-    from zleap.sag.core.storage.repositories import SourceChunkRepository
-    from zleap.sag.exceptions import VectorSyncError
+    from aimlab.sag.core.adapters import BulkResult, FailedItem
+    from aimlab.sag.core.storage.repositories import SourceChunkRepository
+    from aimlab.sag.exceptions import VectorSyncError
 
     class FailingStore:
         provider = "fake-vector"
@@ -569,8 +572,8 @@ async def test_repository_write_failure_reports_provider_collection_and_ids() ->
 
 
 async def test_vector_batch_retries_only_failed_ids() -> None:
-    from zleap.sag.core.adapters import BulkResult, FailedItem
-    from zleap.sag.utils.batch import VectorBulkUpsertProcessor
+    from aimlab.sag.core.adapters import BulkResult, FailedItem
+    from aimlab.sag.utils.batch import VectorBulkUpsertProcessor
 
     class Store:
         provider = "fake-vector"
@@ -606,9 +609,9 @@ async def test_vector_batch_retries_only_failed_ids() -> None:
 async def test_lite_event_saver_persists_128_dimension_event_entity_vector() -> None:
     from types import SimpleNamespace
 
-    from zleap.sag.core.adapters import BulkResult
-    from zleap.sag.core.storage.repositories import EventEntityRepository
-    from zleap.sag.modules.extract.saver import EventSaver
+    from aimlab.sag.core.adapters import BulkResult
+    from aimlab.sag.core.storage.repositories import EventEntityRepository
+    from aimlab.sag.modules.extract.saver import EventSaver
 
     class Store:
         provider = "fake-vector"
@@ -673,13 +676,13 @@ async def test_lite_event_saver_matches_saas_embedding_policy() -> None:
     from datetime import datetime
     from types import SimpleNamespace
 
-    from zleap.sag.core.adapters import BulkResult
-    from zleap.sag.core.storage.repositories import (
+    from aimlab.sag.core.adapters import BulkResult
+    from aimlab.sag.core.storage.repositories import (
         EntityVectorRepository,
         EventVectorRepository,
     )
-    from zleap.sag.modules.extract.config import ExtractionWritePlan
-    from zleap.sag.modules.extract.saver import EventSaver
+    from aimlab.sag.modules.extract.config import ExtractionWritePlan
+    from aimlab.sag.modules.extract.saver import EventSaver
 
     class Store:
         provider = "fake-vector"
@@ -773,7 +776,7 @@ async def test_lite_event_saver_matches_saas_embedding_policy() -> None:
 async def test_relation_failure_prevents_vector_sync(monkeypatch) -> None:
     from types import SimpleNamespace
 
-    from zleap.sag.modules.extract.saver import EventSaver
+    from aimlab.sag.modules.extract.saver import EventSaver
 
     saver = EventSaver(
         session_factory=object(),
@@ -824,8 +827,8 @@ async def test_relation_failure_prevents_vector_sync(monkeypatch) -> None:
 async def test_vector_failure_compensates_relation_and_vector_changes(monkeypatch) -> None:
     from types import SimpleNamespace
 
-    from zleap.sag.exceptions import VectorSyncError
-    from zleap.sag.modules.extract.saver import EventSaver, RelationCommitResult
+    from aimlab.sag.exceptions import VectorSyncError
+    from aimlab.sag.modules.extract.saver import EventSaver, RelationCommitResult
 
     saver = EventSaver(
         session_factory=object(),
@@ -889,8 +892,12 @@ async def test_vector_failure_compensates_relation_and_vector_changes(monkeypatc
     )
     monkeypatch.setattr(saver, "_load_events_with_relations", load_relation)
     monkeypatch.setattr(saver, "_sync_to_vector_store", fail_vector)
-    monkeypatch.setattr("zleap.sag.modules.extract.saver.capture_vector_snapshots", capture_vectors)
-    monkeypatch.setattr("zleap.sag.modules.extract.saver.restore_vector_snapshots", restore_vectors)
+    monkeypatch.setattr(
+        "aimlab.sag.modules.extract.saver.capture_vector_snapshots", capture_vectors
+    )
+    monkeypatch.setattr(
+        "aimlab.sag.modules.extract.saver.restore_vector_snapshots", restore_vectors
+    )
     monkeypatch.setattr(saver, "_restore_event_relations", restore_relations)
 
     config = SimpleNamespace(
@@ -965,19 +972,19 @@ def test_require_capability_passes_and_fails() -> None:
 
 async def test_engine_production_search_requires_lexical_capability(monkeypatch) -> None:
     """生产 Profile 在不支持 BM25 的向量后端上必须显式报错,而非静默降级。"""
-    from zleap.sag import DataEngine, EngineConfig
-    from zleap.sag._pipeline_adapters import BuiltinSearchAdapter
-    from zleap.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
-    from zleap.sag.core.resources import ResourceContainer
-    from zleap.sag.core.storage.repositories.search_scope import ActiveGenerationScope
-    from zleap.sag.engine import _derive_search_capabilities
-    from zleap.sag.modules.search.catalog import builtin_executor_specs
-    from zleap.sag.modules.search.orchestrator import SearchOrchestrator
-    from zleap.sag.modules.search.registry import (
+    from aimlab.sag import DataEngine, EngineConfig
+    from aimlab.sag._pipeline_adapters import BuiltinSearchAdapter
+    from aimlab.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
+    from aimlab.sag.core.resources import ResourceContainer
+    from aimlab.sag.core.storage.repositories.search_scope import ActiveGenerationScope
+    from aimlab.sag.engine import _derive_search_capabilities
+    from aimlab.sag.modules.search.catalog import builtin_executor_specs
+    from aimlab.sag.modules.search.orchestrator import SearchOrchestrator
+    from aimlab.sag.modules.search.registry import (
         SearchExecutorRegistry,
         SearchProfileRegistry,
     )
-    from zleap.sag.pipeline import SearchOptions, SearchRequest, SearchScope, SearchStageError
+    from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope, SearchStageError
 
     class NoLexicalStore:
         provider = "no-lexical"
@@ -1041,9 +1048,9 @@ async def test_engine_production_search_requires_lexical_capability(monkeypatch)
 async def test_default_and_limited_reuse_identities_use_effective_client_configuration(monkeypatch):
     import json
 
-    from zleap.sag.config import EmbeddingConfig, RuntimeLimits
-    from zleap.sag.core.adapters.limited import LimitedEmbeddingAdapter, LimitedLLMAdapter
-    from zleap.sag.runtime import RuntimeGovernor
+    from aimlab.sag.config import EmbeddingConfig, RuntimeLimits
+    from aimlab.sag.core.adapters.limited import LimitedEmbeddingAdapter, LimitedLLMAdapter
+    from aimlab.sag.runtime import RuntimeGovernor
 
     monkeypatch.setenv("OPENAI_BASE_URL", "https://actual.internal/v1")
     llm = defaults.OpenAILLMAdapter(model_config={"model": "model", "api_key": "secret"})
@@ -1080,7 +1087,7 @@ async def test_default_and_limited_reuse_identities_use_effective_client_configu
 
 
 async def test_llm_identity_changes_with_structured_formatter_and_effective_provider():
-    from zleap.sag.core.ai.factory import create_llm_client
+    from aimlab.sag.core.ai.factory import create_llm_client
 
     schema = await create_llm_client(
         model_config={"model": "model", "api_key": "k", "structured_output_mode": "json_schema"}
@@ -1106,13 +1113,59 @@ async def test_llm_identity_changes_with_structured_formatter_and_effective_prov
             await client.close()
 
 
+@pytest.mark.parametrize(
+    "dimensions, first, second",
+    [
+        (16, {"heading_vector": None}, {"content_vector": [1.0] * 4}),
+        (None, {"heading_vector": [1.0] * 2}, {"content_vector": [1.0] * 4}),
+        (None, {}, {"heading_vector": [1.0] * 2, "content_vector": [1.0] * 4}),
+        (None, {}, {"content_vector": []}),
+    ],
+)
+async def test_sql_rejects_invalid_batch_before_creating_columns(dimensions, first, second):
+    from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+    from aimlab.sag.core.storage.pgvector_store import PgVectorStore
+    from aimlab.sag.exceptions import InvalidInputError
+
+    for backend in (PgVectorStore, OceanBaseVectorStore):
+        # A missing runtime would raise ConfigError if validation reached any SQL.
+        store = backend(embedding_dimensions=dimensions)
+        with pytest.raises(InvalidInputError, match=r"source_chunks\.content_vector"):
+            await store.bulk_index("source_chunks", [{"id": "a", **first}, {"id": "b", **second}])
+
+
+@pytest.mark.parametrize("split_width", [None, 2])
+async def test_oceanbase_upsert_distinguishes_missing_and_null_vectors(monkeypatch, split_width):
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+
+    runtime = MagicMock()
+    write = AsyncMock()
+    runtime.engine.return_value.begin.return_value.__aenter__.return_value.execute = write
+    raw = OceanBaseVectorStore(runtime=runtime)
+    monkeypatch.setattr(raw, "_ensure_table", AsyncMock())
+    monkeypatch.setattr(raw, "_split_width", AsyncMock(return_value=split_width))
+    base = {"content_vector": [1.0, 0.0], "references": list(range(2**53, 2**53 + 10))}
+    await raw.index_document("source_chunks", base, "chunk")
+    await raw.index_document("source_chunks", {**base, "heading_vector": None}, "chunk")
+    omitted, cleared = write.await_args_list
+    assert "heading_vector" not in str(omitted.args[0])
+    sql, params = cleared.args
+    assert "heading_vector" in str(sql).split("ON DUPLICATE KEY UPDATE")[1]
+    assert params["heading_vector"] is None
+    assert params["content_vector"] == omitted.args[1]["content_vector"]
+    assert json.loads(params["references"]) == base["references"]
+
+
 async def test_pgvector_adapter_explicitly_reads_and_decodes_named_vectors(monkeypatch):
     from types import SimpleNamespace
 
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    from zleap.sag.core.storage.pgvector_store import PgVectorStore
+    from aimlab.sag.core.storage.pgvector_store import PgVectorStore
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     raw = PgVectorStore(runtime=SimpleNamespace(engine=lambda: engine))
@@ -1160,8 +1213,8 @@ async def test_pgvector_adapter_explicitly_reads_and_decodes_named_vectors(monke
 
 
 async def test_replaced_structured_formatter_disables_unknown_model_reuse(monkeypatch):
-    from zleap.sag.core.ai import structured
-    from zleap.sag.core.ai.factory import create_llm_client
+    from aimlab.sag.core.ai import structured
+    from aimlab.sag.core.ai.factory import create_llm_client
 
     class CustomFormatter(structured.JsonSchemaFormatter):
         def build(self, response_schema):

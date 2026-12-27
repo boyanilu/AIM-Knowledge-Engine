@@ -4,9 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from zleap.sag.modules.search.path_analyzer import PathAnalyzer
-from zleap.sag.modules.search.tracker import Tracker
-from zleap.sag.pipeline import GraphNode, SearchGraph, StageInputError
+from aimlab.sag.modules.search.path_analyzer import PathAnalyzer
+from aimlab.sag.modules.search.tracker import Tracker
+from aimlab.sag.pipeline import GraphNode, SearchGraph, StageInputError
 
 
 def _add_origin(tracker: Tracker, *, scope: str = "scope") -> str:

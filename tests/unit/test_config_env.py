@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from zleap.sag.config import (
+from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EmbeddingConfig,
     EngineConfig,
@@ -19,7 +19,7 @@ from zleap.sag.config import (
     RelationalConfig,
     RerankConfig,
 )
-from zleap.sag.exceptions import ConfigError, ValidationError
+from aimlab.sag.exceptions import ConfigError, ValidationError
 
 
 @pytest.mark.parametrize(
@@ -229,7 +229,7 @@ def test_storage_connection_limits_are_bounded() -> None:
     assert caught.value.details["errors"][0]["type"] == "greater_than_equal"
 
 
-def test_postgres_tls_is_explicit_and_provider_scoped() -> None:
+def test_postgres_tls_contract_is_compatible_and_sqlite_rejects_tls() -> None:
     tls = PostgresTLSConfig(mode="verify-full", ca_file="/run/secrets/postgres-ca.pem")
     relational = RelationalConfig(
         provider="postgres",
@@ -241,8 +241,33 @@ def test_postgres_tls_is_explicit_and_provider_scoped() -> None:
 
     assert relational.tls == tls
     with pytest.raises(ValidationError) as caught:
-        RelationalConfig(provider="mysql", tls=tls)
+        RelationalConfig(provider="sqlite", tls=tls)
     assert caught.value.details["errors"][0]["type"] == "value_error"
+
+
+def test_mysql_and_oceanbase_tls_are_independent(clean_env) -> None:
+    for key, value in {
+        "STORAGE_MODE": "normal",
+        "OPENAI_API_KEY": "k",
+        "LLM_MODEL": "m",
+        "EMBEDDING_MODEL": "e",
+        "RELATIONAL_PROVIDER": "mysql",
+        "DB_TLS_MODE": "require",
+        "VECTOR_PROVIDER": "oceanbase",
+        "OCEANBASE_VECTOR_HOST": "ob",
+        "OCEANBASE_VECTOR_DATABASE": "vectors",
+        "OCEANBASE_VECTOR_USER": "u",
+        "OCEANBASE_VECTOR_PASSWORD": "p",
+        "SAG_VECTOR_OB_TLS_CA_FILE": "ca.pem",
+    }.items():
+        clean_env.setenv(key, value)
+    config = EngineConfig.from_env()
+    assert config.relational.tls.mode == "require"
+    assert config.vector.connection.tls.mode == "verify-full"
+    assert config.vector.connection.tls.ca_file == "ca.pem"
+    clean_env.setenv("SAG_VECTOR_OB_TLS_CLIENT_CERT_FILE", "client.pem")
+    with pytest.raises(ValidationError):
+        EngineConfig.from_env()
 
 
 def test_coherent_combos_construct() -> None:
@@ -621,7 +646,7 @@ def test_from_env_structured_output_mode_defaults_to_json_schema(clean_env) -> N
 
 
 async def test_factory_uses_explicit_structured_output_mode() -> None:
-    from zleap.sag.core.ai.factory import create_llm_client
+    from aimlab.sag.core.ai.factory import create_llm_client
 
     client = await create_llm_client(
         model_config={

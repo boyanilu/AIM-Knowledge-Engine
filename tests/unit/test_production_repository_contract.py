@@ -4,20 +4,20 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, call
 
-from zleap.sag.core.adapters import Filter, VectorHit, VectorQuery, VectorRecord
-from zleap.sag.core.adapters.defaults import ESVectorStore
-from zleap.sag.core.storage.repositories.entity_repository import EntityVectorRepository
-from zleap.sag.core.storage.repositories.event_entity_repository import (
+from aimlab.sag.core.adapters import Filter, VectorHit, VectorQuery, VectorRecord
+from aimlab.sag.core.adapters.defaults import ESVectorStore
+from aimlab.sag.core.storage.repositories.entity_repository import EntityVectorRepository
+from aimlab.sag.core.storage.repositories.event_entity_repository import (
     _RELATION_FANOUT_FACTOR,
     EventEntityRepository,
 )
-from zleap.sag.core.storage.repositories.event_repository import EventVectorRepository
-from zleap.sag.core.storage.repositories.search_scope import (
+from aimlab.sag.core.storage.repositories.event_repository import EventVectorRepository
+from aimlab.sag.core.storage.repositories.search_scope import (
     RepositorySearchScope,
     reset_search_scope,
     set_search_scope,
 )
-from zleap.sag.core.storage.repositories.source_chunk_repository import SourceChunkRepository
+from aimlab.sag.core.storage.repositories.source_chunk_repository import SourceChunkRepository
 
 
 class ContractStore:
@@ -126,6 +126,25 @@ async def test_es_store_keeps_vector_fields_for_explicit_lexical_requests() -> N
         size=10,
         return_full_response=True,
     )
+
+
+async def test_es_uses_standard_subfields_for_single_characters_and_english() -> None:
+    raw_client = MagicMock()
+    raw_client.search = AsyncMock(return_value={"hits": []})
+    store = ESVectorStore()
+    store._client = raw_client
+    for query in ("油", "the", "A-150"):
+        await store.query(
+            "source_chunks",
+            VectorQuery(text=query, text_fields=("heading^2", "content", "heading.keyword")),
+        )
+        assert raw_client.search.await_args.kwargs["query"]["multi_match"]["fields"] == [
+            "heading.standard^2",
+            "content.standard",
+            "heading.keyword",
+        ]
+    await store.query("source_chunks", VectorQuery(text="轴承 ZX-150", text_fields=("heading^2",)))
+    assert raw_client.search.await_args.kwargs["query"]["multi_match"]["fields"] == ["heading^2"]
 
 
 async def test_entity_queries_use_boosts_and_scope_without_deletion_filters() -> None:

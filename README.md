@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/boyanilu/AIM-Knowledge-Engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/boyanilu/AIM-Knowledge-Engine/actions/workflows/ci.yml)
 
-基于 [zleap-sag 0.15.0](https://pypi.org/project/zleap-sag/0.15.0/#files) 的独立知识引擎。它可以解析文档、分块、建立索引、抽取事件和实体，并执行向量与图谱检索。默认存储为 SQLite 和 LanceDB。
+AIM Knowledge Base 使用的独立知识引擎，源自 [zleap-sag 0.15.0](https://pypi.org/project/zleap-sag/0.15.0/#files)。引擎沿用 SAG 算法，支持文档解析、分块、索引、事件与实体抽取、向量和图谱检索。默认使用 SQLite 和 LanceDB，也支持 PostgreSQL 和 pgvector。
 
-[AIM 接入与验证](docs/aim-compatibility.md) · [中文 API](api.zh-CN.md) · [上游使用说明](README.upstream.md) · [示例](examples/) · [上游版本记录](CHANGELOG.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+[AIM 接入与验证](docs/aim-compatibility.md) · [参与贡献](CONTRIBUTING.md) · [中文 API](api.zh-CN.md) · [上游使用说明](README.upstream.md) · [示例](examples/) · [版本记录](CHANGELOG.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
 ## 从本仓库安装
 
@@ -19,24 +19,56 @@ uv pip check
 Windows 和 Linux 均可在仓库根目录确认加载的源码位置。
 
 ```sh
-uv run --no-sync python -c "from zleap import sag; print(sag.__file__)"
+uv run --no-sync python -c "import aimlab.sag as sag; print(sag.__version__, sag.__file__)"
 ```
 
-路径应指向本仓库的 `src/zleap/sag/__init__.py`。在其他项目中使用时，可从本地路径或固定的 Git 提交安装。直接执行 `pip install zleap-sag` 会从包索引安装上游版本。
+开发安装的路径应指向本仓库的 `src/aimlab/sag/__init__.py`。只需运行引擎时，在独立环境中执行 `uv pip install .`，使用 PostgreSQL 时执行 `uv pip install ".[postgres]"`。
 
 | 名称 | 用途 |
 | --- | --- |
 | `AIM-Knowledge-Engine` | Git 仓库和项目 |
-| `zleap-sag` | 依赖声明和安装元数据 |
-| `zleap.sag` | Python 导入路径 |
+| `aimlab` | 发行方，见安装包的 `Author` 字段 |
+| `aimlab-sag` | 依赖声明和安装元数据 |
+| `aimlab.sag` | Python 导入路径，例如 `from aimlab.sag import DataEngine, EngineConfig` |
 
-两个实现提供相同的包名和导入路径。每个 Python 环境只选择一个来源。使用示例中的模型调用前，请按[上游说明](README.upstream.md)配置模型服务。
+引擎从 `aimlab-sag 0.0.1` 起独立编号。迁移 Python 调用方时，请将导入路径统一改为 `aimlab.sag`。本包不提供旧命名空间的别名。`SAG_` 环境变量、独立引擎的默认数据目录 `./.zleap/` 和存储格式保持不变。AIM Knowledge Base 使用平台锁定的引擎源码，参见[安装方式、来源校验与回退](docs/aim-compatibility.md)。
 
-在 AIM Knowledge Base 中，可以保留 `zleap-sag==0.15.0` 与 PostgreSQL extra，通过 `[tool.uv.sources]` 指向本仓库的固定提交。参见[安装方式、来源校验与回退](docs/aim-compatibility.md)。
+## 中文全文检索与旧索引
+
+中文词法命中和排序会变化。升级或回退前先停止所有共享同一索引的进程并备份数据，避免两个版本交替改写索引。
+
+- **LanceDB** 需要 0.34.0 或更高版本。每个文本列第一次参与检索时，旧全文索引会自动换成 ICU 索引。大表的首次查询可能较慢。后续进程会复用索引，无需重新计算向量。ICU 按词切分，单字或词内片段可能没有结果。回退时可用旧引擎打开原库。要恢复升级前的确切排序，请恢复备份。
+- **Elasticsearch** 对含连续汉字的查询使用内置 `cjk` 分词器，对单字、英文和型号使用 `standard` 子字段。双份倒排索引需要额外空间。旧试用索引的映射校验会失败。请用目标版本在新索引中重建数据并验证后再切换，回退时切回保留的旧索引。
+
+## 多模态向量与图片检索
+
+从 `0.0.2` 起，引擎可以调用 `qwen3-vl-embedding`，还可以直接读写 AIM 的图片索引。使用 DashScope 时安装 `uv pip install ".[multimodal]"`，同时使用 PostgreSQL 时安装 `uv pip install ".[multimodal,postgres]"`。已启用的 AIM 平台按自身锁文件安装。
+
+下面的示例在已配置该模型的 `config` 上检索已入库的图片。`data_source_id` 限定信源，`publications` 传入应用已授权的发布版本。空元组不返回任何图片，省略这个参数会在该信源的全部版本中查找。
+
+```python
+from aimlab.sag import DataEngine
+
+
+async def find_diagram(config, source_id, publications, png_bytes):
+    async with DataEngine(config, data_source_id=source_id) as engine:
+        vector = await engine.embed(text="装配示意图", image=png_bytes, mime_type="image/png")
+        return await engine.search_images(vector, publications=tuple(publications), top_k=3)
+```
+
+只传 `text` 可以用文字搜图，只传 `image` 和对应的 `mime_type` 可以用图搜图。图片向量由调用方显式写入。`aimlab.sag.multimodal.ImageIndex.open(config.vector)` 提供同步的批量写入、回读校验、检索、删除及旧库复制操作。在异步服务中请放到工作线程。参见[读写示例](tests/unit/test_multimodal_engine.py)与[旧图片库升级说明](docs/aim-compatibility.md#图片向量升级)。
+
+## OceanBase 检索
+
+OceanBase MySQL 模式可在 4.3.5.1 及以上版本使用内置全文索引。启动前请核对[版本、索引与旧试用库重建步骤](docs/oceanbase.md)。
 
 ## Windows 图片路径
 
 Markdown 正文中的 `C:\…`、`C:/…` 图片引用会触发 `unsupported_image_source`。请通过 `FileSource` 加载 Markdown 文件，并把图片放在文档目录内，使用 `![示意图](images/x.png)` 这样的相对路径。详见[问题记录、复现步骤与验证结果](docs/windows-image-paths.md)。
+
+## 提交改动
+
+从最新的 `dev` 创建工作分支，将功能、修复和文档 PR 提交到 `dev`。发布时由维护者从本仓库的 `dev` 向 `main` 提交 PR。请勿直接推送到这两个分支。分支命令、Fork 流程和合并要求见[贡献指南](CONTRIBUTING.md)。
 
 ## 本地验证
 

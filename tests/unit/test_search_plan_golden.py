@@ -16,9 +16,9 @@ import json
 
 import pytest
 
-from zleap.sag.modules.search.planning import SearchPlanResolver
-from zleap.sag.modules.search.registry import SearchProfileRegistry
-from zleap.sag.pipeline import SearchOptions
+from aimlab.sag.modules.search.planning import SearchPlanResolver
+from aimlab.sag.modules.search.registry import SearchProfileRegistry
+from aimlab.sag.pipeline import SearchOptions
 
 GOLDEN_PLANS: dict[str, dict] = json.loads(
     """

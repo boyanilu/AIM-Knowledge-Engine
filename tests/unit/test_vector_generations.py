@@ -1,0 +1,164 @@
+"""Generation operations must never target an active or unrelated database."""
+
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, Mock, call
+from uuid import UUID, uuid4
+
+import pytest
+
+from aimlab.sag import EngineConfig
+from aimlab.sag.config import (
+    ElasticsearchVectorConfig,
+    EmbeddingConfig,
+    LLMConfig,
+    OceanBaseConnectionConfig,
+    OceanBaseVectorConfig,
+    PgVectorConfig,
+    PostgresConnectionConfig,
+    RelationalConfig,
+)
+from aimlab.sag.core.storage import generations
+from aimlab.sag.exceptions import StorageError, StorageModeMismatchError, ValidationError
+from aimlab.sag.storage import (
+    discard_vector_generation,
+    prepare_vector_generation,
+    vector_generation_name,
+)
+
+_OBJECTS = (
+    "entity_vectors",
+    "event_vectors_wide",
+    "event_entity_vectors",
+    "source_chunks",
+    "document_images",
+)
+
+
+def _config(vector=None):
+    return EngineConfig(
+        storage_mode="normal",
+        vector=vector,
+        llm=LLMConfig(api_key="offline", model="offline"),
+        embedding=EmbeddingConfig(model="offline"),
+    )
+
+
+def _sql(provider, name):
+    fields = {"database": name, "user": "test", "password": "test"}
+    if provider == "pgvector":
+        return _config(PgVectorConfig(connection=PostgresConnectionConfig(**fields)))
+    return _config(OceanBaseVectorConfig(connection=OceanBaseConnectionConfig(**fields)))
+
+
+@pytest.mark.parametrize("provider", ["pgvector", "oceanbase"])
+async def test_reject_unsafe_names_and_storage_collisions_before_connecting(monkeypatch, provider):
+    runtime = Mock(side_effect=AssertionError("must validate before connecting"))
+    monkeypatch.setattr(generations, "SqlRuntime", runtime)
+    base = _sql(provider, "main")
+    generation = uuid4().hex
+    name = vector_generation_name(generation)
+    for invalid in ("other_database", name + '"', name + "`", name + "\n", name.upper()):
+        with pytest.raises(ValidationError):
+            await prepare_vector_generation(base, _sql(provider, invalid))
+    with pytest.raises(ValidationError):
+        await discard_vector_generation(base, "*", active_generation=None)
+    for protected in (_sql(provider, name), _sql(provider, "main")):
+        if protected.vector.connection.database == "main":
+            protected.relational = RelationalConfig(database=name.upper())
+        with pytest.raises(ValidationError):
+            await discard_vector_generation(protected, generation, active_generation=None)
+        with pytest.raises(ValidationError):
+            await prepare_vector_generation(protected, _sql(provider, name))
+    other_server = _sql(provider, name)
+    other_server.vector.connection.port += 1
+    with pytest.raises(ValidationError):
+        await prepare_vector_generation(base, other_server)
+    runtime.assert_not_called()
+
+
+@pytest.mark.parametrize(("provider", "quote"), [("pgvector", '"'), ("oceanbase", "`")])
+async def test_database_creation_and_retirement_are_bounded(monkeypatch, provider, quote):
+    connection = AsyncMock()
+    connection.scalar.side_effect = [None, 1]
+
+    @asynccontextmanager
+    async def connect(_):
+        yield connection
+
+    monkeypatch.setattr(generations, "_connection", connect)
+    base = _sql(provider, "original")
+    generation = str(uuid4())
+    name = vector_generation_name(generation)
+    target = _sql(provider, name)
+    await prepare_vector_generation(base, target)
+    await prepare_vector_generation(base, target)
+    if provider == "pgvector":
+        connection.exec_driver_sql.assert_awaited_once_with(f'CREATE DATABASE "{name}"')
+    else:
+        assert (
+            connection.exec_driver_sql.await_args_list
+            == [call(f"CREATE DATABASE IF NOT EXISTS `{name}`")] * 2
+        )
+    connection.reset_mock()
+    await discard_vector_generation(base, generation, active_generation=None)
+    connection.exec_driver_sql.assert_awaited_once_with(
+        f"DROP DATABASE IF EXISTS {quote}{name}{quote}"
+    )
+    connection.reset_mock()
+    await discard_vector_generation(base, None, active_generation=generation)
+    assert connection.exec_driver_sql.await_args_list == [
+        call(f"DROP TABLE IF EXISTS {quote}{key}{quote}") for key in _OBJECTS
+    ]
+
+
+async def test_es_retires_exact_physical_indexes_and_releases_the_client(monkeypatch):
+    base = _config(ElasticsearchVectorConfig())
+    generation = uuid4().hex
+    name = vector_generation_name(generation)
+    target = _config(ElasticsearchVectorConfig(namespace=name))
+    client = AsyncMock()
+    store = Mock(close=AsyncMock())
+    store._raw.return_value = client
+    factory = Mock(return_value=store)
+    monkeypatch.setattr(generations, "ESVectorStore", factory)
+    await prepare_vector_generation(base, target)
+    with pytest.raises(ValidationError):
+        await discard_vector_generation(target, None, active_generation=generation)
+    with pytest.raises(ValidationError):
+        await prepare_vector_generation(
+            base, _config(ElasticsearchVectorConfig(namespace="custom"))
+        )
+    factory.assert_not_called()
+    await discard_vector_generation(base, generation, active_generation=None)
+    assert client.delete_index.await_args_list == [call(f"{name}-{key}") for key in _OBJECTS]
+    store.close.assert_awaited_once()
+    client.delete_index.side_effect = RuntimeError("private details")
+    with pytest.raises(StorageError) as error:
+        await discard_vector_generation(base, None, active_generation=generation)
+    assert "private details" not in str(error.value)
+    assert store.close.await_count == 2
+
+
+async def test_activation_uses_uuid_identity_and_preserves_local_ownership(monkeypatch):
+    base = _config()
+    generation = uuid4().hex
+    assert vector_generation_name(str(UUID(generation))) == f"aim_vectors_{generation}"
+    with pytest.raises(ValidationError):
+        await discard_vector_generation(base, generation, active_generation=str(UUID(generation)))
+    with pytest.raises(ValidationError):
+        await discard_vector_generation(base, None, active_generation=None)
+    with pytest.raises(StorageModeMismatchError):
+        await prepare_vector_generation(base, base.model_copy(update={"storage_mode": "lite"}))
+    with pytest.raises(ValidationError):
+        await prepare_vector_generation(base, base)
+    with monkeypatch.context() as patch:
+        patch.setitem(generations.MODE_INDEX_NAMES, "normal", ("source_chunk",))
+        with pytest.raises(StorageModeMismatchError):
+            await discard_vector_generation(base, None, active_generation=generation)
+    with pytest.raises(ValidationError):
+        await prepare_vector_generation(base, _sql("pgvector", vector_generation_name(generation)))
+    assert (
+        await discard_vector_generation(base, generation, active_generation=None)
+        == f"aim_vectors_{generation}"
+    )
+    assert await discard_vector_generation(base, None, active_generation=generation) == "lancedb"

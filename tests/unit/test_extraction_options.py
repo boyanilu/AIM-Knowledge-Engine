@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from zleap.sag.exceptions import ValidationError
-from zleap.sag.pipeline import (
+from aimlab.sag.exceptions import ValidationError
+from aimlab.sag.pipeline import (
     ExtractionExecutionOptions,
     ExtractionLimits,
     ExtractionOptions,
@@ -18,6 +18,8 @@ def test_extraction_options_defaults_are_typed_and_round_trip() -> None:
     assert options.max_retries == 5
     assert options.limits == ExtractionLimits()
     assert options.execution == ExtractionExecutionOptions()
+    assert options.execution.progress_interval == 10
+    assert "progress_interval" not in options.execution.model_dump()
     assert options.related_events == RelatedEventContextOptions()
     assert options.related_events.enabled is False
     assert ExtractionOptions.model_validate_json(options.model_dump_json()) == options
@@ -44,6 +46,8 @@ def test_extraction_options_normalize_text_and_guidance() -> None:
 
 
 def test_extraction_options_reject_invalid_nested_values() -> None:
+    with pytest.raises(ValidationError):
+        ExtractionExecutionOptions(progress_interval=0)
     with pytest.raises(ValidationError):
         ExtractionLimits(min_entities_per_event=3, max_entities_per_event=2)
     with pytest.raises(ValidationError):

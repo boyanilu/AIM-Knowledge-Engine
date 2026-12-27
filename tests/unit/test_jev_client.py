@@ -7,9 +7,9 @@ from typing import Any
 import aiohttp
 import pytest
 
-from zleap.sag.config import JevConfig
-from zleap.sag.core.ai.jev import JevClient
-from zleap.sag.exceptions import (
+from aimlab.sag.config import JevConfig
+from aimlab.sag.core.ai.jev import JevClient
+from aimlab.sag.exceptions import (
     AIAuthError,
     AIError,
     AIInvalidRequestError,
@@ -187,7 +187,7 @@ async def test_score_maps_max_tokens_exceeded_to_context_error() -> None:
         )
     ]
 
-    from zleap.sag.exceptions import LLMContextLengthError
+    from aimlab.sag.exceptions import LLMContextLengthError
 
     with pytest.raises(LLMContextLengthError):
         await _client().score("query", [{"id": "a", "text": "doc"}])

@@ -7,8 +7,8 @@ import weakref
 
 import pytest
 
-from zleap.sag.modules.load.images._inputs import ValidatedImageInputs
-from zleap.sag.modules.load.images.fetcher import ImageFetcher, ImageLoadError
+from aimlab.sag.modules.load.images._inputs import ValidatedImageInputs
+from aimlab.sag.modules.load.images.fetcher import ImageFetcher, ImageLoadError
 
 
 class _DownloadBuffer(bytearray):

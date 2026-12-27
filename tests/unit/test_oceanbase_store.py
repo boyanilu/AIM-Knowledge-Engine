@@ -6,8 +6,14 @@
 
 from __future__ import annotations
 
-from zleap.sag.core.storage import oceanbase_store as ob
-from zleap.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+from array import array
+
+import pytest
+
+from aimlab.sag.core.storage import oceanbase_store as ob
+from aimlab.sag.core.storage.oceanbase_projection import needs_split
+from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+from aimlab.sag.exceptions import StorageSchemaMismatchError
 
 VEC = [0.1 * i for i in range(16)]  # 长度 16 > 8 → 判定为向量
 
@@ -27,15 +33,156 @@ def test_helpers_types_and_literal() -> None:
     assert ob._doc_id({"chunk_id": "c1"}) == "c1"
 
 
-def test_add_column_and_vector_index_sql() -> None:
+def test_vector_ddl_uses_declared_width_and_table_local_index_names() -> None:
+    from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
+
+    assert ob._col_type([1, 2, 3], declared=True) == "VECTOR(3)"
+    for table, schema in INDEX_SCHEMAS.items():
+        names = set()
+        for column in schema.vector_fields:
+            sql = OceanBaseVectorStore._vector_index_sql(table, column)
+            name = sql.split("`")[1]
+            assert name not in names and len(name) <= 25
+            assert f"ON `{table}`(`{column}`) WITH (distance=cosine, type=hnsw)" in sql
+            names.add(name)
+
+
+@pytest.fixture
+def existing_chunk_store(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from aimlab.sag.core.storage.index_schemas import declared_schema_document
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self.rows
+
+        def fetchall(self):
+            return self.rows
+
+    class DB:
+        @asynccontextmanager
+        async def connect(self):
+            yield self
+
+        async def scalar(self, sql):
+            assert str(sql) == "SELECT OB_VERSION()"
+            return "4.3.3.0"
+
+        async def execute(self, sql, params=None):
+            if str(sql).startswith("SHOW INDEX"):
+                return Result(
+                    [
+                        {
+                            "Index_type": "VECTOR",
+                            "Column_name": "content_vector",
+                            "Comment": "available",
+                            "Visible": "YES",
+                        },
+                        {
+                            "Index_type": "VECTOR",
+                            "Column_name": "heading_vector",
+                            "Comment": "unavailable",
+                        },
+                        {
+                            "Index_type": "VECTOR",
+                            "Column_name": "heading_vector",
+                            "Comment": "available",
+                            "Visible": "NO",
+                        },
+                        {"Index_type": "BTREE", "Column_name": "id", "Comment": "available"},
+                    ]
+                )
+            assert params["table"] == "source_chunks"
+            rows = [("id", "varchar(255)", "PRI")]
+            for name, value in declared_schema_document("source_chunks", 16).items():
+                kind = ob._col_type(value)
+                rows.append((name, "bigint(20)" if kind == "bigint" else kind, ""))
+            return Result(rows)
+
+    async def exists(table):
+        return True
+
+    def make_store(dimensions=None):
+        store = OceanBaseVectorStore(embedding_dimensions=dimensions)
+        monkeypatch.setattr(store, "_table_exists", exists)
+        monkeypatch.setattr(store, "_engine", DB)
+        return store
+
+    return make_store
+
+
+async def test_existing_vector_indexes_are_discovered_by_column(existing_chunk_store) -> None:
+    store = existing_chunk_store()
+    store._approx_cols = {"source_chunks.heading_vector", "entity_vectors.vector"}
+    await store.validate_declared_table("source_chunks", 16)
+    assert store._approx_cols == {"source_chunks.content_vector", "entity_vectors.vector"}
+
+
+async def test_physical_inspection_does_not_authorize_wrong_width(existing_chunk_store) -> None:
+    store = existing_chunk_store(dimensions=4)
+    assert await store.validate_declared_table("source_chunks") == 16
+    with pytest.raises(StorageSchemaMismatchError):
+        await store.index_document("source_chunks", {"heading_vector": None}, "keep")
+
+
+def test_projection_preserves_vector_precision_and_decodes_json() -> None:
+    projected = ob._select_columns("source_chunks", ["id", "content_vector", "references"])
     assert (
-        OceanBaseVectorStore._add_column_sql("entity_vectors", "vector", VEC)
-        == "ALTER TABLE `entity_vectors` ADD COLUMN `vector` VECTOR(16)"
+        projected
+        == "`id`, ARRAY_MAP(x -> CAST(x AS DOUBLE), `content_vector`) AS `content_vector`, `references`"
     )
-    assert OceanBaseVectorStore._vector_index_sql("entity_vectors", "vector") == (
-        "CREATE VECTOR INDEX `entity_vectors_vector_vidx` ON `entity_vectors`(`vector`) "
-        "WITH (distance=cosine, type=hnsw)"
+    data = {"content_vector": "[0.3123456835746765]", "references": '["a"]', "content": "[0]"}
+    assert ob._decode_row("source_chunks", data) == {
+        "content_vector": [0.3123456835746765],
+        "references": ["a"],
+        "content": "[0]",
+    }
+
+
+def test_legacy_projection_restores_float32_and_nullable_columns() -> None:
+    # Two columns returned by OceanBase 4.3.3.1 for the vector below. Reading
+    # VECTOR directly instead would round the first component to 0.312346.
+    row = {
+        "id": "example",
+        "content_vector": b"[0.0000762641,-0.00011152,0,0.000000000000301426]",
+        "__low_content_vector": b"[-0.0000322461,-0.00000190735,0,-0.0000000000000712763]",
+        "heading_vector": None,
+        "__low_heading_vector": None,
+    }
+    assert ob._decode_row("source_chunks", row) == {
+        "id": "example",
+        "content_vector": array("f", [0.3123456789, -0.4567890123, 0, 1.2345678e-9]).tolist(),
+        "heading_vector": None,
+    }
+    with pytest.raises(StorageSchemaMismatchError):
+        ob._decode_row("source_chunks", {"content_vector": "[1]", "__low_content_vector": None})
+
+
+def test_legacy_sql_keeps_distance_and_binds_vectors_on_update() -> None:
+    assert needs_split("4.3.3.1")
+    assert needs_split("4.3.5.0")
+    assert not needs_split("4.3.5.1")
+    assert not needs_split("4.3.5.6")
+    projected = ob._select_columns("source_chunks", ["id", "content_vector"], 2560)
+    assert "ARRAY_MAP" not in projected and "REPEAT" not in projected
+    assert "AS `__low_content_vector`" in projected
+    assert "heading_vector" not in projected
+    sql = OceanBaseVectorStore._upsert_sql(
+        "entity_vectors", ["id", "name", "vector"], [":id", ":name", ":vector"], rebind=("vector",)
     )
+    assert sql.endswith("ON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `vector` = :vector")
+    knn = OceanBaseVectorStore()._knn_sql(
+        "entity_vectors", "vector", [1.0, 2.0], ["id", "vector"], "", 1, 2
+    )
+    assert "AS `__low_vector`" in knn
+    assert knn.endswith("ORDER BY cosine_distance(`vector`, '[1.0,2.0]') LIMIT 1")
 
 
 def test_upsert_sql_mysql_on_duplicate_key() -> None:
@@ -71,7 +218,7 @@ def test_knn_sql_exact_and_approximate() -> None:
 def test_knn_sql_with_where() -> None:
     store = OceanBaseVectorStore()
     sql = store._knn_sql("t", "vector", [1.0], ["id"], "`data_source_id` = :f1", 3)
-    assert "WHERE `data_source_id` = :f1" in sql
+    assert "WHERE `data_source_id` = :f1 AND `vector` IS NOT NULL" in sql
 
 
 def test_translate_filter_term_terms_bool() -> None:
@@ -86,7 +233,7 @@ def test_translate_filter_term_terms_bool() -> None:
             }
         }
     )
-    assert "`data_source_id` IN (:f1, :f2)" in where
+    assert "BINARY `data_source_id` IN (:f1, :f2)" in where
     assert "(`active` = 0 OR `active` IS NULL)" in where
     assert params["f1"] == "s1" and params["f2"] == "s2"
 
@@ -94,7 +241,7 @@ def test_translate_filter_term_terms_bool() -> None:
 def test_translate_filter_id_alias_and_keyword() -> None:
     store = OceanBaseVectorStore()
     where, params = store._translate_filter({"term": {"_id": "x"}})
-    assert where == "`id` = :f1" and params["f1"] == "x"
+    assert where == "BINARY `id` = :f1" and params["f1"] == "x"
     # ES 的 name.keyword 子字段映射到扁平 schema 的基础列 name
     where2, _ = store._translate_filter({"term": {"name.keyword": "Alice"}})
     assert where2 == "`name` = :f1"
@@ -114,30 +261,20 @@ def test_translate_filter_range_exists_mustnot_should() -> None:
     assert "(`a` = :f1) OR (`b` = :f2)" in where4
 
 
-def test_extract_match_multi_and_nested() -> None:
-    assert OceanBaseVectorStore._extract_match(
-        {"multi_match": {"query": "python", "fields": ["heading^3", "content"]}}
-    ) == ("heading", "python")
-    assert OceanBaseVectorStore._extract_match(
-        {"bool": {"must": [{"match": {"name": {"query": "Alice", "operator": "or"}}}]}}
-    ) == ("name", "Alice")
-    assert OceanBaseVectorStore._extract_match({"match": {"content": "hi"}}) == ("content", "hi")
-
-
 def test_registry_and_capabilities() -> None:
-    from zleap.sag.core.adapters import Capability, defaults, registry
+    from aimlab.sag.core.adapters import Capability, defaults, registry
 
     store = registry.create_vector_store("oceanbase")
     assert isinstance(store, defaults.OceanBaseVectorStoreAdapter)
     caps = registry.capabilities("vector", "oceanbase")
     assert Capability.VECTOR_KNN in caps
     assert Capability.FILTERED_KNN in caps
-    assert Capability.LEXICAL_SEARCH not in caps  # LIKE 降级,非真 BM25
+    assert Capability.LEXICAL_SEARCH not in caps  # 静态构造时尚未校验服务版本和全文索引
 
 
 def test_legacy_vector_client_getter_is_removed() -> None:
     """M6 完成后不得再暴露兼容向量客户端 getter。"""
-    import zleap.sag.core.storage as storage
+    import aimlab.sag.core.storage as storage
 
     assert not hasattr(storage, "get_vector_client")
     assert not hasattr(storage, "get_es_client")

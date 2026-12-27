@@ -6,8 +6,8 @@
 
 from __future__ import annotations
 
-from zleap.sag import DataEngine, EngineConfig
-from zleap.sag.config import EmbeddingConfig, LLMConfig
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import EmbeddingConfig, LLMConfig
 
 
 async def test_zero_infra_start_creates_dirs_schema_and_source(tmp_path) -> None:
@@ -32,7 +32,7 @@ async def test_zero_infra_start_creates_dirs_schema_and_source(tmp_path) -> None
 
 
 async def test_zero_infra_uses_lancedb_and_sqlite_adapters(tmp_path) -> None:
-    from zleap.sag.core.adapters import defaults
+    from aimlab.sag.core.adapters import defaults
 
     cfg = EngineConfig(
         storage_mode="normal",
@@ -41,14 +41,14 @@ async def test_zero_infra_uses_lancedb_and_sqlite_adapters(tmp_path) -> None:
         embedding=EmbeddingConfig(model="e"),
     )
     async with DataEngine(cfg) as engine:
-        from zleap.sag.core.adapters.limited import LimitedVectorStore
+        from aimlab.sag.core.adapters.limited import LimitedVectorStore
 
         assert isinstance(engine.resources.vector, LimitedVectorStore)
         assert isinstance(engine.resources.vector.inner, defaults.LanceDBVectorStore)
         assert isinstance(engine.resources.relational, defaults.SqlAlchemyRelationalStore)
         assert engine.resources.relational.provider == "sqlite"
         # 生产路径只暴露正式 VectorStore，不穿透到底层 provider 客户端。
-        from zleap.sag.core.adapters import VectorStore
+        from aimlab.sag.core.adapters import VectorStore
 
         assert isinstance(engine.resources.vector, VectorStore)
 
@@ -57,7 +57,7 @@ async def test_default_entity_types_seeded_and_idempotent(tmp_path) -> None:
     """start() 幂等播种默认实体类型;二次启动不重复插入。"""
     from sqlalchemy import func, select
 
-    from zleap.sag.db.models import EntityType
+    from aimlab.sag.db.models import EntityType
 
     cfg = EngineConfig(
         storage_mode="normal",
@@ -87,7 +87,7 @@ async def test_custom_entity_types_seeded_and_only_new_added(tmp_path) -> None:
     """init 自定义实体类型:内建默认 + 自定义都播种;重启只加新的、已存在跳过。"""
     from sqlalchemy import select
 
-    from zleap.sag.db.models import EntityType
+    from aimlab.sag.db.models import EntityType
 
     data_dir = str(tmp_path / "z")
 

@@ -8,12 +8,12 @@ from typing import Any
 
 import pytest
 
-from zleap.sag.core.storage.repositories.search_scope import get_search_scope
-from zleap.sag.exceptions import AITransientError, LLMStructuredOutputError
-from zleap.sag.modules.search.planning import SearchPlanResolver
-from zleap.sag.modules.search.production import ProductionSearchExecutor
-from zleap.sag.modules.search.registry import SearchProfileRegistry
-from zleap.sag.pipeline import (
+from aimlab.sag.core.storage.repositories.search_scope import get_search_scope
+from aimlab.sag.exceptions import AITransientError, LLMStructuredOutputError
+from aimlab.sag.modules.search.planning import SearchPlanResolver
+from aimlab.sag.modules.search.production import ProductionSearchExecutor
+from aimlab.sag.modules.search.registry import SearchProfileRegistry
+from aimlab.sag.pipeline import (
     EntityRecallOptions,
     GraphSearchOptions,
     QueryProcessingOptions,
@@ -409,7 +409,7 @@ def test_dual_recall_reuses_event_scores_and_returns_answer_paths() -> None:
 
 
 def test_execute_emits_search_stage_summaries(caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.INFO, logger="zleap.sag.search.production")
+    caplog.set_level(logging.INFO, logger="aimlab.sag.search.production")
     options = SearchOptions(strategy="pruned_expand_rff", top_k=3)
     executor, _, _, _ = _executor()
     request = _request(options)
@@ -592,7 +592,7 @@ def test_jev_rank_timeout_propagates_by_default_and_cancels_scoring() -> None:
 def test_jev_http_timeout_propagates_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     import aiohttp
 
-    from zleap.sag.core.ai.jev import JevClient
+    from aimlab.sag.core.ai.jev import JevClient
 
     def timeout(*args: Any, **kwargs: Any) -> Any:
         raise TimeoutError("HTTP request timed out")
@@ -1202,8 +1202,8 @@ def test_pool_degradation_falls_back_to_vector_source() -> None:
 
 
 def test_rank_events_backfills_missing_vector_scores_from_pool() -> None:
-    from zleap.sag.modules.search.base import _SearchExecutionState
-    from zleap.sag.modules.search.pool import PooledCandidateSource
+    from aimlab.sag.modules.search.base import _SearchExecutionState
+    from aimlab.sag.modules.search.pool import PooledCandidateSource
 
     options = SearchOptions(
         strategy="pruned_expand_rff",
@@ -1247,7 +1247,7 @@ def test_production_llm_rank_bounds_candidate_content() -> None:
             self.messages = list(args[0])
             return await super().chat_with_schema(*args, **kwargs)
 
-    from zleap.sag.modules.search.base import _SearchExecutionState
+    from aimlab.sag.modules.search.base import _SearchExecutionState
 
     llm = PromptCapturingLLM()
     executor, _, _, _ = _executor(llm=llm)

@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from zleap.sag.core import resources
-from zleap.sag.core.adapters import defaults
-from zleap.sag.exceptions import ErrorCode, SagError
+from aimlab.sag.core import resources
+from aimlab.sag.core.adapters import defaults
+from aimlab.sag.exceptions import ErrorCode, SagError
 
 
 def _local_config():
-    from zleap.sag import EngineConfig
-    from zleap.sag.config import EmbeddingConfig, LLMConfig
+    from aimlab.sag import EngineConfig
+    from aimlab.sag.config import EmbeddingConfig, LLMConfig
 
     return EngineConfig(
         storage_mode="normal",
@@ -33,7 +33,7 @@ def test_build_container_default_stack() -> None:
 def test_storage_uses_schema_dimensions_not_request_dimensions(monkeypatch, provider):
     from types import SimpleNamespace
 
-    from zleap.sag.config import EmbeddingConfig
+    from aimlab.sag.config import EmbeddingConfig
 
     captured = {}
 
@@ -58,7 +58,7 @@ def test_storage_uses_schema_dimensions_not_request_dimensions(monkeypatch, prov
 
 
 def test_build_container_creates_rerank_adapter_when_configured() -> None:
-    from zleap.sag.config import EmbeddingConfig, EngineConfig, LLMConfig, RerankConfig
+    from aimlab.sag.config import EmbeddingConfig, EngineConfig, LLMConfig, RerankConfig
 
     cfg = EngineConfig(
         storage_mode="normal",
@@ -82,8 +82,8 @@ def test_two_containers_are_isolated() -> None:
 def test_postgres_runtime_passes_independent_connect_and_command_timeouts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from zleap.sag.config import RelationalConfig
-    from zleap.sag.core.storage import runtime
+    from aimlab.sag.config import RelationalConfig
+    from aimlab.sag.core.storage import runtime
 
     captured: dict[str, object] = {}
     sentinel = object()
@@ -155,7 +155,7 @@ async def test_relational_store_closes_even_when_vector_close_fails() -> None:
 
 
 async def test_engine_clears_lifecycle_state_when_close_fails() -> None:
-    from zleap.sag import DataEngine
+    from aimlab.sag import DataEngine
 
     class FailingResources:
         async def aclose(self) -> None:
@@ -181,8 +181,8 @@ async def test_engine_clears_lifecycle_state_when_close_fails() -> None:
 
 
 def test_engine_resources_property_requires_start() -> None:
-    from zleap.sag import DataEngine, EngineConfig
-    from zleap.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
+    from aimlab.sag import DataEngine, EngineConfig
+    from aimlab.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
 
     cfg = EngineConfig(
         storage_mode="normal",
@@ -200,7 +200,7 @@ def test_engine_resources_property_requires_start() -> None:
 
 
 def test_relational_config_accepts_oceanbase() -> None:
-    from zleap.sag.config import RelationalConfig
+    from aimlab.sag.config import RelationalConfig
 
     assert RelationalConfig(provider="oceanbase", port=2881).provider == "oceanbase"
 
@@ -220,7 +220,7 @@ def test_provider_helper_ignores_ai_client_provider() -> None:
 
 def test_provider_helper_reads_engine_config_vector_provider() -> None:
     """EngineConfig 的强类型 vector 配置必须被容器读取。"""
-    from zleap.sag.config import (
+    from aimlab.sag.config import (
         EmbeddingConfig,
         EngineConfig,
         LLMConfig,
@@ -244,7 +244,7 @@ def test_provider_helper_reads_engine_config_vector_provider() -> None:
 
 def test_build_container_respects_vector_provider() -> None:
     """build_container 按强类型 vector 配置构建对应适配器。"""
-    from zleap.sag.config import (
+    from aimlab.sag.config import (
         EmbeddingConfig,
         EngineConfig,
         LLMConfig,
@@ -269,7 +269,7 @@ def test_build_container_respects_vector_provider() -> None:
 
 async def test_relational_ping_wraps_errors_as_storage_error() -> None:
     """ping 失败应包装为 StorageError,带清晰后端提示。"""
-    from zleap.sag.exceptions import StorageError
+    from aimlab.sag.exceptions import StorageError
 
     store = defaults.SqlAlchemyRelationalStore("mysql")
 

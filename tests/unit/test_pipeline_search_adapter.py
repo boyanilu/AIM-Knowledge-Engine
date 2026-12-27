@@ -7,24 +7,28 @@ from typing import Any
 
 import pytest
 
-from zleap.sag._pipeline_adapters import BuiltinSearchAdapter
-from zleap.sag.core.adapters import Capability, Filter
-from zleap.sag.core.adapters.defaults import ESVectorStore, LanceDBVectorStore, PgVectorStoreAdapter
-from zleap.sag.core.storage.repositories.event_entity_repository import EventEntityRepository
-from zleap.sag.core.storage.repositories.event_repository import EventVectorRepository
-from zleap.sag.core.storage.repositories.search_scope import (
+from aimlab.sag._pipeline_adapters import BuiltinSearchAdapter
+from aimlab.sag.core.adapters import Capability, Filter
+from aimlab.sag.core.adapters.defaults import (
+    ESVectorStore,
+    LanceDBVectorStore,
+    PgVectorStoreAdapter,
+)
+from aimlab.sag.core.storage.repositories.event_entity_repository import EventEntityRepository
+from aimlab.sag.core.storage.repositories.event_repository import EventVectorRepository
+from aimlab.sag.core.storage.repositories.search_scope import (
     RepositorySearchScope,
     get_search_scope,
     reset_search_scope,
     set_search_scope,
 )
-from zleap.sag.core.storage.repositories.source_chunk_repository import SourceChunkRepository
-from zleap.sag.modules.search.atomic import AtomicSearchExecutor
-from zleap.sag.modules.search.catalog import builtin_executor_specs
-from zleap.sag.modules.search.orchestrator import SearchOrchestrator
-from zleap.sag.modules.search.planning import SearchPlanResolver
-from zleap.sag.modules.search.registry import SearchExecutorRegistry, SearchProfileRegistry
-from zleap.sag.pipeline import (
+from aimlab.sag.core.storage.repositories.source_chunk_repository import SourceChunkRepository
+from aimlab.sag.modules.search.atomic import AtomicSearchExecutor
+from aimlab.sag.modules.search.catalog import builtin_executor_specs
+from aimlab.sag.modules.search.orchestrator import SearchOrchestrator
+from aimlab.sag.modules.search.planning import SearchPlanResolver
+from aimlab.sag.modules.search.registry import SearchExecutorRegistry, SearchProfileRegistry
+from aimlab.sag.pipeline import (
     EntityRecallOptions,
     EventRecallOptions,
     QueryProcessingOptions,
@@ -729,8 +733,8 @@ async def test_unsupported_output_options_fail_explicitly() -> None:
 
 
 def _atomic_llm_rank_setup(llm, *, include_thought: bool):
-    from zleap.sag.core.prompt.manager import PromptManager
-    from zleap.sag.modules.search.base import _SearchExecutionState
+    from aimlab.sag.core.prompt.manager import PromptManager
+    from aimlab.sag.modules.search.base import _SearchExecutionState
 
     executor = AtomicSearchExecutor(
         repositories=SimpleNamespace(),
