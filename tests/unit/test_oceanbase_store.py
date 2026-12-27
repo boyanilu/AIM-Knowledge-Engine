@@ -64,6 +64,10 @@ async def test_existing_vector_indexes_are_discovered_by_column(monkeypatch) -> 
         async def connect(self):
             yield self
 
+        async def scalar(self, sql):
+            assert str(sql) == "SELECT OB_VERSION()"
+            return "4.3.3.0"
+
         async def execute(self, sql, params=None):
             if str(sql).startswith("SHOW INDEX"):
                 return Result(
@@ -196,16 +200,6 @@ def test_translate_filter_range_exists_mustnot_should() -> None:
     assert "(`a` = :f1) OR (`b` = :f2)" in where4
 
 
-def test_extract_match_multi_and_nested() -> None:
-    assert OceanBaseVectorStore._extract_match(
-        {"multi_match": {"query": "python", "fields": ["heading^3", "content"]}}
-    ) == ("heading", "python")
-    assert OceanBaseVectorStore._extract_match(
-        {"bool": {"must": [{"match": {"name": {"query": "Alice", "operator": "or"}}}]}}
-    ) == ("name", "Alice")
-    assert OceanBaseVectorStore._extract_match({"match": {"content": "hi"}}) == ("content", "hi")
-
-
 def test_registry_and_capabilities() -> None:
     from aimlab.sag.core.adapters import Capability, defaults, registry
 
@@ -214,7 +208,7 @@ def test_registry_and_capabilities() -> None:
     caps = registry.capabilities("vector", "oceanbase")
     assert Capability.VECTOR_KNN in caps
     assert Capability.FILTERED_KNN in caps
-    assert Capability.LEXICAL_SEARCH not in caps  # LIKE 降级,非真 BM25
+    assert Capability.LEXICAL_SEARCH not in caps  # 静态构造时尚未校验服务版本和全文索引
 
 
 def test_legacy_vector_client_getter_is_removed() -> None:

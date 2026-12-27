@@ -13,8 +13,16 @@
 推导：向量后端如实声明的 `capabilities` + 配置事实（`RERANK` 仅在
 `EngineConfig.rerank` 已配置时声明）。因此未配置 rerank 的部署上 rerank 系策略在
 Plan 阶段即被拒（结构化 `MissingSearchCapabilityError`，声明 `fallback_strategy`
-则降级）；无词法后端（pgvector/OceanBase）上，LLM 实体抽取开实体召回的 plan 因
-运行时可能降级到实体名 BM25 而被保守拒绝（同样可 fallback）。
+则降级）。在裸 pgvector 和 V4.3.5 BP1 之前的 OceanBase 上，开启 LLM 实体抽取与
+实体召回的计划可能用到实体名 BM25，因而也需要指定可用的回退策略。
+
+OceanBase MySQL 模式从 V4.3.5 BP1 起，在启动时验证实体、事件、分块表的 7 个
+单列 NGRAM(2) 全文索引。通过后会声明 `LEXICAL_SEARCH`，可在
+`engine.resources.vector.capabilities` 查看。旧试用表缺少索引或分词设置不符时，
+启动会列出受影响的字段。请先备份数据，再重建试用向量库。新表由 `init_schema()`
+创建。双字分词适合中文短语，单字查询可能没有结果。对 128 个字符以内、由英文
+字母或数字组成的词和带连字符或下划线的型号，查询同时检查词边界，避免把
+`oil` 匹配到 `boiler`。
 
 `BuiltinSearchAdapter` 只是 Pipeline Port 的薄适配器，不创建算法，也不接收
 Embedding、LLM、Rerank 或 PromptManager。所有内置算法由 `DataEngine.start()`

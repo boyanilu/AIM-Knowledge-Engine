@@ -38,6 +38,7 @@ result_scored.json
 # Keep internal documents local and track the project guides.
 docs/*
 !docs/aim-compatibility.md
+!docs/oceanbase.md
 !docs/windows-image-paths.md
 
 # OS
