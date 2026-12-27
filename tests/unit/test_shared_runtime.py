@@ -11,6 +11,9 @@ from aimlab.sag.core.adapters import AdapterRegistry, defaults, registry
 from aimlab.sag.exceptions import ConfigError, StateError
 from aimlab.sag.runtime import RuntimeResource
 
+# Schema creation touches real SQLite and LanceDB files on Windows runners.
+_STORAGE_TIMEOUT = 30
+
 
 def _config(path):
     return EngineConfig(
@@ -141,8 +144,11 @@ async def test_cancelled_start_does_not_release_a_different_handle(tmp_path, mon
 
         monkeypatch.setattr(good.resources.relational, "ping", pending)
         startup = asyncio.create_task(bound.start())
-        await asyncio.wait_for(started.wait(), timeout=5)
-        startup.cancel()
+        try:
+            await asyncio.wait_for(started.wait(), timeout=_STORAGE_TIMEOUT)
+        finally:
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
         with pytest.raises(asyncio.CancelledError):
             await startup
         assert await good.source_state("missing") is None
@@ -151,6 +157,23 @@ async def test_cancelled_start_does_not_release_a_different_handle(tmp_path, mon
     await asyncio.wait_for(runtime.aclose(), timeout=5)
     with pytest.raises(StateError):
         await bound.start()
+
+
+async def _cancel_during_cleanup(task, entered, resume, attempts=1):
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=_STORAGE_TIMEOUT)
+        for _ in range(attempts):
+            task.cancel()
+            await asyncio.sleep(0)
+    finally:
+        # Cleanup is shielded from cancellation. Leaving this gate closed on
+        # timeout would strand the task and hang event-loop teardown.
+        resume.set()
+        await asyncio.wait_for(
+            asyncio.gather(task, return_exceptions=True), timeout=_STORAGE_TIMEOUT
+        )
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.parametrize("shared, attempts", [(True, 1), (True, 2), (False, 2)])
@@ -176,13 +199,7 @@ async def test_cancelled_close_finishes_client_shutdown(tmp_path, monkeypatch, s
 
     monkeypatch.setattr(handle.resources.embedding, "close", delayed_close)
     closing = asyncio.create_task(handle.aclose())
-    await asyncio.wait_for(entered.wait(), timeout=5)
-    for _ in range(attempts):
-        closing.cancel()
-        await asyncio.sleep(0)
-    resume.set()
-    with pytest.raises(asyncio.CancelledError):
-        await closing
+    await _cancel_during_cleanup(closing, entered, resume, attempts)
     if runtime:
         await asyncio.wait_for(runtime.aclose(), timeout=5)
     assert closed.is_set()
@@ -203,12 +220,7 @@ async def test_cancel_during_schema_cleanup_detaches_the_released_container(tmp_
 
     monkeypatch.setattr(runtime, "_release", delayed_release)
     initializing = asyncio.create_task(handle.init_schema())
-    await asyncio.wait_for(entered.wait(), timeout=5)
-    initializing.cancel()
-    await asyncio.sleep(0)
-    resume.set()
-    with pytest.raises(asyncio.CancelledError):
-        await initializing
+    await _cancel_during_cleanup(initializing, entered, resume)
     await asyncio.wait_for(runtime.aclose(), timeout=5)
     with pytest.raises(StateError):
         _ = handle.resources
