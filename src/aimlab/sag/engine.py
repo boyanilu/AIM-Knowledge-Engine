@@ -17,6 +17,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any, Never, TypeVar, cast
 
 from aimlab.sag import _bootstrap
+from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag.core import resources
 from aimlab.sag.core.adapters import Capability, VectorDeleteCallback
 from aimlab.sag.exceptions import ConfigError, InvalidInputError, SagError, StateError
@@ -288,13 +289,7 @@ class DataEngine:
     async def _release_resources(self) -> None:
         runtime = getattr(self, "_runtime", None)
         if runtime is not None:
-            # A cancelled caller must not strand a lease or interrupt the last client close.
-            release = asyncio.create_task(runtime._release())
-            try:
-                await asyncio.shield(release)
-            except asyncio.CancelledError:
-                await release
-                raise
+            await runtime._release()
         elif self._resources is not None:
             await self._resources.aclose()
 
@@ -467,7 +462,7 @@ class DataEngine:
             self._started = True
         except BaseException:
             # 启动失败:回滚上下文/资源,不留半初始化状态
-            await self._rollback_start()
+            await finish_on_cancel(self._rollback_start())
             raise
 
     async def _rollback_start(self) -> None:
@@ -497,7 +492,12 @@ class DataEngine:
     @_normalize_errors("aclose")
     async def aclose(self) -> None:
         async with getattr(self, "_lifecycle_lock", nullcontext()):
-            await self._close()
+            if getattr(self, "_components", None) is not None:
+                # External components may need to exit a scope in the task that entered it.
+                await self._close()
+            else:
+                # Keep the lifecycle lock until shutdown and handle detachment both finish.
+                await finish_on_cancel(self._close())
 
     async def _close(self) -> None:
         if not self._started:
@@ -858,7 +858,7 @@ class DataEngine:
             self._session_factory = self._resources.relational.session_factory()
             await self._prepare_schema(explicit_init=True)
         finally:
-            await self._rollback_start()
+            await finish_on_cancel(self._rollback_start())
 
     async def _initialize_storage_schema(self, *, explicit_init: bool) -> None:
         """先扫向量与关系结构，再模式化建整表并复检。"""
@@ -2688,10 +2688,7 @@ class DataEngine:
                 try:
                     # Finish the small checkpoint transaction before releasing the
                     # lease, even when pause arrives during commit/connection cleanup.
-                    return await asyncio.shield(write)
-                except asyncio.CancelledError:
-                    await asyncio.gather(write, return_exceptions=True)
-                    raise
+                    return await finish_on_cancel(write)
                 except (OperationConflictError, ResourceBusyError, StaleFenceError):
                     raise
                 except Exception as exc:

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, TypeVar
 
+from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag.core.adapters.capabilities import Capability
 from aimlab.sag.core.adapters.models import (
     BulkResult,
@@ -185,22 +185,9 @@ class LimitedVectorStore:
             guard() if guard else nullcontext(),
             self._governor.slot(RuntimeResource.VECTOR_WRITE),
         ):
-            work = asyncio.ensure_future(operation())
-            try:
-                return await asyncio.shield(work)
-            except asyncio.CancelledError:
-                # A provider may finish its write after caller cancellation. Keep
-                # deletion behind the guard until that in-flight call is drained.
-                while not work.done():
-                    try:
-                        await asyncio.shield(work)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if not work.cancelled():
-                    work.exception()
-                raise
+            # A provider may complete a dispatched write after cancellation. Keep
+            # deletion behind the guard until that in-flight call is drained.
+            return await finish_on_cancel(operation())
 
     async def upsert(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
         return await self._write(lambda: self.inner.upsert(collection, records))
