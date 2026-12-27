@@ -563,6 +563,30 @@ async def test_elasticsearch_mapping_uses_existing_logical_index_names() -> None
     assert chunk_properties["references"] == {"type": "keyword"}
 
 
+@pytest.mark.parametrize("old", ["implicit", "explicit", "search", "disabled", "missing_standard"])
+async def test_elasticsearch_rejects_incompatible_text_analysis(old: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from aimlab.sag.core.storage.elasticsearch import ElasticsearchClient
+
+    client = object.__new__(ElasticsearchClient)
+    properties = client._mapping_properties("source_chunks", 16)
+    if old == "implicit":
+        properties["content"] = {"type": "text"}
+    elif old == "explicit":
+        properties["content"]["analyzer"] = "standard"
+    elif old == "search":
+        properties["content"]["search_analyzer"] = "standard"
+    elif old == "disabled":
+        properties["content"]["index"] = False
+    else:
+        del properties["content"]["fields"]["standard"]
+    client.index_exists = AsyncMock(return_value=True)
+    client.get_mapping = AsyncMock(return_value={"properties": properties})
+    with pytest.raises(StorageSchemaMismatchError, match="source_chunks.content"):
+        await client.validate_declared_index("source_chunks", 16)
+
+
 def test_elasticsearch_connection_config_applies_bounded_pool_and_keeps_credentials_out_of_url(
     monkeypatch,
 ) -> None:
@@ -710,7 +734,12 @@ def test_vector_mappings_match_declared_index_schema_contract() -> None:
         "index": True,
         "similarity": "cosine",
     }
-    text_keyword = {"type": "text", "fields": {"keyword": {"type": "keyword"}}}
+    text = {
+        "type": "text",
+        "analyzer": "cjk",
+        "fields": {"standard": {"type": "text", "analyzer": "standard"}},
+    }
+    text_keyword = {**text, "fields": {**text["fields"], "keyword": {"type": "keyword"}}}
     expected = {
         "entity_vectors": {
             "entity_id": {"type": "keyword"},
@@ -719,7 +748,7 @@ def test_vector_mappings_match_declared_index_schema_contract() -> None:
             "type": {"type": "keyword"},
             "name": text_keyword,
             "normalized_name": text_keyword,
-            "description": {"type": "text"},
+            "description": text,
             "vector": dense,
             "created_time": {"type": "date"},
         },
@@ -741,8 +770,8 @@ def test_vector_mappings_match_declared_index_schema_contract() -> None:
             "reference": {"type": "object", "enabled": False},
             "extra_data": {"type": "object", "enabled": False},
             "title": text_keyword,
-            "summary": {"type": "text"},
-            "content": {"type": "text"},
+            "summary": text,
+            "content": text,
             "title_vector": dense,
             "content_vector": dense,
             "category": {"type": "keyword"},
@@ -777,7 +806,7 @@ def test_vector_mappings_match_declared_index_schema_contract() -> None:
             "generation_id": {"type": "keyword"},
             "rank": {"type": "integer"},
             "heading": text_keyword,
-            "content": {"type": "text"},
+            "content": text,
             "heading_vector": dense,
             "content_vector": dense,
             "chunk_type": {"type": "keyword"},

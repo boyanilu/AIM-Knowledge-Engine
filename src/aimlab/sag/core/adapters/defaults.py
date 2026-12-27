@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Sequence
 from time import perf_counter
 from typing import Any, Literal, cast
@@ -124,6 +125,21 @@ def _relation_rows(response: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _es_text_fields(collection: str, text: str, fields: list[str]) -> list[str]:
+    """ES cjk drops English stop words and unigrams inside continuous Han text."""
+    from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
+
+    schema = INDEX_SCHEMAS.get(collection)
+    if schema is None or re.search(r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]{2}", text):
+        return fields
+    analyzed = schema.text_fields + schema.text_keyword_fields
+    result = []
+    for field in fields:
+        name, sep, weight = field.partition("^")
+        result.append(f"{name}.standard{sep}{weight}" if name in analyzed else field)
+    return result
+
+
 class _VectorStoreOperations:
     """Neutral contract implemented on top of the current backend client methods."""
 
@@ -238,6 +254,8 @@ class _VectorStoreOperations:
 
             require_capability(self, Capability.LEXICAL_SEARCH, context="VectorQuery.text")
             text_fields = list(request.text_fields or ("content",))
+            if self.provider == "es":
+                text_fields = _es_text_fields(collection, request.text, text_fields)
             lexical = {"multi_match": {"query": request.text, "fields": text_fields}}
             query: dict[str, Any] = lexical
             if filter_query:
