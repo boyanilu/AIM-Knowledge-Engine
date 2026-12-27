@@ -886,3 +886,35 @@ async def test_vector_create_does_not_swallow_unrelated_error() -> None:
             dimensions=16,
             create_missing=True,
         )
+
+
+def test_oceanbase_reflects_ordered_keys_without_trusting_ddl_fragments() -> None:
+    from unittest.mock import Mock
+
+    from aimlab.sag.db.schema import _fk_signature, _oceanbase_keys
+
+    connection = Mock()
+    connection.execute.side_effect = [
+        [
+            ("article", "unique", 0, "data_source_id"),
+            ("article", "unique", 0, "document_id"),
+            ("section", "unique", 1, "article_id"),
+        ],
+        [
+            ("article", "fk", "data_source_id", "source", "id", "RESTRICT", "CASCADE"),
+            ("article", "fk", "tenant", "source", "tenant", "RESTRICT", "CASCADE"),
+        ],
+    ]
+    indexes, foreign = _oceanbase_keys(connection, frozenset({"article", "section"}))
+    assert indexes["article"] == [
+        {"name": "unique", "unique": True, "column_names": ["data_source_id", "document_id"]}
+    ]
+    assert indexes["section"][0]["unique"] is False
+    assert not foreign["section"]
+    assert _fk_signature(foreign["article"][0]) == (
+        ("data_source_id", "tenant"),
+        "source",
+        ("id", "tenant"),
+        "RESTRICT",
+        "CASCADE",
+    )

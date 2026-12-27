@@ -27,15 +27,97 @@ def test_helpers_types_and_literal() -> None:
     assert ob._doc_id({"chunk_id": "c1"}) == "c1"
 
 
-def test_add_column_and_vector_index_sql() -> None:
+def test_vector_ddl_uses_declared_width_and_table_local_index_names() -> None:
+    from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
+
+    assert ob._col_type([1, 2, 3], declared=True) == "VECTOR(3)"
+    for table, schema in INDEX_SCHEMAS.items():
+        names = set()
+        for column in schema.vector_fields:
+            sql = OceanBaseVectorStore._vector_index_sql(table, column)
+            name = sql.split("`")[1]
+            assert name not in names and len(name) <= 25
+            assert f"ON `{table}`(`{column}`) WITH (distance=cosine, type=hnsw)" in sql
+            names.add(name)
+
+
+async def test_existing_vector_indexes_are_discovered_by_column(monkeypatch) -> None:
+    from contextlib import asynccontextmanager
+
+    from aimlab.sag.core.storage.index_schemas import declared_schema_document
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self.rows
+
+        def fetchall(self):
+            return self.rows
+
+    class DB:
+        @asynccontextmanager
+        async def connect(self):
+            yield self
+
+        async def execute(self, sql, params=None):
+            if str(sql).startswith("SHOW INDEX"):
+                return Result(
+                    [
+                        {
+                            "Index_type": "VECTOR",
+                            "Column_name": "content_vector",
+                            "Comment": "available",
+                            "Visible": "YES",
+                        },
+                        {
+                            "Index_type": "VECTOR",
+                            "Column_name": "heading_vector",
+                            "Comment": "unavailable",
+                        },
+                        {
+                            "Index_type": "VECTOR",
+                            "Column_name": "heading_vector",
+                            "Comment": "available",
+                            "Visible": "NO",
+                        },
+                        {"Index_type": "BTREE", "Column_name": "id", "Comment": "available"},
+                    ]
+                )
+            assert params["table"] == "source_chunks"
+            rows = [("id", "varchar(255)", "PRI")]
+            for name, value in declared_schema_document("source_chunks", 16).items():
+                kind = ob._col_type(value)
+                rows.append((name, "bigint(20)" if kind == "bigint" else kind, ""))
+            return Result(rows)
+
+    async def exists(table):
+        return True
+
+    store = OceanBaseVectorStore()
+    monkeypatch.setattr(store, "_table_exists", exists)
+    monkeypatch.setattr(store, "_engine", DB)
+    store._approx_cols = {"source_chunks.heading_vector", "entity_vectors.vector"}
+    await store.validate_declared_table("source_chunks", 16)
+    assert store._approx_cols == {"source_chunks.content_vector", "entity_vectors.vector"}
+
+
+def test_projection_preserves_vector_precision_and_decodes_json() -> None:
+    projected = ob._select_columns("source_chunks", ["id", "content_vector", "references"])
     assert (
-        OceanBaseVectorStore._add_column_sql("entity_vectors", "vector", VEC)
-        == "ALTER TABLE `entity_vectors` ADD COLUMN `vector` VECTOR(16)"
+        projected
+        == "`id`, ARRAY_MAP(x -> CAST(x AS DOUBLE), `content_vector`) AS `content_vector`, `references`"
     )
-    assert OceanBaseVectorStore._vector_index_sql("entity_vectors", "vector") == (
-        "CREATE VECTOR INDEX `entity_vectors_vector_vidx` ON `entity_vectors`(`vector`) "
-        "WITH (distance=cosine, type=hnsw)"
-    )
+    data = {"content_vector": "[0.3123456835746765]", "references": '["a"]', "content": "[0]"}
+    assert ob._decode_row("source_chunks", data) == {
+        "content_vector": [0.3123456835746765],
+        "references": ["a"],
+        "content": "[0]",
+    }
 
 
 def test_upsert_sql_mysql_on_duplicate_key() -> None:
@@ -71,7 +153,7 @@ def test_knn_sql_exact_and_approximate() -> None:
 def test_knn_sql_with_where() -> None:
     store = OceanBaseVectorStore()
     sql = store._knn_sql("t", "vector", [1.0], ["id"], "`data_source_id` = :f1", 3)
-    assert "WHERE `data_source_id` = :f1" in sql
+    assert "WHERE `data_source_id` = :f1 AND `vector` IS NOT NULL" in sql
 
 
 def test_translate_filter_term_terms_bool() -> None:
@@ -86,7 +168,7 @@ def test_translate_filter_term_terms_bool() -> None:
             }
         }
     )
-    assert "`data_source_id` IN (:f1, :f2)" in where
+    assert "BINARY `data_source_id` IN (:f1, :f2)" in where
     assert "(`active` = 0 OR `active` IS NULL)" in where
     assert params["f1"] == "s1" and params["f2"] == "s2"
 
@@ -94,7 +176,7 @@ def test_translate_filter_term_terms_bool() -> None:
 def test_translate_filter_id_alias_and_keyword() -> None:
     store = OceanBaseVectorStore()
     where, params = store._translate_filter({"term": {"_id": "x"}})
-    assert where == "`id` = :f1" and params["f1"] == "x"
+    assert where == "BINARY `id` = :f1" and params["f1"] == "x"
     # ES 的 name.keyword 子字段映射到扁平 schema 的基础列 name
     where2, _ = store._translate_filter({"term": {"name.keyword": "Alice"}})
     assert where2 == "`name` = :f1"

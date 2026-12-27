@@ -150,7 +150,7 @@ class _VectorStoreOperations:
             found: dict[str, VectorRecord] = {}
             options = (
                 {"include_vector": True}
-                if self.provider in {"lancedb", "pgvector", "paradedb"}
+                if self.provider in {"lancedb", "pgvector", "paradedb", "oceanbase"}
                 else {}
             )
             for document in await batched(collection, list(ids), **options):
@@ -173,6 +173,8 @@ class _VectorStoreOperations:
         source_kwargs: dict[str, object] = {}
         if self.provider == "es" and not request.include_vectors:
             source_kwargs["source_excludes"] = ["vector", "*_vector"]
+        if self.provider == "oceanbase" and request.include_vectors:
+            source_kwargs["include_vector"] = True
         raw_hits: list[dict[str, Any]]
         if request.vector is not None:
             raw_hits = await self._raw().vector_search(
