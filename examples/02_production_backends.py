@@ -1,19 +1,9 @@
-"""生产后端 —— 数据库可切换 + 初始化。
+"""Run the sample pipeline against a disposable server database.
 
-同一条 ingest → extract → search 管线,靠环境变量 ``SAG_BACKEND`` 选后端;切换只改配置,
-业务代码不变。三种可选:
-
-    mysql_es    MySQL(关系)+ Elasticsearch(向量/全文)   python -m pip install ".[mysql,es]"
-    postgres    单个 PostgreSQL(关系 + pgvector 向量)      python -m pip install ".[postgres]"
-    oceanbase   单个 OceanBase(SQL + 向量,V4.3.3+)         python -m pip install ".[mysql]"
-
-准备:
-    # 在仓库根目录安装上方对应的 extra，并准备好相应的数据库服务。
-    export OPENAI_API_KEY=sk-... LLM_MODEL=... EMBEDDING_MODEL=...   # 见 01_quickstart
-    export EMBEDDING_SCHEMA_DIMENSIONS=1024   # 必须与所选模型输出维度一致
-    SAG_BACKEND=postgres python examples/02_production_backends.py
-
-初始化:生产后端需显式 ``init_schema()`` 建表一次(SQLite 会在 start() 自动完成)。
+Set SAG_BACKEND to mysql_es, postgres or oceanbase. Install the corresponding
+extra (mysql,es / postgres / mysql) and review the connections in build_config.
+Set the model credentials from the quick start and EMBEDDING_SCHEMA_DIMENSIONS
+to the actual vector width. This example initializes tables and writes data.
 """
 
 from __future__ import annotations
@@ -59,10 +49,9 @@ def _embedding() -> EmbeddingConfig:
 
 
 def build_config(backend: str) -> EngineConfig:
-    """按后端名构建配置 —— 切换数据库只改这里,管线代码不变。"""
     llm, embedding = _llm(), _embedding()
 
-    if backend == "mysql_es":  # MySQL 关系 + Elasticsearch 向量
+    if backend == "mysql_es":
         return EngineConfig(
             storage_mode="normal",
             relational=RelationalConfig(
@@ -77,7 +66,7 @@ def build_config(backend: str) -> EngineConfig:
             llm=llm,
             embedding=embedding,
         )
-    if backend == "postgres":  # 单个 PostgreSQL:关系 + pgvector 向量
+    if backend == "postgres":
         connection = PostgresConnectionConfig(
             host=os.getenv("PG_HOST", "localhost"),
             port=int(os.getenv("PG_PORT", "5432")),
@@ -92,7 +81,7 @@ def build_config(backend: str) -> EngineConfig:
             llm=llm,
             embedding=embedding,
         )
-    if backend == "oceanbase":  # 单个 OceanBase:SQL + 向量(V4.3.3+)
+    if backend == "oceanbase":  # OceanBase 4.3.3 or later
         return EngineConfig(
             storage_mode="normal",
             relational=RelationalConfig(
@@ -115,7 +104,7 @@ def build_config(backend: str) -> EngineConfig:
             llm=llm,
             embedding=embedding,
         )
-    raise SystemExit(f"未知 SAG_BACKEND={backend};可选 mysql_es / postgres / oceanbase")
+    raise SystemExit(f"Unknown SAG_BACKEND={backend}. Choose mysql_es, postgres or oceanbase.")
 
 
 async def main() -> None:
@@ -125,7 +114,7 @@ async def main() -> None:
     )
 
     engine = DataEngine(config)
-    await engine.init_schema()  # 首次显式初始化，可在 start() 之前调用
+    await engine.init_schema()
     async with engine:
         ingest = await engine.ingest(SAMPLE)
         print(f"✓ ingested {ingest.chunk_count} chunks  (source={ingest.data_source_id})")
@@ -135,7 +124,7 @@ async def main() -> None:
             SearchRequest(
                 query="Who founded Acme?",
                 scope=SearchScope(data_source_ids=(extract.data_source_id,)),
-                # 单库 pgvector 和 OceanBase 缺少 BM25，显式回退到向量检索。
+                # Use vector search when the backend lacks BM25.
                 options=SearchOptions(
                     strategy="full_expand", fallback_strategy="vector", top_k=5, return_type="chunk"
                 ),

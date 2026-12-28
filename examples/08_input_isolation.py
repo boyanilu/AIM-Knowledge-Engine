@@ -1,7 +1,6 @@
-"""Two ordinary inputs in a fixed storage range: pause A, finish B, resume A.
+"""Pause one input, finish a second and resume the first in the same store.
 
-Set SAG_STORAGE_MODE=normal and the standard model/embedding environment variables,
-then run: python packages/sag/examples/08_input_isolation.py
+Set the variables in api.md, then run uv run --no-sync python examples/08_input_isolation.py.
 """
 
 from __future__ import annotations

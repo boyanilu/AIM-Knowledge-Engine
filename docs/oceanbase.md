@@ -1,27 +1,13 @@
-# OceanBase 向量和全文索引
+# OceanBase vector and full-text indexes
 
-引擎支持 OceanBase 的 MySQL 模式。请安装 `aimlab-sag[mysql]`，使用独立试用库，先用 `DataEngine.init_schema()` 建表，再启动引擎。请备份关系数据、向量库和附件，验证新库后再切换。回退时切回原有版本及其对应的库。
+Use OceanBase in MySQL mode with `aimlab-sag[mysql]`. Start with a separate
+database and run `await engine.init_schema()` before opening it. For an existing
+trial, follow the [upgrade and rollback steps](aim-compatibility.md#upgrading-from-002).
 
-## 启动检查
+## Version checks
 
-- 使用 `SELECT OB_VERSION()` 获取 OceanBase 版本。兼容层的 `VERSION()` 可能带有 MySQL 版本前缀。
-- 向量索引按实际列名、可见性和可用状态识别。新建索引名采用 `v_列名`。重启后，已有可用索引仍能参与查询。没有索引的列使用精确距离计算，初始化日志会提示创建失败的原因。
-- 4.3.5.1 及以上的普通模式在初始化新表时创建 7 个单列全文索引。实体使用 `name`、`normalized_name`，事件使用 `title`、`summary`、`content`，分块使用 `heading`、`content`。启动校验检查列、分词器、词元长度和状态。缺失索引会报告具体字段，旧试用库需在新库重建。低版本保留向量查询。
-- 部署时通过已启动引擎的 `engine.resources.vector.capabilities` 确认 `Capability.LEXICAL_SEARCH` 是否可用。JEV 等外部服务仍需单独配置。
-
-### 向量版本差异
-
-在 MySQL 模式的独立 CE 租户上，用 4、2,560 和 4,096 维向量执行了重复写入和读回验证。检索是否使用近似索引还取决于租户的向量内存配置、列宽和现有索引状态。
-
-| 实测版本 | 余弦检索 | 快照、重建和图片导出 |
-| --- | --- | --- |
-| 4.3.3.0、4.3.3.1、4.3.4.1 | 支持精确计算。测试环境拒绝创建余弦 HNSW 索引，宽度超过 2,000 时另有限制。 | 使用兼容写入和分量读取。 |
-| 4.3.5.0 | 三种宽度都能创建余弦索引。 | 该版本仍不支持所需的 `ARRAY_MAP` 表达式，继续使用兼容路径。 |
-| 4.3.5.1、4.3.5.6 | 支持余弦索引。 | 将向量元素投影为 DOUBLE 后读取。 |
-
-直接读取 `VECTOR` 的文本结果只保留六位有效数字。兼容路径在同一条查询中分两部分传输每个元素，在客户端恢复 float32 数值。宽向量的导出会增加传输和计算开销。普通近邻查询仍直接对原始列计算距离。升级到支持全文检索的版本时，请在新库重建所需索引并验证查询。
-
-可在试用库中运行以下只读检查。向量列及全文列以 `SHOW INDEX` 返回的逻辑列为准。
+Use `OB_VERSION()` because `VERSION()` can include a MySQL compatibility prefix.
+Inspect the logical columns of a table that exists in your deployment.
 
 ```sql
 SELECT OB_VERSION();
@@ -29,10 +15,38 @@ SHOW INDEX FROM event_vectors_wide;
 SHOW CREATE TABLE event_vectors_wide;
 ```
 
-## 查询行为
+| Tested CE versions | Cosine search | Vector exports and rebuilds |
+| --- | --- | --- |
+| 4.3.3.0, 4.3.3.1, 4.3.4.1 | Exact distance when cosine HNSW is unavailable. Widths above 2,000 have extra restrictions. | Read each component in two parts. |
+| 4.3.5.0 | Cosine indexes supported. | Keep the compatibility read path because `ARRAY_MAP` is unavailable. |
+| 4.3.5.1, 4.3.5.6 | Cosine indexes supported. | Project components as `DOUBLE`. |
 
-全文检索采用内置 NGRAM，词元长度为 2。中文单字可能查不到。英文词和带连字符的型号会额外检查词边界，减少短词匹配到长词内部的情况。多字段查询使用各字段加权相关性的最大值，按记录 ID 打破平局。分页前各字段先应用相同的范围条件。每列先取 `offset + limit` 条候选，再合并排序。
+These checks covered 4, 2,560 and 4,096 dimensions. Index availability depends
+on column width, tenant memory and index status. The engine checks the indexed
+column, visibility and usability on restart. It names new indexes `v_<column>`
+and logs creation failures. Missing indexes use exact distance.
 
-在 OceanBase CE 4.3.5.6 上，以 509 条合成记录测试事件的三个字段。直接用 `OR` 合并 `MATCH` 会触发全表扫描。分列使用 `UNION ALL` 后，执行计划显示三次 `TEXT RETRIEVAL SCAN` 和一次按主键读取。部署时可以用实际查询的 `EXPLAIN` 核对索引选择。
+Direct `VECTOR` text output retains only six significant digits. The compatibility
+path reconstructs float32 values on the client, increasing transfer costs for wide
+vectors. Ordinary nearest-neighbor queries operate on the stored column.
 
-同一台开发机上，双列全文索引的热表每批写入 10 条记录，交错测量 10 批，NGRAM 的中位耗时为 393 毫秒，无全文索引时为 339 毫秒。另一组逐条交错测试中，IK 的中位耗时为 3781 毫秒，NGRAM 为 203 毫秒。测试期间有并行负载，选型时需按实际语料重新测量。
+## Lexical search
+
+In normal mode, 4.3.5.1 (BP1) and later validate seven single-column NGRAM(2)
+indexes at startup. Earlier versions support vector search only.
+
+| Table | Required text fields |
+| --- | --- |
+| Entities | `name`, `normalized_name` |
+| Events | `title`, `summary`, `content` |
+| Chunks | `heading`, `content` |
+
+Check `Capability.LEXICAL_SEARCH` in `engine.resources.vector.capabilities` after
+startup. A missing index, wrong tokenizer, incorrect token length or unusable
+index requires rebuilding the affected trial store. Configure JEV separately.
+
+Two-character tokens can miss a single Han character. Short ASCII words and
+model numbers with hyphens or underscores also use word boundaries, so `oil`
+does not match `boiler`. Each field applies the same scope and takes
+`offset + limit` candidates. Results use the best weighted score per record
+and break ties by ID. Check `EXPLAIN` for a text retrieval scan per field.

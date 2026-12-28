@@ -96,7 +96,7 @@ dev        = [
 [project.urls]
 Homepage      = "https://github.com/boyanilu/AIM-Knowledge-Engine"
 Repository    = "https://github.com/boyanilu/AIM-Knowledge-Engine"
-Documentation = "https://github.com/boyanilu/AIM-Knowledge-Engine/blob/main/api.zh-CN.md"
+Documentation = "https://github.com/boyanilu/AIM-Knowledge-Engine/blob/main/api.md"
 Issues        = "https://github.com/boyanilu/AIM-Knowledge-Engine/issues"
 Upstream      = "https://github.com/Zleap-AI/zleap/tree/main/packages/sag"
 
