@@ -43,9 +43,11 @@ def test_elasticsearch_negates_the_union_of_all_managed_ids():
     assert [key for item in groups for key in item["terms"]["source_id"]] == managed
 
 
-@pytest.mark.parametrize("per_partition", [2, 120])
-def test_es_bounds_clauses_across_all_partitions_before_ranking(per_partition):
-    partitions = tuple(f"p{i}" for i in range(100))
+@pytest.mark.parametrize(
+    ("count", "per_partition", "budget"), [(1, 100, 100), (100, 2, 800), (100, 120, 800)]
+)
+def test_es_bounds_clauses_across_all_partitions_before_ranking(count, per_partition, budget):
+    partitions = tuple(f"p{i}" for i in range(count))
     active = tuple(
         ActiveGeneration(owner, f"s{i}", f"{owner}-{i}")
         for owner in partitions
@@ -65,8 +67,8 @@ def test_es_bounds_clauses_across_all_partitions_before_ranking(per_partition):
             for child in node["bool"].get(key, ())
         )
 
-    # Small ES nodes allow just 1,024 clauses, including the caller's query.
-    assert leaf_count(query) < 800
+    # Group medium lists too. Small ES nodes allow just 1,024 clauses in total.
+    assert leaf_count(query) < budget
 
 
 def test_large_generation_snapshot_preserves_pairs_and_unmanaged_inputs():

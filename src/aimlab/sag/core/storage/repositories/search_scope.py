@@ -155,9 +155,9 @@ def active_generation_vector_filter(scope: ActiveGenerationScope) -> Filter:
     for data_source_id, source_id in scope.managed_sources:
         managed_by_source.setdefault(data_source_id, set()).add(source_id)
 
-    # The ES clause budget includes each partition's unmanaged inputs as
-    # well as each generation. Leave room for the rest of the search query.
-    compact = len(scope.generations) + len(scope.data_source_ids) > 192
+    # Keep direct comparisons for short lists. Group across partitions before
+    # repeated ORs dominate LanceDB and pgvector scans or hit ES clause limits.
+    compact = len(scope.generations) > 32
     active: dict[str, list[tuple[str, str]]] = {}
     branches: list[Filter] = []
     for item in scope.generations:
