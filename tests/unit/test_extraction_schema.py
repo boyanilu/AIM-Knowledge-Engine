@@ -234,11 +234,7 @@ def test_extraction_provider_schema_requires_fields_preserving_local_defaults(mo
 
 
 def test_grounding_heuristic_is_gone_and_input_items_is_not_accepted() -> None:
-    """`content_not_grounded` 词元重叠启发式已整体移除（见 CHANGELOG / ISSUES.md B-3）。
-
-    与输入毫无字面重叠的内容（原先必被拒）现在必须通过；`input_items=` 参数不再存在，
-    传入应直接 TypeError，而不是被静默忽略掉——静默忽略会让调用方以为防线还在。
-    """
+    """Accept events without token overlap and reject the removed input_items argument."""
     unrelated = _rich_event(
         title="OpenAI 发布模型",
         content="OpenAI 正式发布 GPT-5 大语言模型。",

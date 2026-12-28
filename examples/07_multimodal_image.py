@@ -1,26 +1,10 @@
-"""Exercise the complete Markdown image pipeline with ``mineru.jpg``.
+"""Index Markdown images, extract events and search the resulting chunks.
 
-The example runs the public production path end to end::
+In this engine worktree's .env, set the variables in api.md and VLM_MODEL.
+The example reads mineru.jpg, fetches HTTPBin images, calls the configured
+models and writes to the selected stores. Use disposable storage.
 
-    Markdown parse -> VLM enrichment -> chunk -> index -> event extraction -> search
-
-It loads the repository root ``.env`` explicitly. Configure at least::
-
-    STORAGE_MODE=normal
-    OPENAI_API_KEY=sk-...
-    OPENAI_BASE_URL=http://192.168.110.11:32768/v1
-    LLM_MODEL=Qwen3.6-35B-A3B-FP8
-    VLM_MODEL=Qwen3.6-35B-A3B-FP8
-    EMBEDDING_MODEL=your-embedding-model
-
-``VLM_API_KEY`` and ``VLM_BASE_URL`` are optional. When omitted, they fall
-back to the corresponding LLM/OpenAI credentials. Process environment variables
-override values from ``.env``. Run from the repository root::
-
-    uv run --package aimlab-sag python packages/sag/examples/07_multimodal_image.py
-
-The configured relational and vector backends receive real data. Each run uses
-the engine's newly created data-source scope, whose IDs are printed for inspection.
+    uv run --no-sync python examples/07_multimodal_image.py
 """
 
 from __future__ import annotations
@@ -38,11 +22,11 @@ from aimlab.sag.pipeline import (
     SearchScope,
 )
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ENV_FILE = PROJECT_ROOT / ".env"
 IMAGE = Path(__file__).with_name("mineru.jpg")
 MARKDOWN = Path(__file__).with_name("http_https.md")
-QUERY = "MinerU-Diffusion 图片展示了哪些模块和处理流程？"
+QUERY = "Which modules and processing steps does the MinerU-Diffusion diagram show?"
 
 
 def _preview(value: str, limit: int = 500) -> str:
@@ -93,7 +77,10 @@ async def main() -> None:
         event_ref = await engine.extract(
             chunk_ref,
             ExtractionOptions(
-                custom_prompt="提取图片中明确表达的模型结构、模块关系和处理流程事项。",
+                custom_prompt=(
+                    "Extract the model architecture, module relationships and processing steps "
+                    "explicitly shown in the diagram."
+                ),
                 max_retries=3,
             ),
         )

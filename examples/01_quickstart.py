@@ -1,20 +1,8 @@
-"""Quickstart —— 零基础设施(SQLite + LanceDB,无需任何服务)。
+"""Index a sample article, extract events and search with SQLite and LanceDB.
 
-运行前只需设置 LLM/Embedding 的标准环境变量:
-
-    export OPENAI_API_KEY=sk-...
-    # storage_mode is injected directly below; no legacy local/saas value is accepted.
-    export OPENAI_BASE_URL=https://your-gateway/v1     # 可选(默认 OpenAI 官方)
-    export LLM_MODEL=qwen3.6-flash
-    export EMBEDDING_MODEL=bge-large-en-v1.5
-
-然后:
-
-    python -m pip install .
-    python examples/01_quickstart.py
-
-数据沿用原有默认位置 ``./.zleap/``：``sag.db`` + ``lancedb/``。
-``storage_mode`` 只选择 schema，不自动改写存储路径；首次运行自动建表。
+Set OPENAI_API_KEY, LLM_MODEL and EMBEDDING_MODEL for a shared endpoint.
+For a custom service set OPENAI_BASE_URL. Run from the worktree root with
+`uv run --no-sync python examples/01_quickstart.py`. Data goes to ./.zleap/.
 """
 
 from __future__ import annotations
@@ -38,7 +26,6 @@ SAMPLE = str(Path(__file__).parent / "sample_article.md")
 async def main() -> None:
     config = EngineConfig(
         storage_mode="normal",
-        # 密钥/端点用标准命名从环境读取;embedding 未单独配则自动回退 LLM 的 key/url
         llm=LLMConfig(
             api_key=os.environ["OPENAI_API_KEY"],
             base_url=os.getenv("OPENAI_BASE_URL"),
@@ -47,11 +34,9 @@ async def main() -> None:
         embedding=EmbeddingConfig(
             model=os.environ.get("EMBEDDING_MODEL", "bge-large-en-v1.5"),
         ),
-        # 默认 vector.provider="lancedb"、关系库 SQLite、data_dir="./.zleap"(均可省略)
-        # data_dir 是最终存储目录，不要把 storage_mode 再拼进路径。
     )
 
-    async with DataEngine(config) as engine:  # start() 自动建本地库表
+    async with DataEngine(config) as engine:
         ingest = await engine.ingest(SAMPLE)
         print(f"✓ ingested {ingest.chunk_count} chunks  (source={ingest.data_source_id})")
 

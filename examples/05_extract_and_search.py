@@ -1,16 +1,9 @@
-"""Command-line example for extracting events and searching persisted events.
+"""Save extracted events and their search scope in a reusable JSON manifest.
 
-Configure the engine through environment variables or an env file. The minimum
-configuration is documented in the repository ``.env.example``.
+Set the variables in api.md or pass --env-file to each command.
 
-Examples::
-
-    python examples/05_extract_and_search.py extract article.md --env-file .env
-    python examples/05_extract_and_search.py search "Who led the round?" \
-        --scope extracted_events.json --env-file .env
-
-The extract command writes both the portable events and the search scope to a
-JSON manifest. The search command can consume that manifest directly.
+    uv run --no-sync python examples/05_extract_and_search.py extract examples/sample_article.md
+    uv run --no-sync python examples/05_extract_and_search.py search "Who led the round?" --scope extracted_events.json
 """
 
 from __future__ import annotations
@@ -51,7 +44,7 @@ STRUCTURED_OUTPUT_MODES = ("json_schema", "json_object", "prompt_only")
 ENTITY_EXTRACTION_MODES = ("disabled", "rewrite", "llm", "lexical")
 RANKING_METHODS = ("vector", "weighted", "rrf", "rerank", "llm")
 LLM_PROMPT_NAMES = ("llm_rank_events", "select_useful_relations_local")
-# 与 pruned_expand_llm 的 profile 默认值一致，只有偏离它时才需要下发 ranking 覆盖。
+# Match the default for pruned_expand_llm.
 DEFAULT_LLM_PROMPT_NAME = LLM_PROMPT_NAMES[0]
 
 
