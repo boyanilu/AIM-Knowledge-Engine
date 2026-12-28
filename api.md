@@ -59,6 +59,8 @@ uses `full_expand` and reads `result.events`.
 
 - Supply at least one authorized data source in [SearchScope](src/aimlab/sag/pipeline/contracts.py).
   An empty `source_ids` tuple leaves every document in those data sources eligible.
+  A custom creator resolver must preserve or narrow explicit document and source
+  type filters. Clearing a supplied filter raises `invalid_search_scope_resolution`.
 - Choose a [search profile](src/aimlab/sag/modules/search/profiles.py) and
   [output options](src/aimlab/sag/pipeline/options.py). Inspect `result.stats["strategy"]`
   for the requested and resolved strategies and any fallback reason.
@@ -69,10 +71,18 @@ uses `full_expand` and reads `result.events`.
 - For scoped vector recall, pass a string or vector to `engine.recall_vectors`
   with `sources={data_source_id: allowed_source_ids}`. Here `()` allows no
   documents and `None` allows all visible documents in that source.
+  Lite storage omits chunk embeddings. Use `return_type="event"` in that mode.
+  A nonempty chunk request is rejected before calling the embedding service.
 - For stable pages, call `search_page` with [SearchPageRequest](src/aimlab/sag/queries.py).
   Resume with `cursor=page.next_cursor` and `cursor_request=request` until the cursor is empty.
 - Use `read_chunk`, `read_evidence`, `read_outline` and `read_graph` for
   [stored records](src/aimlab/sag/records.py) in the bound data source.
+- Published [readers](src/aimlab/sag/readers/) reject negative limits. For
+  entity context, the newest events by creation time come first. IDs break ties.
+  Events at either endpoint of an inclusive timeline are counted.
+- Search captures the active input and generation together. Both must match
+  before ranking. Elasticsearch uses indexed terms even for large manifests.
+  Keep source and generation IDs as scalar keywords with exact matching.
 
 ## Durable operations
 
@@ -81,8 +91,57 @@ and use `process_source`, `delete_source` or `delete_data_source` with the match
 [operation request](src/aimlab/sag/operations.py).
 Persist the operation ID, idempotency key and request digest. Check
 `get_operation_status(operation_id)` before retrying the same request.
+An expired duplicate delivery leaves a running lease intact. After cancellation,
+retry a failed attempt only when its receipt marks it retryable. If a range
+deletion is pending, resume it before calling `ensure_data_source` to recreate
+the owner. An early provisioning attempt raises `ResourceBusyError`.
 The [recovery tests](tests/integration/test_input_isolation_recovery.py) show how
 to resume interrupted work without duplicating writes.
+
+For `document_configuration_digest`, both custom model adapters must return a
+usable `reuse_identity()`. A missing identity raises `ServiceUnavailableError`
+with component `model_identity`. The engine closes each temporary adapter when
+it provides a synchronous or asynchronous `close` or `aclose` method.
+
+When restoring a [partition](src/aimlab/sag/partitions.py), supply a nonempty
+source ID for chunks and events. Exclude soft-deleted events and make sure every
+chunk reference names a row in the import. Repeated keys in a replayed prefix
+are rejected even when split across batches.
+
+## Vector storage
+
+Use a nonempty `VectorRecord.id`. Any `id` or `_id` in the payload must agree
+with it. These names are reserved in vector fields. For `insert_many`, pass unique IDs and check
+both `succeeded_ids` and `failed_items` on the returned receipt. On local LanceDB
+an upsert keeps the last value for each repeated ID in a batch. Replaying a write
+also collapses older duplicate rows for the rewritten keys. The file lock covers
+writers sharing a local directory. Remote object stores need external coordination.
+
+`aimlab.sag.storage.valid_cosine_vector(vector, dimensions)` checks that a list
+or tuple has the expected width and remains finite and nonzero at float32
+precision. Pass `None` to skip the width check. Vector rebuild verification
+uses the physical schema when the configured width is absent.
+
+The [rebuild helpers](src/aimlab/sag/vector_rebuild.py) require normal storage
+mode. Verification covers both chunk fields, both event fields, the entity
+vector and the relation vector. A missing role fails verification even when
+another field on the same record has the correct dimensions.
+
+Keep the original and candidate LanceDB directories separate. Neither may
+contain the other. In the default layout, pass the original configuration
+with `data_dir/lancedb` to `discard_vector_generation`. Hosts with custom
+layouts manage local directory retirement themselves.
+
+For Elasticsearch, keep `_source` enabled for all declared fields. A first
+write needs a known embedding width or at least one valid vector to establish
+the mapping. After that, individual vector fields may be null. Searches and
+refreshes report partial shard failures to the caller.
+
+In `read_vector_batches`, use vector column names for both `fields` and
+`required_fields`. The latter omits rows with nulls in the named columns.
+Server adapters preserve a consistent Arrow type for each declared vector
+throughout a read. If the first batch is all null and the width is unknown,
+the stream uses variable-length float32 lists.
 
 ## Images
 

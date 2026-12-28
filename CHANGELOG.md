@@ -1,5 +1,40 @@
 # AIM Knowledge Engine changelog
 
+## 0.1.1
+
+- **Recovery** keeps an active lease when a duplicate delivery has expired.
+  Cancellation releases the claimed attempt for retry. Rejected writes leave no
+  new owner, and explicit provisioning rejects a range with pending cleanup.
+  Concurrent first inputs on MySQL share the same data source manifest.
+  Interrupted SQLite reads release cursors before cancellation propagates.
+  Transient embedding and database failures keep their retry status.
+- **Local storage** serializes concurrent LanceDB merges across processes.
+  Rewriting a duplicated key repairs its extra copies. Insert-only batches report
+  the IDs already present. Built-in vector stores reject ambiguous record IDs.
+  SQLite activates WAL after schema validation. Custom LanceDB layouts own
+  the cleanup of their generations.
+- **Retrieval** preserves document and type restrictions in custom scope resolution.
+  Large searches filter active input and generation pairs before ranking on all
+  built-in stores. Elasticsearch uses native terms for large manifests.
+  Vector recall and rebuild checks reject unusable float32 embeddings.
+  PostgreSQL excludes null vectors from nearest neighbors and honors event filters.
+  ParadeDB reports physical dimensions and OceanBase honors field projections.
+  Elasticsearch checks exact ownership fields, stored projections and shard results.
+- **Published reads** keep early published articles readable, break ordering ties
+  by ID and count events at exact time boundaries. Negative page sizes are rejected.
+- **Images** distinguish assets that share a display ID during fingerprint recovery.
+  An Elasticsearch bulk response containing a permanent error stops batch retries.
+- **Transfers** reject repeated keys, missing input IDs, deleted events and dangling
+  chunk references. Replay compares timestamps at the destination column's precision.
+  Cleanup of unpublished SQLite imports also works when foreign keys are off.
+- **Connections** preserve spaces in SQL credentials and support optional model
+  cleanup hooks. The OpenAI SDK minimum is 1.55.3 for compatibility with httpx 0.28.
+
+Stop all local writers before switching versions. Check custom Elasticsearch
+mappings against the [storage requirements](api.md#vector-storage).
+Retry the affected writes to repair duplicate rows. No bulk migration is required
+from 0.1.0. To roll back, stop writers and reinstall the previous package.
+
 ## 0.1.0
 
 - **Custom adapters** must implement `insert_many`, `read_vector_batches` and
