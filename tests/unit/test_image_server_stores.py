@@ -43,6 +43,15 @@ def test_remote_image_guards_run_before_connecting(config):
         index.register_generation("images_new")
 
 
+@pytest.mark.parametrize("vector", [[1e-100, 0.0], [1e90, 0.0], [2e-23] * 4, [1e19] * 4])
+def test_image_query_validates_float32_before_search(vector):
+    store = Mock()
+    store.nearest.return_value = []
+    with pytest.raises(ImageIndexInputError):
+        ImageIndex(store).search(vector)
+    store.nearest.assert_not_called()
+
+
 def test_generation_registration_uses_the_configured_base(monkeypatch):
     config = PgVectorConfig(
         connection=PostgresConnectionConfig(user="test", password="", database="original")
@@ -104,15 +113,40 @@ def test_elasticsearch_partial_write_does_not_prune_existing_publication(monkeyp
     monkeypatch.setattr(store, "_client", lambda: nullcontext(client))
     client.indices.get_mapping.return_value = {store.index: {"mappings": _mapping(2)}}
     monkeypatch.setattr(helpers, "bulk", Mock(side_effect=TimeoutError))
-    record = {
-        "id": "doc:a.png",
+    with pytest.raises(TimeoutError):
+        ImageIndex(store).merge(("source", "doc", "v2"), 2, [_image_row("a.png")], replace=True)
+    client.delete_by_query.assert_not_called()
+
+
+def _image_row(path):
+    return {
+        "id": f"doc:{path}",
         "source_id": "source",
         "document_id": "doc",
         "assets_dir": "book.assets",
-        "image_path": "a.png",
-        "image_url": "/a.png?publication=v2",
+        "image_path": path,
+        "image_url": f"/{path}?publication=v2",
         "vector": [1, 0],
     }
-    with pytest.raises(TimeoutError):
-        ImageIndex(store).merge(("source", "doc", "v2"), 2, [record], replace=True)
-    client.delete_by_query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("statuses", "retryable"),
+    [((201, 400), False), ((429, 400), False), ((429, 503), True)],
+)
+def test_elasticsearch_bulk_retry_requires_all_failures_to_be_transient(
+    monkeypatch, statuses, retryable
+):
+    from elastic_transport import ObjectApiResponse
+    from elasticsearch import Elasticsearch
+
+    from aimlab.sag.exceptions import DatabaseError
+
+    index = ImageIndex.open(ElasticsearchVectorConfig())
+    monkeypatch.setattr(index.store, "_dimension", lambda client: 2)
+    body = {"items": [{"index": {"status": status}} for status in statuses]}
+    bulk = Mock(return_value=ObjectApiResponse(meta=Mock(), body=body))
+    monkeypatch.setattr(Elasticsearch, "bulk", bulk)
+    with pytest.raises(DatabaseError) as error:
+        index.merge(("source", "doc", "v2"), 2, [_image_row("a.png"), _image_row("b.png")])
+    assert error.value.retryable is retryable

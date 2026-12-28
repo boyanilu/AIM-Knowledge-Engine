@@ -1,6 +1,14 @@
 from __future__ import annotations
 
+import re
+
 from aimlab.sag.modules.load.chunking import MarkdownBlockParser, MarkdownInputNormalizer
+from aimlab.sag.pipeline import markdown_image_references
+
+
+def test_exclude_tracks_the_image_marker_inside_an_outer_link() -> None:
+    markdown = "intro\r\n\r\n[![skip](a.png)](page) ![skip](b.png) [![keep](c.png)](page)"
+    assert list(markdown_image_references(markdown, exclude=re.compile(r"!\[skip\]"))) == ["c.png"]
 
 
 def _types(markdown: str, *, enabled: bool) -> list[str]:

@@ -76,9 +76,13 @@ def markdown_image_references(
     for block in MarkdownBlockParser(parse_images=True).parse_blocks(document):
         if block.block_type != BlockType.IMAGE:
             continue
-        while span and span.end() <= block.start_index:
+        marker = block.start_index
+        if document.content.startswith("[![", marker):
+            # A linked image block starts at the outer link's opening bracket.
+            marker += 1
+        while span and span.end() <= marker:
             span = next(spans, None)
-        if span is None or block.start_index < span.start():
+        if span is None or marker < span.start():
             yield block.metadata["image_src"]
 
 

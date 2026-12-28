@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-from array import array
 from collections.abc import Callable, Iterator
 from dataclasses import replace as narrow_scope
 from pathlib import Path
@@ -17,6 +16,7 @@ from aimlab.sag.config import (
     PgVectorConfig,
     VectorConfig,
 )
+from aimlab.sag.core.storage.index_schemas import cosine_vector
 
 from .types import (
     AssetKey,
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 _REUSE_FIELDS = ("assets_dir", "image_path", "image_url", "vector", "input_fingerprint")
-_HINT_FIELDS = ("id", "heading", "caption", "image_path", "input_fingerprint")
+_HINT_FIELDS = ("id", "heading", "caption", "assets_dir", "image_path", "input_fingerprint")
 
 
 class ImageIndex:
@@ -261,15 +261,10 @@ class ImageIndex:
             ):
                 raise ImageIndexInputError("图片索引记录重复或与当前文档不匹配")
             keys.add(key)
-            vector = row.get("vector", [])
-            if not valid_image_vector(vector, dimensions):
+            vector = cosine_vector(row.get("vector"), dimensions)
+            if vector is None:
                 raise ImageIndexInputError("图片向量无效")
-            # Validate at the actual storage precision. Underflow can turn a
-            # nonzero Python float into a zero-length cosine input.
-            vector = array("f", vector).tolist()
-            if not valid_image_vector(vector, dimensions):
-                raise ImageIndexInputError("图片向量无效")
-            normalized.append({**row, "vector": vector})
+            normalized.append({**row, "vector": vector.tolist()})
         self.store.merge(scope, dimensions, normalized, replace=replace, keep_urls=keep_urls)
 
     def verify(
@@ -374,9 +369,15 @@ class ImageIndex:
         candidates = list(self.store.rows(scope, columns=_HINT_FIELDS, limit=max_scan + 1))
         if len(candidates) > max_scan:
             return []
-        ids = {r["id"] for r in candidates if r.get("id") and matches(r)}
-        if not ids:
+        # A display ID can be missing or shared by several assets. The asset
+        # pair is required on write, but can repeat in another visible source.
+        assets = {(r["assets_dir"], r["image_path"]) for r in candidates if matches(r)}
+        if not assets:
             return []
-        narrower = narrow_scope(scope, row_ids=tuple(sorted(ids)))
-        ranked = self.store.nearest(narrower, vector, min(len(rows), 2))
-        return [r for r in ranked if matches(r)]
+        narrower = narrow_scope(scope, assets=tuple(sorted(assets)))
+        limit = min(len(rows), 2)
+        collisions = sum((r["assets_dir"], r["image_path"]) in assets for r in candidates) - len(
+            assets
+        )
+        ranked = self.store.nearest(narrower, vector, limit + collisions)
+        return [r for r in ranked if matches(r)][:limit]

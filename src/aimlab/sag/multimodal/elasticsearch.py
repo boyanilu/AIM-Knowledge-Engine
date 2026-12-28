@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from aimlab.sag.config import ElasticsearchVectorConfig
+from aimlab.sag.core.adapters.es_filters import terms_filter
 from aimlab.sag.exceptions import DatabaseError
 
 from ._remote import KEY_FIELDS, check_generation, document, filters, projection
@@ -47,7 +48,7 @@ def _query(terms: Iterable[tuple[str, list[str], bool]]) -> Row:
     for field, values, negate in terms:
         if not values and not negate:
             return {"match_none": {}}
-        (exclude if negate else include).append({"terms": {field: values}})
+        (exclude if negate else include).append(terms_filter(field, values))
     return {"bool": {"filter": include, "must_not": exclude}}
 
 
@@ -82,11 +83,18 @@ class ESImageStore:
             with Elasticsearch(hosts, **options) as client:
                 yield client
         except (ApiError, TransportError, BulkIndexError, ScanError) as exc:
-            status = getattr(exc, "status_code", None)
+            if isinstance(exc, BulkIndexError):
+                # A retry replays the whole batch, including any permanently rejected row.
+                statuses = [item.get("status") for error in exc.errors for item in error.values()]
+            else:
+                statuses = [getattr(exc, "status_code", None)]
             raise DatabaseError(
                 "Elasticsearch image index operation failed",
                 provider="elasticsearch",
-                retryable=status is None or status in (408, 409, 429, 500, 502, 503, 504),
+                retryable=all(
+                    status is None or status in (408, 409, 429, 500, 502, 503, 504)
+                    for status in statuses
+                ),
             ) from None
 
     def generation_names(self) -> list[str]:
