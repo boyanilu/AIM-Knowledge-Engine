@@ -17,6 +17,8 @@
   Large searches filter active input and generation pairs before ranking on all
   built-in stores. Elasticsearch uses native terms for large manifests.
   Vector recall and rebuild checks reject unusable float32 embeddings.
+  Filtered nearest-neighbor searches rank eligible rows by exact distance on
+  pgvector, ParadeDB and OceanBase. Unfiltered searches retain index support.
   PostgreSQL excludes null vectors from nearest neighbors and honors event filters.
   ParadeDB reports physical dimensions and OceanBase honors field projections.
   Elasticsearch checks exact ownership fields, stored projections and shard results.

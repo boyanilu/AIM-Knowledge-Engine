@@ -26,6 +26,11 @@ on column width, tenant memory and index status. The engine checks the indexed
 column, visibility and usability on restart. It names new indexes `v_<column>`
 and logs creation failures. Missing indexes use exact distance.
 
+Filtered queries use exact distance so that unpublished rows cannot consume
+the nearest-neighbor limit. Unfiltered queries use `APPROXIMATE` when the
+column has a usable cosine index. For large scopes, measure filtered query
+latency with a representative distribution of visible records.
+
 Direct `VECTOR` text output retains only six significant digits. The compatibility
 path reconstructs float32 values on the client, increasing transfer costs for wide
 vectors. Ordinary nearest-neighbor queries operate on the stored column.

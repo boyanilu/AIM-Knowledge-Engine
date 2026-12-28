@@ -16,7 +16,6 @@ from sqlalchemy import (
     cast,
     false,
     func,
-    literal,
     or_,
     select,
     tuple_,
@@ -26,7 +25,7 @@ from sqlalchemy.dialects.mysql import BINARY
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from aimlab.sag.core.adapters import Filter
-from aimlab.sag.core.adapters.models import _GenerationPairs
+from aimlab.sag.core.adapters.models import _GenerationPairs, _PartitionGroups
 
 _KEY = String().with_variant(BINARY(), "mysql", "mariadb")
 
@@ -156,9 +155,9 @@ def active_generation_vector_filter(scope: ActiveGenerationScope) -> Filter:
     for data_source_id, source_id in scope.managed_sources:
         managed_by_source.setdefault(data_source_id, set()).add(source_id)
 
-    # Keep small queries on ordinary indexed term filters. Bound the total
-    # disjunction across partitions, not just the size of each partition.
-    compact = len(scope.generations) > 256
+    # The ES clause budget includes each partition's unmanaged inputs as
+    # well as each generation. Leave room for the rest of the search query.
+    compact = len(scope.generations) + len(scope.data_source_ids) > 192
     active: dict[str, list[tuple[str, str]]] = {}
     branches: list[Filter] = []
     for item in scope.generations:
@@ -174,22 +173,36 @@ def active_generation_vector_filter(scope: ActiveGenerationScope) -> Filter:
                     Filter.eq("generation_id", item.generation_id),
                 )
             )
-    branches.extend(
+    partitions = _PartitionGroups(
         Filter.all(Filter.eq("data_source_id", partition), _GenerationPairs.matching(pairs))
         for partition, pairs in active.items()
     )
+    if len(partitions) > 1:
+        branches.append(Filter("or", children=partitions))
+    else:
+        branches.extend(partitions)
     # Rows created by the explicit stage API have no durable generation. They remain
     # visible only until the same source enters manifest-managed execution.
-    for data_source_id in scope.data_source_ids:
-        if data_source_id in inactive:
-            continue
+    visible = tuple(p for p in scope.data_source_ids if p not in inactive)
+    if visible:
         unmanaged_parts = [
-            Filter.eq("data_source_id", data_source_id),
+            Filter.one_of("data_source_id", visible),
             Filter.negate(Filter.exists("generation_id")),
         ]
-        managed = sorted(managed_by_source.get(data_source_id, ()))
-        if managed:
-            unmanaged_parts.append(Filter.negate(Filter.one_of("source_id", managed)))
+        exclusions = []
+        for partition in visible:
+            if managed := managed_by_source.get(partition):
+                owned = Filter.one_of("source_id", sorted(managed))
+                if len(visible) > 1:
+                    owned = Filter.all(Filter.eq("data_source_id", partition), owned)
+                exclusions.append(owned)
+        if exclusions:
+            blocked = (
+                exclusions[0]
+                if len(exclusions) == 1
+                else Filter("or", children=_PartitionGroups(exclusions))
+            )
+            unmanaged_parts.append(Filter.negate(blocked))
         branches.append(Filter.all(*unmanaged_parts))
     if not branches:
         # Every string is a potential real identifier, including a sentinel.
@@ -288,7 +301,7 @@ def _snapshot_values(values: list[Any], dialect: str = "", *, paired: bool = Fal
         values,
         expanding=True,
         literal_execute=True,
-        type_=TupleType(_ScopeID(), _ScopeID()) if paired else _ScopeID(),
+        type_=TupleType(*(_ScopeID() for _ in values[0])) if paired else _ScopeID(),
     )
 
 
@@ -312,39 +325,26 @@ def active_generation_predicate(
         scope = get_active_generation_scope()
     if scope is None:
         return None
-    # Keep the captured generation and input paired. One OR branch per input
-    # exceeds SQLite's expression depth at about 1,000 published documents.
-    # SQLAlchemy quotes the expanding lists at execution to avoid bind limits.
-    active: dict[str, list[tuple[str, str]]] = {}
-    for item in scope.generations:
-        active.setdefault(item.data_source_id, []).append((item.source_id, item.generation_id))
-    managed: dict[str, list[str]] = {}
-    for partition, source_id in scope.managed_sources:
-        managed.setdefault(partition, []).append(source_id)
-
-    # MySQL-compatible collations can fold case and trailing spaces. Keep the
-    # indexed partition comparison and check exact bytes for all three IDs.
+    # Match each record against a single captured set of composite keys.
+    # Per-partition ORs of row INs hit OceanBase optimizer error 4016 when
+    # a branch has a single input and are expensive for many partitions.
+    partitions = tuple(p for p in scope.data_source_ids if p not in scope.inactive_data_source_ids)
+    if not partitions:
+        return false()
+    # MySQL-compatible collations can fold case and trailing spaces. The
+    # partition predicate keeps its index as well as checking exact bytes.
     owner = cast(model.data_source_id, _KEY)
     source = cast(model.source_id, _KEY)
     generation = cast(model.generation_id, _KEY)
-    branches = []
-    for partition in scope.data_source_ids:
-        if partition in scope.inactive_data_source_ids:
-            continue
-        visible = model.generation_id.is_(None)
-        if partition in managed:
-            ids = _snapshot_values(managed[partition], scope.sql_dialect)
-            visible = and_(visible, ~source.in_(ids))
-        if partition in active:
-            pairs = _snapshot_values(active[partition], scope.sql_dialect, paired=True)
-            published = tuple_(source, generation).in_(pairs)
-            visible = or_(visible, published)
-        branches.append(
-            and_(
-                model.data_source_id == partition, owner == cast(literal(partition), _KEY), visible
-            )
-        )
-    return or_(false(), *branches)
+    visible = model.generation_id.is_(None)
+    if scope.managed_sources:
+        keys = _snapshot_values(list(scope.managed_sources), scope.sql_dialect, paired=True)
+        visible = and_(visible, ~tuple_(owner, source).in_(keys))
+    if scope.generations:
+        rows = [(row.data_source_id, row.source_id, row.generation_id) for row in scope.generations]
+        versions = _snapshot_values(rows, scope.sql_dialect, paired=True)
+        visible = or_(visible, tuple_(owner, source, generation).in_(versions))
+    return and_(source_id_predicate(model.data_source_id, partitions), visible)
 
 
 def apply_active_generation_scope(statement: Any, model: Any) -> Any:

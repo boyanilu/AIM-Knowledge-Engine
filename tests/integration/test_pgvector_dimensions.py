@@ -64,6 +64,33 @@ async def test_pgvector_large_manifest_preserves_generation_pairs(pg_table) -> N
     assert hit["id"] == "current"
 
 
+async def test_pgvector_ranks_the_only_visible_generation_despite_hnsw_noise(pg_table) -> None:
+    engine, table = pg_table
+    store = pgvector_store.PgVectorStore(runtime=SimpleNamespace(engine=lambda: engine))
+    await store.create_declared_table("source_chunks", 2)
+    async with engine.begin() as conn:
+        # Earlier pgvector releases default to a bounded, non-iterative HNSW scan.
+        await conn.execute(text("SET hnsw.iterative_scan = off"))
+        await conn.execute(
+            text(
+                f"""INSERT INTO "{table}"
+                        (id, data_source_id, source_id, generation_id, content_vector)
+                    SELECT 'noise-' || i, CASE WHEN i % 2 = 0 THEN 'b' ELSE 'a' END, 'doc',
+                           CASE WHEN i % 2 = 0 THEN 'new' ELSE 'old' END,
+                           ARRAY[1.0, i / 10000.0]::vector
+                    FROM generate_series(1, 5000) i
+                    UNION ALL SELECT 'current', 'a', 'doc', 'new', '[0,1]'::vector"""
+            )
+        )
+        await conn.execute(text(f'ANALYZE "{table}"'))
+    scope = ActiveGenerationScope(("a",), (ActiveGeneration("a", "doc", "new"),), (("a", "doc"),))
+    filters = _backend_filter(active_generation_vector_filter(scope), provider="pgvector")
+    hits = await store.vector_search(
+        "source_chunks", "content_vector", [1.0, 0.0], size=1, filter_query=filters
+    )
+    assert [hit["id"] for hit in hits] == ["current"]
+
+
 async def test_lite_metadata_only_chunk_reuses_declared_width_without_model_hint(pg_table) -> None:
     engine, _ = pg_table
     runtime = SimpleNamespace(engine=lambda: engine)

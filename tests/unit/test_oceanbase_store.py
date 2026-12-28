@@ -238,8 +238,10 @@ def test_knn_sql_exact_and_approximate() -> None:
 
 def test_knn_sql_with_where() -> None:
     store = OceanBaseVectorStore()
+    store._approx_cols.add("t.vector")
     sql = store._knn_sql("t", "vector", [1.0], ["id"], "`data_source_id` = :f1", 3)
     assert "WHERE `data_source_id` = :f1 AND `vector` IS NOT NULL" in sql
+    assert "APPROXIMATE" not in sql
 
 
 def test_translate_filter_term_terms_bool() -> None:

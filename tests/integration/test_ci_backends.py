@@ -160,11 +160,13 @@ async def _check_large_manifest(engine, namespace, event_ids):
             await resolve_active_generations(session, (namespace,), (alias,))
         ).managed_sources
         extra = tuple(ActiveGeneration(namespace, str(i), f"g{i}") for i in range(12_000))
+        other = ActiveGeneration(str(uuid4()), "0", "elsewhere")
         large = replace(
             scope,
-            generations=scope.generations + extra,
+            data_source_ids=(namespace, other.data_source_id),
+            generations=scope.generations + extra + (other,),
             managed_sources=scope.managed_sources
-            + tuple((namespace, item.source_id) for item in extra),
+            + tuple((item.data_source_id, item.source_id) for item in (*extra, other)),
         )
         token = set_active_generation_scope(large)
         try:
@@ -227,10 +229,10 @@ async def test_provision_write_restart_search_delete(tmp_path):
             crossed = [
                 VectorRecord(
                     str(uuid4()),
-                    {**stored.payload, "source_id": "0", "generation_id": f"g{i}"},
+                    {**stored.payload, "source_id": "0", "generation_id": generation},
                     {"content_vector": [1.0] * 32},
                 )
-                for i in (1, 16, 256, 4096)
+                for generation in ("g1", "g16", "g256", "g4096", "elsewhere")
             ]
             assert (await store.upsert("source_chunks", crossed)).success_count == len(crossed)
             await store.publish(("source_chunks",))

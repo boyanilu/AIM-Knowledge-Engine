@@ -3,6 +3,7 @@
 import sqlite3
 from dataclasses import replace
 
+import pytest
 from sqlalchemy import create_engine, insert, select
 from sqlalchemy.schema import CreateTable
 
@@ -40,6 +41,32 @@ def test_elasticsearch_negates_the_union_of_all_managed_ids():
     assert negated["bool"]["minimum_should_match"] == 1
     assert all(len(item["terms"]["source_id"]) <= 65_536 for item in groups)
     assert [key for item in groups for key in item["terms"]["source_id"]] == managed
+
+
+@pytest.mark.parametrize("per_partition", [2, 120])
+def test_es_bounds_clauses_across_all_partitions_before_ranking(per_partition):
+    partitions = tuple(f"p{i}" for i in range(100))
+    active = tuple(
+        ActiveGeneration(owner, f"s{i}", f"{owner}-{i}")
+        for owner in partitions
+        for i in range(per_partition)
+    )
+    snapshot = ActiveGenerationScope(
+        partitions, active, tuple((g.data_source_id, g.source_id) for g in active)
+    )
+    query = _backend_filter(active_generation_vector_filter(snapshot), provider="es")
+
+    def leaf_count(node):
+        if "bool" not in node:
+            return 1
+        return sum(
+            leaf_count(child)
+            for key in ("filter", "should", "must_not")
+            for child in node["bool"].get(key, ())
+        )
+
+    # Small ES nodes allow just 1,024 clauses, including the caller's query.
+    assert leaf_count(query) < 800
 
 
 def test_large_generation_snapshot_preserves_pairs_and_unmanaged_inputs():

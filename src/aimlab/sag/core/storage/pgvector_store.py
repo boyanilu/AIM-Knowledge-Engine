@@ -4,8 +4,8 @@
 - 使用向量侧专属 PostgreSQL ``SqlRuntime``；即使物理同库也不复用关系连接池。
 - 每个逻辑 collection 映射为一张表,列从写入文档自动推断(向量列 → ``vector(N)``,支持时建 HNSW 索引;
   标量 → text/bigint/double/boolean;其它 → jsonb)。
-- kNN:``ORDER BY col <=> :q::vector``(cosine),``_score = 1 - 距离``;filter_query(ES bool/term/terms)
-  翻译为 SQL WHERE(``_id`` → 主键 ``id`` 列)。
+- kNN 使用余弦距离，``_score = 1 - 距离 / 2``。无过滤时按距离排序，可使用 HNSW。
+  有过滤时将 filter_query 翻译为 SQL WHERE，在符合条件的行内按分数精确排序。
 - BM25/词法（``search`` 的 match）退化为 ``ILIKE`` 排序，因此不声明真词法能力。
 """
 
@@ -492,13 +492,16 @@ class PgVectorStore:
         where_sql = f'WHERE "{col}" IS NOT NULL'
         if where:
             where_sql += f" AND ({where})"
+        # HNSW applies filters after fetching approximate candidates. Rank the
+        # visible rows by score, keeping the indexable distance for unfiltered kNN.
+        order_by = "_score DESC" if where else f'"{col}" <=> (:qv)::vector'
         sql = (
             # _score 对齐 ES ``similarity="cosine"`` 的 (1 + cos) / 2 语义，
             # 见 index_schemas.cosine_distance_to_score。
             f"SELECT {select_cols}, "
             f'1 - (LEAST(2, GREATEST(0, "{col}" <=> (:qv)::vector)) / 2) AS _score '
             f'FROM "{table}" {where_sql} '
-            f'ORDER BY "{col}" <=> (:qv)::vector LIMIT {int(size)}'
+            f"ORDER BY {order_by} LIMIT {int(size)}"
         )
         async with self._engine().connect() as conn:
             result = await conn.execute(text(sql), params)

@@ -14,7 +14,7 @@ from typing import Any, Literal, cast
 
 from aimlab.sag._safe_error import safe_error_summary
 from aimlab.sag.core.adapters.capabilities import Capability
-from aimlab.sag.core.adapters.es_filters import generation_filter, terms_filter
+from aimlab.sag.core.adapters.es_filters import generation_filter, partition_filter, terms_filter
 from aimlab.sag.core.adapters.models import (
     BulkResult,
     FailedItem,
@@ -27,6 +27,7 @@ from aimlab.sag.core.adapters.models import (
     VectorRecord,
     VectorTableResult,
     _GenerationPairs,
+    _PartitionGroups,
 )
 from aimlab.sag.exceptions import (
     ConfigError,
@@ -55,6 +56,17 @@ def _backend_filter(expression: Filter | None, *, provider: str) -> dict[str, An
         return {"range": {str(expression.field): expression.value}}
     if op == "exists":
         return {"exists": {"field": str(expression.field)}}
+    if op == "or" and isinstance(expression.children, _PartitionGroups):
+        if provider == "oceanbase":
+            field = (
+                "partition_generations"
+                if expression.children.with_generations
+                else "partition_sources"
+            )
+            return {field: expression.children.keys()}
+        if provider == "es" and expression.children.with_generations:
+            if compact := partition_filter(expression.children):
+                return compact
     if op == "or" and isinstance(expression.children, _GenerationPairs):
         # A per-row disjunction exceeds query depth, parameter and clause limits.
         # Keep the source and generation paired, including before kNN ranking.

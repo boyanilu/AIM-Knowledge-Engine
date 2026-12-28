@@ -117,6 +117,11 @@ an upsert keeps the last value for each repeated ID in a batch. Replaying a writ
 also collapses older duplicate rows for the rewritten keys. The file lock covers
 writers sharing a local directory. Remote object stores need external coordination.
 
+On pgvector, ParadeDB and OceanBase, filtered nearest-neighbor queries rank
+the eligible rows by exact cosine distance. This keeps excluded records from
+using up the result limit. Filters that admit most rows can increase latency.
+Unfiltered searches can still use a compatible HNSW index.
+
 `aimlab.sag.storage.valid_cosine_vector(vector, dimensions)` checks that a list
 or tuple has the expected width and remains finite and nonzero at float32
 precision. Pass `None` to skip the width check. Vector rebuild verification
