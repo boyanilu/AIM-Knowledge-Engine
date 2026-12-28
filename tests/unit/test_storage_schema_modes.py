@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 from sqlalchemy import text
@@ -142,6 +143,26 @@ async def test_wrong_mode_is_rejected_before_ddl(tmp_path, created: str, opened:
         await DataEngine(_config(opened, tmp_path, db_path), health_check=False).start()
 
     assert _tables(db_path) == before
+
+
+async def test_sqlite_wal_waits_for_schema_validation(tmp_path) -> None:
+    db_path = tmp_path / "shared.db"
+    await DataEngine(_config("normal", tmp_path, db_path)).init_schema()
+    config = _config("lite", tmp_path, db_path)
+    assert config.relational is not None
+    config.relational.sqlite_wal = True
+    with pytest.raises(StorageModeMismatchError):
+        await DataEngine(config).init_schema()
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+
+    config.storage_mode = "normal"
+    async with DataEngine(config) as engine:
+        pool = engine.resources.relational.engine()
+        async with pool.connect() as first, pool.connect() as second:
+            for conn in (first, second):
+                assert await conn.scalar(text("PRAGMA journal_mode")) == "wal"
+                assert await conn.scalar(text("SELECT count(*) FROM sag_schema_meta")) == 1
 
 
 @pytest.mark.parametrize(("created", "opened"), (("normal", "lite"), ("lite", "normal")))

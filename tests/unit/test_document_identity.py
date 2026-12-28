@@ -1,6 +1,8 @@
 """Confirmation uses effective inputs and never prepares a store or calls a model."""
 
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import create_engine, update
@@ -120,6 +122,39 @@ async def test_digest_preserves_replay_and_detects_semantic_changes(config, stor
         await digest()
     assert error.value.details["component"] == "model_identity"
     assert closed == ["local", "offline"]
+
+
+async def test_custom_adapter_identity_and_optional_cleanup(config, store):
+    adapters = AdapterRegistry()
+    llm = SimpleNamespace(chat=AsyncMock(), chat_with_schema=AsyncMock(), aclose=AsyncMock())
+    embedding = SimpleNamespace(
+        generate=AsyncMock(),
+        batch_generate=AsyncMock(),
+        reuse_identity=lambda: ModelReuseIdentity("offline", None, "embed", "{}", "1"),
+    )
+    adapters.register("llm", "openai", lambda config: llm)
+    adapters.register("embedding", "openai", lambda config: embedding)
+
+    async def digest():
+        return await document_configuration_digest(
+            config,
+            "source",
+            adapters=adapters,
+            chunking=ChunkOptions(),
+            extraction=ExtractionOptions(),
+        )
+
+    with pytest.raises(ServiceUnavailableError) as error:
+        await digest()
+    assert error.value.details["component"] == "model_identity"
+    llm.aclose.assert_awaited_once()
+    llm.reuse_identity = lambda: ModelReuseIdentity("offline", None, "llm", "{}", "1")
+    result = await digest()
+    closed = []
+    embedding.close = lambda: closed.append("embedding")
+    assert await digest() == result
+    assert closed == ["embedding"]
+    assert llm.aclose.await_count == 3
 
 
 async def test_confirmation_does_not_create_missing_storage(config):

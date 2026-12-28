@@ -91,7 +91,7 @@ async def test_resume_rejects_changed_semantics_before_writes(tmp_path, monkeypa
         getattr(config, changed).model = "changed-model"
     async with DataEngine(config, data_source_id=request.context.fence_scope) as engine:
         ensure = AsyncMock(side_effect=AssertionError("incompatible resume must not write"))
-        monkeypatch.setattr(engine, "_ensure_source", ensure)
+        monkeypatch.setattr(engine._operations(), "begin_process", ensure)
         with pytest.raises(OperationConflictError):
             await engine.process_source(request)
         ensure.assert_not_awaited()
@@ -148,7 +148,7 @@ async def test_resume_rejects_changed_persisted_chunks_before_writes(
 
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
         ensure = AsyncMock(side_effect=AssertionError("incompatible resume must not write"))
-        monkeypatch.setattr(engine, "_ensure_source", ensure)
+        monkeypatch.setattr(engine._operations(), "begin_process", ensure)
         with pytest.raises(OperationConflictError):
             await engine.process_source(request)
         after = await engine._operations().execution(request.context.operation_id)
@@ -243,7 +243,7 @@ async def test_resume_rechecks_actual_file_before_writes(tmp_path, monkeypatch, 
         artifact.write_text("# changed bytes", encoding="utf-8")
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
         ensure = AsyncMock(side_effect=AssertionError("file mismatch must reject before writes"))
-        monkeypatch.setattr(engine, "_ensure_source", ensure)
+        monkeypatch.setattr(engine._operations(), "begin_process", ensure)
         with pytest.raises(OperationConflictError):
             await engine.process_source(request)
         assert await engine._operations().execution(request.context.operation_id) == before
@@ -606,10 +606,10 @@ async def test_resume_checks_actual_extraction_wire_before_writes(tmp_path, monk
 
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
 
-        async def forbidden_write():
+        async def forbidden_write(*args, **kwargs):
             raise AssertionError("wire mismatch must reject before operation admission")
 
-        monkeypatch.setattr(engine, "_ensure_source", forbidden_write)
+        monkeypatch.setattr(engine._operations(), "begin_process", forbidden_write)
         with pytest.raises(OperationConflictError) as caught:
             await engine.process_source(request)
         assert caught.value.details["reason"] == "resume_extraction_changed"
@@ -686,10 +686,10 @@ async def test_resume_checks_actual_images_before_writes_and_models(tmp_path, mo
         image.unlink()
     async with DataEngine(config, data_source_id=request.context.fence_scope) as engine:
 
-        async def forbidden_write():
+        async def forbidden_write(*args, **kwargs):
             raise AssertionError("changed image must reject before admission or VLM")
 
-        monkeypatch.setattr(engine, "_ensure_source", forbidden_write)
+        monkeypatch.setattr(engine._operations(), "begin_process", forbidden_write)
         with pytest.raises(OperationConflictError) as caught:
             await engine.process_source(request)
         assert caught.value.details["reason"] == (
@@ -716,14 +716,14 @@ async def test_image_bytes_are_bound_before_durable_admission(tmp_path, monkeypa
             return _image_analysis_response()
 
         monkeypatch.setattr(engine.resources.vlm, "chat_with_schema", analyze)
-        original_ensure = engine._ensure_source
-
-        async def change_after_validation():
-            Image.new("RGB", (64, 64), "blue").save(image)
-            return await original_ensure()
-
-        monkeypatch.setattr(engine, "_ensure_source", change_after_validation)
         store = engine._operations()
+        begin = store.begin_process
+
+        async def change_after_validation(*args, **kwargs):
+            Image.new("RGB", (64, 64), "blue").save(image)
+            return await begin(*args, **kwargs)
+
+        monkeypatch.setattr(store, "begin_process", change_after_validation)
         original = store.checkpoint
 
         async def pause(*args, **kwargs):
@@ -936,10 +936,10 @@ async def test_resume_rejects_missing_or_malformed_stage_artifacts_before_admiss
 
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
 
-        async def forbidden_write():
+        async def forbidden_write(*args, **kwargs):
             raise AssertionError("missing or malformed artifact must reject before admission")
 
-        monkeypatch.setattr(engine, "_ensure_source", forbidden_write)
+        monkeypatch.setattr(engine._operations(), "begin_process", forbidden_write)
         with pytest.raises(OperationConflictError) as caught:
             await engine.process_source(request)
         assert caught.value.details["reason"] == "resume_artifacts_changed"
@@ -958,10 +958,10 @@ async def test_input_capacity_rejection_precedes_operation_writes(tmp_path, monk
     )
     async with DataEngine(_config(tmp_path), data_source_id=request.context.fence_scope) as engine:
 
-        async def forbidden_write():
+        async def forbidden_write(*args, **kwargs):
             raise AssertionError("input capacity must reject before admission")
 
-        monkeypatch.setattr(engine, "_ensure_source", forbidden_write)
+        monkeypatch.setattr(engine._operations(), "begin_process", forbidden_write)
         with pytest.raises(ParseError) as caught:
             await engine.process_source(request)
         assert caught.value.code == "input_too_large"

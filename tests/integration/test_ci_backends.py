@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -16,7 +17,7 @@ from aimlab.sag.config import (
     OceanBaseVectorConfig,
     RelationalConfig,
 )
-from aimlab.sag.core.adapters import Filter, VectorQuery
+from aimlab.sag.core.adapters import Filter, VectorQuery, VectorRecord
 from aimlab.sag.multimodal import ImageIndex
 from aimlab.sag.operations import (
     DeleteDataSourceRequest,
@@ -82,10 +83,105 @@ def _context(namespace, token):
     )
 
 
+@pytest.mark.skipif(
+    os.getenv("SAG_CI_BACKEND") != "mysql", reason="MySQL repeatable-read regression"
+)
+async def test_mysql_first_inputs_share_a_single_manifest(tmp_path, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from aimlab.sag.db import SAGOperation
+
+    namespace = str(uuid4())
+    with local_models() as models:
+        config = await _config(models, tmp_path)
+        engine = DataEngine(config, data_source_id=namespace)
+        await engine.init_schema()
+        async with engine:
+            # Open both admission snapshots before either writer creates the manifest.
+            barrier = asyncio.Barrier(2)
+            readers = set()
+            scalars = AsyncSession.scalars
+
+            async def read_together(session, statement, *args, **kwargs):
+                rows = await scalars(session, statement, *args, **kwargs)
+                columns = getattr(statement, "column_descriptions", ())
+                if len(readers) < 2 and columns and columns[0].get("entity") is SAGOperation:
+                    readers.add(session)
+                    await asyncio.wait_for(barrier.wait(), timeout=15)
+                return rows
+
+            monkeypatch.setattr(AsyncSession, "scalars", read_together)
+
+            def submit():
+                # Stop at claim so extraction and vector writes cannot affect the race.
+                context = _context(namespace, 1).model_copy(
+                    update={"deadline_at": datetime(2000, 1, 1, tzinfo=UTC)}
+                )
+                descriptor = SourceDescriptor(
+                    data_source_id=namespace, source_id=str(uuid4()), source_type="text"
+                )
+                return engine.process_source(
+                    ProcessSourceRequest(
+                        context=context,
+                        source=TextSource(text="First input", descriptor=descriptor),
+                    )
+                )
+
+            results = await asyncio.gather(submit(), submit(), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+                assert result.failure_code == "deadline_exceeded" and result.retryable
+            assert len(readers) == 2 and results[0].source_id != results[1].source_id
+
+
+async def _check_large_manifest(engine, namespace, event_ids):
+    from dataclasses import replace
+
+    from sqlalchemy import select
+
+    from aimlab.sag.core.storage.repositories.search_scope import (
+        ActiveGeneration,
+        RepositorySearchScope,
+        active_generation_vector_filter,
+        apply_active_generation_scope,
+        reset_active_generation_scope,
+        resolve_active_generations,
+        set_active_generation_scope,
+        source_event_scope_predicate,
+    )
+    from aimlab.sag.db import SourceEvent
+
+    async with engine.resources.relational.session_factory()() as session:
+        scope = await resolve_active_generations(session, (namespace,))
+        [published] = scope.generations
+        alias = published.source_id.upper()
+        assert not (
+            await resolve_active_generations(session, (namespace,), (alias,))
+        ).managed_sources
+        extra = tuple(ActiveGeneration(namespace, str(i), f"g{i}") for i in range(12_000))
+        large = replace(
+            scope,
+            generations=scope.generations + extra,
+            managed_sources=scope.managed_sources
+            + tuple((namespace, item.source_id) for item in extra),
+        )
+        token = set_active_generation_scope(large)
+        try:
+            query = apply_active_generation_scope(select(SourceEvent.id), SourceEvent)
+            assert set(await session.scalars(query)) == set(event_ids)
+            narrower = RepositorySearchScope(data_source_ids=(namespace,), source_ids=(alias,))
+            denied = source_event_scope_predicate(select(SourceEvent.id), SourceEvent, narrower)
+            assert not list(await session.scalars(denied))
+        finally:
+            reset_active_generation_scope(token)
+    return active_generation_vector_filter(large)
+
+
 async def test_provision_write_restart_search_delete(tmp_path):
     if not {"SAG_CI_BACKEND", "SAG_CI_SQL_PORT", "SAG_CI_ES_PORT"}.intersection(os.environ):
         pytest.skip("requires disposable backend services")
-    namespace, source_id = str(uuid4()), str(uuid4())
+    namespace, source_id = str(uuid4()), "doc" + uuid4().hex
     request = ProcessSourceRequest(
         context=_context(namespace, 1),
         source=TextSource(
@@ -120,18 +216,31 @@ async def test_provision_write_restart_search_delete(tmp_path):
             assert result.stats["strategy"]["resolved"] == "vector"
             assert [hit.id for hit in result.chunks] == written.result["chunk_ref"]["chunk_ids"]
             assert "Acme Corporation" in result.chunks[0].content
+            filters = await _check_large_manifest(
+                reopened, namespace, written.result["event_ref"]["event_ids"]
+            )
 
             store = reopened.resources.vector
-            filters = Filter.eq("data_source_id", namespace)
-            lookup = VectorQuery(filters=filters, limit=1)
-            nearest = VectorQuery(
-                filters=filters, vector=[1.0] * 32, vector_field="content_vector", limit=1
-            )
+            lookup = VectorQuery(filters=Filter.eq("data_source_id", namespace), limit=1)
             [stored] = await store.query("source_chunks", lookup)
+            # All IDs exist, but none of these combinations was published.
+            crossed = [
+                VectorRecord(
+                    str(uuid4()),
+                    {**stored.payload, "source_id": "0", "generation_id": f"g{i}"},
+                    {"content_vector": [1.0] * 32},
+                )
+                for i in (1, 16, 256, 4096)
+            ]
+            assert (await store.upsert("source_chunks", crossed)).success_count == len(crossed)
+            await store.publish(("source_chunks",))
+            nearest = VectorQuery(
+                filters=filters, vector=[1.0] * 32, vector_field="content_vector", limit=5
+            )
             [match] = await store.query("source_chunks", nearest)
             assert stored.id and match.id == stored.id
             # Both CI deployments must have working full-text indexes after reopen.
-            lexical = VectorQuery(filters=filters, text="migration", limit=1)
+            lexical = VectorQuery(filters=filters, text="migration", limit=5)
             [word] = await store.query("source_chunks", lexical)
             assert word.id == stored.id
 

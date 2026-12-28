@@ -18,6 +18,7 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.orm import selectinload
 
+from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag._extraction_progress import ExtractionCheckpointWriteError
 from aimlab.sag._safe_error import safe_error_summary, safe_error_type
 from aimlab.sag.core.adapters import MissingCapabilityError
@@ -1038,14 +1039,16 @@ class EventExtractor:
                 self.logger.info(f"Chunk {chunk.id} 内容太短({content_length}字符)，跳过")
                 return ChunkExtractionSuccess(events=(), stats=ExtractionGenerationStats())
 
-            # 1. 加载内容和元数据
-            content_items, raw_metadata = await self._load_chunk_content(chunk, config)
+            # Cancelling aiosqlite between execute and fetch can leave a read lock
+            # until GC. Let each short read close its session before cancellation propagates.
+            content_items, raw_metadata = await finish_on_cancel(
+                self._load_chunk_content(chunk, config)
+            )
             if not content_items:
                 self.logger.info("Chunk 无内容（可能全为图片已被过滤）")
                 return ChunkExtractionSuccess(events=(), stats=ExtractionGenerationStats())
 
-            # 2. 加载实体类型
-            entity_types = await self._load_entity_types_for_chunk(config)
+            entity_types = await finish_on_cancel(self._load_entity_types_for_chunk(config))
 
             return await self._extract_chunk_items_with_recovery(
                 chunk=chunk,

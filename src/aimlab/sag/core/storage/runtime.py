@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ssl
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote_plus
+from urllib.parse import quote
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -30,6 +30,18 @@ class SqlRuntime:
         self._echo = echo
         self._engine: AsyncEngine | None = None
         self._session_factory: async_sessionmaker[AsyncSession] | None = None
+        self._wal_deferred = False
+
+    def defer_sqlite_wal(self) -> None:
+        """Defer the persistent file change until DataEngine accepts the schema."""
+        if self._engine is None and self.provider == "sqlite":
+            self._wal_deferred = bool(getattr(self.config, "sqlite_wal", False))
+
+    async def enable_deferred_wal(self) -> None:
+        if self._wal_deferred:
+            async with self.engine().connect() as connection:
+                await connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+            self._wal_deferred = False
 
     @property
     def database_url(self) -> str:
@@ -37,8 +49,9 @@ class SqlRuntime:
         if provider == "sqlite":
             return f"sqlite+aiosqlite:///{self.config.path}"
 
-        user = quote_plus(self.config.user)
-        password = quote_plus(self.config.password)
+        # SQLAlchemy treats '+' literally in URL credentials, unlike query strings.
+        user = quote(self.config.user, safe="")
+        password = quote(self.config.password, safe="")
         host = self.config.host
         port = self.config.port
         database = self.config.database
@@ -67,7 +80,7 @@ class SqlRuntime:
                 try:
                     cursor.execute("PRAGMA foreign_keys=ON")
                     cursor.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-                    if wal:
+                    if wal and not self._wal_deferred:
                         cursor.execute("PRAGMA journal_mode=WAL")
                 finally:
                     cursor.close()
@@ -126,6 +139,7 @@ class SqlRuntime:
             await self._engine.dispose()
         self._engine = None
         self._session_factory = None
+        self._wal_deferred = False
 
 
 def sql_ssl_context(config: SQLTLSConfig) -> ssl.SSLContext:
