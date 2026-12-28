@@ -10,6 +10,7 @@ aligned. DSH local mode calls the AIM API. Product and plugin versions are indep
 | `a39d574` | `aimlab-sag 0.0.1` | `81624d1` |
 | `0e144aa` | `aimlab-sag 0.0.2` | `1ea1a00` |
 | [`60267d0`](https://github.com/boyanilu/AIM-Knowledge-Base/pull/94) | `aimlab-sag 0.1.0` | `1b80ba4` |
+| [`1bfa34e`](https://github.com/boyanilu/AIM-Knowledge-Base/pull/96) | `aimlab-sag 0.1.1` | `35b61c7` |
 
 Use the selected AIM revision's lock files for the exact deployment. For a pin
 change, also verify the installed package and DSH startup handshake.
