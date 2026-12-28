@@ -13,6 +13,8 @@ from aimlab.sag.core.storage.index_schemas import MODE_INDEX_NAMES
 from aimlab.sag.exceptions import StorageError, StorageSchemaMismatchError
 from aimlab.sag.storage import (
     LanceDBInspection,
+    ParadeDBVectorConfig,
+    PostgresConnectionConfig,
     build_storage,
     inspect_lancedb_indexes,
     inspect_vector_dimensions,
@@ -144,10 +146,20 @@ def test_closed_wal_snapshot_rejects_an_intervening_writer(tmp_path, monkeypatch
             sqlite_has_content(tmp_path)
 
 
+@pytest.mark.parametrize(
+    "backend",
+    [
+        ElasticsearchVectorConfig(),
+        ParadeDBVectorConfig(
+            connection=PostgresConnectionConfig(user="test", password="", database="vectors")
+        ),
+    ],
+    ids=["elasticsearch", "paradedb"],
+)
 async def test_inspect_dimensions_refuses_partial_or_disappearing_server_indexes(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, backend
 ):
-    config = _config(tmp_path, ElasticsearchVectorConfig())
+    config = _config(tmp_path, backend)
     names = MODE_INDEX_NAMES["normal"]
     vector = SimpleNamespace(
         schema_object_names=AsyncMock(return_value=set()),

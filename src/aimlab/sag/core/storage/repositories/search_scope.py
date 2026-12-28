@@ -8,9 +8,27 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import (
+    String,
+    TupleType,
+    and_,
+    bindparam,
+    cast,
+    false,
+    func,
+    literal,
+    or_,
+    select,
+    tuple_,
+    type_coerce,
+)
+from sqlalchemy.dialects.mysql import BINARY
+from sqlalchemy.dialects.postgresql import ARRAY
 
 from aimlab.sag.core.adapters import Filter
+from aimlab.sag.core.adapters.models import _GenerationPairs
+
+_KEY = String().with_variant(BINARY(), "mysql", "mariadb")
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +56,7 @@ class ActiveGenerationScope:
     managed_sources: tuple[tuple[str, str], ...] = ()
     inactive_data_source_ids: tuple[str, ...] = ()
     revisions: tuple[tuple[str, int], ...] = ()
+    sql_dialect: str = ""
 
 
 async def resolve_active_generations(
@@ -49,22 +68,23 @@ async def resolve_active_generations(
     from aimlab.sag.db import SAGDataSourceManifest, SAGSourceManifest
 
     statement = select(SAGSourceManifest).where(
-        SAGSourceManifest.data_source_id.in_(list(data_source_ids))
+        source_id_predicate(SAGSourceManifest.data_source_id, data_source_ids)
     )
     if source_ids:
-        statement = statement.where(SAGSourceManifest.source_id.in_(list(source_ids)))
+        statement = statement.where(source_id_predicate(SAGSourceManifest.source_id, source_ids))
     manifests = list((await session.scalars(statement)).all())
     data_manifests = list(
         (
             await session.scalars(
                 select(SAGDataSourceManifest).where(
-                    SAGDataSourceManifest.data_source_id.in_(list(data_source_ids))
+                    source_id_predicate(SAGDataSourceManifest.data_source_id, data_source_ids)
                 )
             )
         ).all()
     )
     return ActiveGenerationScope(
         data_source_ids=tuple(data_source_ids),
+        sql_dialect=session.get_bind().dialect.name,
         generations=tuple(
             ActiveGeneration(
                 data_source_id=str(row.data_source_id),
@@ -136,15 +156,28 @@ def active_generation_vector_filter(scope: ActiveGenerationScope) -> Filter:
     for data_source_id, source_id in scope.managed_sources:
         managed_by_source.setdefault(data_source_id, set()).add(source_id)
 
-    branches: list[Filter] = [
-        Filter.all(
-            Filter.eq("data_source_id", item.data_source_id),
-            Filter.eq("source_id", item.source_id),
-            Filter.eq("generation_id", item.generation_id),
-        )
-        for item in scope.generations
-        if item.data_source_id not in inactive
-    ]
+    # Keep small queries on ordinary indexed term filters. Bound the total
+    # disjunction across partitions, not just the size of each partition.
+    compact = len(scope.generations) > 256
+    active: dict[str, list[tuple[str, str]]] = {}
+    branches: list[Filter] = []
+    for item in scope.generations:
+        if item.data_source_id in inactive:
+            continue
+        if compact:
+            active.setdefault(item.data_source_id, []).append((item.source_id, item.generation_id))
+        else:
+            branches.append(
+                Filter.all(
+                    Filter.eq("data_source_id", item.data_source_id),
+                    Filter.eq("source_id", item.source_id),
+                    Filter.eq("generation_id", item.generation_id),
+                )
+            )
+    branches.extend(
+        Filter.all(Filter.eq("data_source_id", partition), _GenerationPairs.matching(pairs))
+        for partition, pairs in active.items()
+    )
     # Rows created by the explicit stage API have no durable generation. They remain
     # visible only until the same source enters manifest-managed execution.
     for data_source_id in scope.data_source_ids:
@@ -159,9 +192,8 @@ def active_generation_vector_filter(scope: ActiveGenerationScope) -> Filter:
             unmanaged_parts.append(Filter.negate(Filter.one_of("source_id", managed)))
         branches.append(Filter.all(*unmanaged_parts))
     if not branches:
-        # An impossible predicate is safer than silently omitting the visibility
-        # rule for a deleted namespace.
-        return Filter.eq("data_source_id", "__sag_no_visible_generation__")
+        # Every string is a potential real identifier, including a sentinel.
+        return Filter.one_of("data_source_id", ())
     return branches[0] if len(branches) == 1 else Filter.any(*branches)
 
 
@@ -233,38 +265,86 @@ def append_scope_filters(
         filters.append(active_generation_vector_filter(visibility))
 
 
-def active_generation_predicate(model: Any) -> Any | None:
+class _ScopeID(String):
+    """SQLite accepts embedded NULs in stored values but not in SQL text."""
+
+    def literal_processor(self, dialect: Any) -> Any:
+        quote = super().literal_processor(dialect)
+        if dialect.name != "sqlite":
+            return quote
+        return lambda value: quote(value).replace("\x00", "' || char(0) || '")
+
+
+def _snapshot_values(values: list[Any], dialect: str = "", *, paired: bool = False) -> Any:
+    if dialect == "postgresql":
+        # PostgreSQL expands row IN lists as a deep OR tree. Parallel unnest
+        # projects equal-length arrays as paired rows with constant SQL size.
+        columns = zip(*values, strict=True) if paired else (values,)
+        return select(
+            *(func.unnest(bindparam(None, column, type_=ARRAY(String()))) for column in columns)
+        )
+    return bindparam(
+        None,
+        values,
+        expanding=True,
+        literal_execute=True,
+        type_=TupleType(_ScopeID(), _ScopeID()) if paired else _ScopeID(),
+    )
+
+
+def source_id_predicate(column: Any, source_ids: Sequence[str]) -> Any:
+    """Keep an indexed lookup but exclude case and padding aliases on MySQL."""
+    # A time-scoped query matches both chunks and events. Leave room for
+    # partition and generation predicates under SQLite's 999-variable limit.
+    values = list(source_ids)
+    candidates = _snapshot_values(values) if len(values) > 128 else values
+    # Cast the column only. PyMySQL expects bytes for BINARY parameters, but
+    # the supplied IDs remain textual values.
+    exact = type_coerce(cast(column, _KEY), String())
+    return and_(column.in_(candidates), exact.in_(candidates))
+
+
+def active_generation_predicate(
+    model: Any, *, scope: ActiveGenerationScope | None = None
+) -> Any | None:
     """Return the SQL equivalent of the vector generation visibility predicate."""
-    scope = get_active_generation_scope()
+    if scope is None:
+        scope = get_active_generation_scope()
     if scope is None:
         return None
-    inactive = set(scope.inactive_data_source_ids)
-    managed_by_source: dict[str, set[str]] = {}
-    for data_source_id, source_id in scope.managed_sources:
-        managed_by_source.setdefault(data_source_id, set()).add(source_id)
-    branches: list[Any] = [
-        and_(
-            model.data_source_id == item.data_source_id,
-            model.source_id == item.source_id,
-            model.generation_id == item.generation_id,
-        )
-        for item in scope.generations
-        if item.data_source_id not in inactive
-    ]
-    for data_source_id in scope.data_source_ids:
-        if data_source_id in inactive:
+    # Keep the captured generation and input paired. One OR branch per input
+    # exceeds SQLite's expression depth at about 1,000 published documents.
+    # SQLAlchemy quotes the expanding lists at execution to avoid bind limits.
+    active: dict[str, list[tuple[str, str]]] = {}
+    for item in scope.generations:
+        active.setdefault(item.data_source_id, []).append((item.source_id, item.generation_id))
+    managed: dict[str, list[str]] = {}
+    for partition, source_id in scope.managed_sources:
+        managed.setdefault(partition, []).append(source_id)
+
+    # MySQL-compatible collations can fold case and trailing spaces. Keep the
+    # indexed partition comparison and check exact bytes for all three IDs.
+    owner = cast(model.data_source_id, _KEY)
+    source = cast(model.source_id, _KEY)
+    generation = cast(model.generation_id, _KEY)
+    branches = []
+    for partition in scope.data_source_ids:
+        if partition in scope.inactive_data_source_ids:
             continue
-        unmanaged_parts: list[Any] = [
-            model.data_source_id == data_source_id,
-            model.generation_id.is_(None),
-        ]
-        managed = sorted(managed_by_source.get(data_source_id, ()))
-        if managed:
-            unmanaged_parts.append(~model.source_id.in_(managed))
-        branches.append(and_(*unmanaged_parts))
-    if not branches:
-        return model.data_source_id == "__sag_no_visible_generation__"
-    return or_(*branches)
+        visible = model.generation_id.is_(None)
+        if partition in managed:
+            ids = _snapshot_values(managed[partition], scope.sql_dialect)
+            visible = and_(visible, ~source.in_(ids))
+        if partition in active:
+            pairs = _snapshot_values(active[partition], scope.sql_dialect, paired=True)
+            published = tuple_(source, generation).in_(pairs)
+            visible = or_(visible, published)
+        branches.append(
+            and_(
+                model.data_source_id == partition, owner == cast(literal(partition), _KEY), visible
+            )
+        )
+    return or_(false(), *branches)
 
 
 def apply_active_generation_scope(statement: Any, model: Any) -> Any:
@@ -280,9 +360,11 @@ def source_event_scope_predicate(
     statement = statement.where(event_model.not_deleted())
     statement = apply_active_generation_scope(statement, event_model)
     if scope.data_source_ids:
-        statement = statement.where(event_model.data_source_id.in_(list(scope.data_source_ids)))
+        statement = statement.where(
+            source_id_predicate(event_model.data_source_id, scope.data_source_ids)
+        )
     if scope.source_ids:
-        statement = statement.where(event_model.source_id.in_(list(scope.source_ids)))
+        statement = statement.where(source_id_predicate(event_model.source_id, scope.source_ids))
     if scope.source_types:
         statement = statement.where(event_model.source_type.in_(list(scope.source_types)))
     if scope.end_time is not None:

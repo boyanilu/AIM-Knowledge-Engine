@@ -17,15 +17,20 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
+from urllib.request import url2pathname
 
 # 顶层导入(而非惰性):lancedb + pyarrow 的原生库首次冷加载可达数秒,放在模块导入期完成,
 # 避免落入 start() 健康检查 ping 的超时窗口内(冷装机首启曾因此误判连接失败)。
 import lancedb
+from filelock import AsyncFileLock
 from lancedb.query import ColumnOrdering
 
+from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag._safe_error import safe_error_type
 from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS, cosine_distance_to_score
 from aimlab.sag.core.storage.index_schemas import is_vector as _is_vector
@@ -94,12 +99,17 @@ class LanceDBStore:
         if storage_mode not in ("normal", "lite"):
             raise StorageModeError("storage_mode 必须是 normal 或 lite")
         self._uri = uri
+        if uri.startswith("file:"):
+            self._directory: Path | None = Path(url2pathname(uri[5:]))
+        else:
+            self._directory = None if "://" in uri else Path(uri)
         self._storage_mode = storage_mode
         self._embedding_dimensions = embedding_dimensions
         self._db: Any = None
         self._tables: dict[str, Any] = {}  # 表名 -> AsyncTable
         self._fts_ready: dict[str, set[str]] = {}  # 表名 -> 已建 FTS 索引的列
         self._lock = asyncio.Lock()  # 守护建表/建索引竞态
+        self._writers: dict[str, asyncio.Lock] = {}
 
     # ── 连接 / 表管理 ─────────────────────────────────────────
     async def _conn(self) -> Any:
@@ -117,8 +127,14 @@ class LanceDBStore:
             names = await db.table_names()
         return [getattr(t, "name", t) for t in names]
 
+    def _missing_directory(self) -> bool:
+        # Both connecting to Lance and taking a file lock can create the directory.
+        return self._directory is not None and not self._directory.exists()
+
     async def schema_table_names(self) -> frozenset[str]:
         """返回当前 LanceDB namespace 的表名（只读结构扫描 API）。"""
+        if self._missing_directory():
+            return frozenset()
         return frozenset(await self._table_names())
 
     def _declared_schema(self, index: str, dimensions: int) -> Any:
@@ -185,14 +201,31 @@ class LanceDBStore:
             )
         return dimensions
 
+    @asynccontextmanager
+    async def _write_lock(self, index: str) -> AsyncIterator[None]:
+        # Serialize merges and deletes before refreshing the snapshot. A mixed
+        # insert needs the same set of existing IDs from version() through commit.
+        table = _ident(index)
+        # Queue local tasks without making every waiter poll the same file.
+        async with self._writers.setdefault(table, asyncio.Lock()):
+            if self._directory is None:
+                yield  # Remote stores have no shared local filesystem.
+                return
+            async with AsyncFileLock(
+                self._directory / f".{table}.lock", timeout=30, run_in_executor=False
+            ):
+                yield
+
     async def create_declared_table(self, index: str, dimensions: int) -> None:
         """仅在表完全不存在时按正式合同创建空表。"""
         table = _ident(index)
-        async with self._lock:
+        async with self._write_lock(index), self._lock:
             if table in await self._table_names():
                 return
             db = await self._conn()
-            tbl = await db.create_table(table, schema=self._declared_schema(index, dimensions))
+            tbl = await finish_on_cancel(
+                db.create_table(table, schema=self._declared_schema(index, dimensions))
+            )
             self._tables[table] = tbl
 
     async def _open_table(self, index: str) -> Any | None:
@@ -276,7 +309,7 @@ class LanceDBStore:
             else:
                 schema = self._build_schema(index, batch)
                 db = await self._conn()
-                tbl = await db.create_table(table, schema=schema)
+                tbl = await finish_on_cancel(db.create_table(table, schema=schema))
             self._tables[table] = tbl
             return tbl
 
@@ -411,19 +444,48 @@ class LanceDBStore:
         }
 
     # ── 写入 ────────────────────────────────────────────────
-    async def _write(self, index: str, rows: list[tuple[str, dict[str, Any]]]) -> int:
+    async def _write(
+        self, index: str, rows: list[tuple[str, dict[str, Any]]], *, insert_only: bool = False
+    ) -> set[str]:
+        """Return the IDs skipped by an insert-only batch."""
         if not rows:
-            return 0
-        tbl = await self._ensure_table(index, [doc for _, doc in rows])
-        await self._cache_schema(tbl)
-        normalized = [self._normalize_row(tbl, did, doc) for did, doc in rows]
-        await (
-            tbl.merge_insert("id")
+            return set()
+        async with self._write_lock(index):
+            table = await self._ensure_table(index, [doc for _, doc in rows])
+            await self._cache_schema(table)
+            if insert_only:
+                return await self._insert(index, table, rows)
+            normalized = [self._normalize_row(table, did, doc) for did, doc in rows]
+            await finish_on_cancel(self._upsert(table, normalized))
+            return set()
+
+    def _id_predicates(self, table: Any, ids: list[str]) -> Iterator[str]:
+        for offset in range(0, len(ids), _GET_MANY_CHUNK):
+            group = ids[offset : offset + _GET_MANY_CHUNK]
+            yield self._translate_filter(table, {"terms": {"_id": group}})
+
+    async def _upsert(self, table: Any, rows: list[dict[str, Any]]) -> None:
+        result = await (
+            table.merge_insert("id")
             .when_matched_update_all()
             .when_not_matched_insert_all()
-            .execute(normalized)
+            .execute(rows)
         )
-        return len(normalized)
+        if result.num_inserted_rows + result.num_updated_rows <= len(rows):
+            return
+
+        # Older concurrent writers could insert the same ID twice. Only the
+        # copies overwritten by this merge are now safe to collapse.
+        for where in self._id_predicates(table, [row["id"] for row in rows]):
+            matched = await table.query().where(where).select(["id"]).with_row_id().to_list()
+            seen: set[str] = set()
+            duplicates = []
+            for item in matched:
+                if item["id"] in seen:
+                    duplicates.append(str(item["_rowid"]))
+                seen.add(item["id"])
+            if duplicates:
+                await table.delete(f"{where} AND _rowid IN ({', '.join(duplicates)})")
 
     async def index_document(
         self,
@@ -436,15 +498,13 @@ class LanceDBStore:
         await self._write(index, [(did, document)])
         return did
 
-    async def _insert(self, index: str, rows: list[tuple[str, dict[str, Any]]]) -> int:
+    async def _insert(
+        self, index: str, table: Any, rows: list[tuple[str, dict[str, Any]]]
+    ) -> set[str]:
         """Insert immutable records without converting each Arrow float in Python."""
         import pyarrow as pa
         import pyarrow.compute as pc
 
-        if not rows:
-            return 0
-        table = await self._ensure_table(index, [row for _, row in rows])
-        await self._cache_schema(table)
         vectors = self._vector_columns(table)
         data = []
         for key, row in rows:
@@ -457,10 +517,26 @@ class LanceDBStore:
             values = batch[name].combine_chunks().flatten()
             if values.null_count or (len(values) and not pc.all(pc.is_finite(values)).as_py()):
                 raise InvalidInputError("Invalid vector")
-        receipt = await table.merge_insert("id").when_not_matched_insert_all().execute(batch)
-        if receipt.num_inserted_rows != len(rows):
+        version = await table.version()
+        receipt = await finish_on_cancel(
+            table.merge_insert("id").when_not_matched_insert_all().execute(batch)
+        )
+        if receipt.num_inserted_rows == len(rows):
+            return set()
+        if not receipt.num_inserted_rows:
+            return {key for key, _ in rows}
+
+        # Lance returns counts, not IDs. Only mixed batches need another read.
+        # Never pin the cached handle used by concurrent readers to the old version.
+        previous = await (await self._conn()).open_table(_ident(index))
+        await previous.checkout(version)
+        existing: set[str] = set()
+        for where in self._id_predicates(table, [key for key, _ in rows]):
+            found = await previous.query().where(where).select(["id"]).to_list()
+            existing.update(item["id"] for item in found)
+        if len(existing) + receipt.num_inserted_rows != len(rows):
             raise StorageError("Incomplete vector batch insert")
-        return len(rows)
+        return existing
 
     async def bulk_index(
         self,
@@ -471,22 +547,29 @@ class LanceDBStore:
         *,
         insert_only: bool = False,
     ) -> Any:
-        rows = []
+        rows: dict[str, dict[str, Any]] = {}
+        count = 0
         for d in documents:
             did = _doc_id(d)
             if did is None:
                 continue
-            rows.append((did, {k: v for k, v in d.items() if k != "_id"}))
-        n = await self._insert(index, rows) if insert_only else await self._write(index, rows)
+            if insert_only and did in rows:
+                raise InvalidInputError("Insert requires unique IDs")
+            # A batch upsert has the same last-write-wins semantics as sequential writes.
+            rows[did] = {k: v for k, v in d.items() if k != "_id"}
+            count += 1
+        conflicts = await self._write(index, list(rows.items()), insert_only=insert_only)
         if return_details:
             return {
-                "success": True,
+                "success": not conflicts,
                 "total": len(documents),
-                "success_count": n,
-                "error_count": 0,
-                "errors": [],
+                "success_count": count - len(conflicts),
+                "error_count": len(conflicts),
+                "errors": [{"id": key} for key in rows if key in conflicts],
             }
-        return n
+        if conflicts:
+            raise StorageError("Incomplete vector batch insert")
+        return count
 
     # ── filter_query(ES DSL)→ WHERE 字符串 ─────────────────
     def _translate_filter(self, tbl: Any, fq: dict[str, Any] | None) -> str:
@@ -502,6 +585,18 @@ class LanceDBStore:
         def _clause(node: Any) -> str:
             if not isinstance(node, dict):
                 return ""
+            if "generation_pairs" in node:
+                # DataFusion lacks row IN. Length-prefix the first component to
+                # disambiguate arbitrary source IDs, including delimiter characters.
+                keys = ", ".join(
+                    _sql_str(f"{len(source)}:{source}{generation}")
+                    for source, generation in node["generation_pairs"]
+                )
+                return (
+                    "source_id IS NOT NULL AND generation_id IS NOT NULL AND "
+                    "concat(cast(char_length(source_id) as varchar), ':', "
+                    f"source_id, generation_id) IN ({keys})"
+                )
             if "bool" in node:
                 b = node["bool"]
                 parts: list[str] = []
@@ -889,26 +984,29 @@ class LanceDBStore:
 
     async def delete_partition(self, index: str, data_source_id: str) -> int | None:
         """Commit one predicate delete, without enumerating IDs or creating a missing table."""
-        table = await self._open_table(index)
-        if table is None:
+        if self._missing_directory():
             return None
-        predicate = f"data_source_id = {_sql_str(data_source_id)}"
-        receipt = await table.delete(predicate)
-        count = getattr(receipt, "num_deleted_rows", None)
-        # Older LanceDB clients do not expose a deletion receipt.
-        if count is None and await table.count_rows(predicate):
-            raise StateError("LanceDB partition still has rows after deletion")
-        return count
+        async with self._write_lock(index):
+            table = await self._open_table(index)
+            if table is None:
+                return None
+            predicate = f"data_source_id = {_sql_str(data_source_id)}"
+            receipt = await finish_on_cancel(table.delete(predicate))
+            count = getattr(receipt, "num_deleted_rows", None)
+            # Older LanceDB clients do not expose a deletion receipt.
+            if count is None and await table.count_rows(predicate):
+                raise StateError("LanceDB partition still has rows after deletion")
+            return count
 
     async def delete_document(self, index: str, doc_id: str) -> bool:
-        tbl = await self._open_table(index)
-        if tbl is None:
+        if self._missing_directory():
             return False
-        await self._cache_schema(tbl)
-        if await self.get_document(index, doc_id) is None:
-            return False
-        await tbl.delete(f"id = {_sql_str(doc_id)}")
-        return True
+        async with self._write_lock(index):
+            table = await self._open_table(index)
+            if table is None or await self.get_document(index, doc_id) is None:
+                return False
+            await finish_on_cancel(table.delete(f"id = {_sql_str(doc_id)}"))
+            return True
 
     async def update_document(self, index: str, doc_id: str, update_data: dict[str, Any]) -> bool:
         tbl = await self._open_table(index)

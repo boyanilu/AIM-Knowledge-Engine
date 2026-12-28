@@ -357,6 +357,12 @@ class OceanBaseVectorStore:
         def _clause(node: Any) -> str:
             if not isinstance(node, dict):
                 return ""
+            if "generation_pairs" in node:
+                pairs = ", ".join(
+                    f"(:{_p(source)}, :{_p(generation)})"
+                    for source, generation in node["generation_pairs"]
+                )
+                return f"(BINARY `source_id`, BINARY `generation_id`) IN ({pairs})"
             if "bool" in node:
                 b = node["bool"]
                 parts: list[str] = []
@@ -717,6 +723,10 @@ class OceanBaseVectorStore:
             cols = await self._scalar_columns(table, include_vector)
             if fields is not None:
                 cols = [name for name in cols if name in fields]
+        # Check exact IDs even when the caller omitted them from the projection.
+        hidden_id = "id" not in cols
+        if hidden_id:
+            cols.insert(0, "id")
         select_sql = _select_columns(index, cols, await self._split_width(table, cols))
         params = {f"id{i}": value for i, value in enumerate(doc_ids)}
         placeholders = ", ".join(f":{key}" for key in params)
@@ -726,7 +736,11 @@ class OceanBaseVectorStore:
         wanted = set(doc_ids)
         async with self._engine().connect() as conn:
             rows = (await conn.execute(text(sql), params)).mappings().all()
-        return [_decode_row(index, dict(row)) for row in rows if row["id"] in wanted]
+        documents = [_decode_row(index, dict(row)) for row in rows if row["id"] in wanted]
+        if hidden_id:
+            for document in documents:
+                del document["id"]
+        return documents
 
     async def delete_partition(self, index: str, data_source_id: str) -> int:
         table = _table_ident(index)

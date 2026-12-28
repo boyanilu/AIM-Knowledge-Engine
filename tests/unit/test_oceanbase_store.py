@@ -132,6 +132,27 @@ async def test_physical_inspection_does_not_authorize_wrong_width(existing_chunk
         await store.index_document("source_chunks", {"heading_vector": None}, "keep")
 
 
+async def test_vector_projection_checks_exact_ids_without_returning_hidden_id() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    store = OceanBaseVectorStore()
+    store._table_exists = AsyncMock(return_value=True)
+    store._split_widths["source_chunks"] = None
+    store._engine = MagicMock()
+    conn = store._engine.return_value.connect.return_value.__aenter__.return_value
+    result = MagicMock()
+    result.mappings.return_value.all.return_value = [
+        {"id": "A", "content_vector": "[1,2]"},
+        {"id": "b", "content_vector": "[3,4]"},
+    ]
+    conn.execute = AsyncMock(return_value=result)
+    rows = await store.get_documents(
+        "source_chunks", ["A", "B"], fields=["content_vector"], include_vector=True
+    )
+    assert conn.execute.await_args.args[0].text.startswith("SELECT `id`, ")
+    assert rows == [{"content_vector": [1, 2]}]
+
+
 def test_projection_preserves_vector_precision_and_decodes_json() -> None:
     projected = ob._select_columns("source_chunks", ["id", "content_vector", "references"])
     assert (

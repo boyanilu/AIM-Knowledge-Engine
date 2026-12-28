@@ -373,6 +373,22 @@ async def test_es_publish_failure_is_retryable_vector_sync_error() -> None:
     assert captured.value.failed_ids == ("query_visibility",)
 
 
+@pytest.mark.parametrize("store_cls", [defaults.ESVectorStore, defaults.PgVectorStoreAdapter])
+async def test_upsert_rejects_reserved_ids_before_dispatch(store_cls) -> None:
+    from aimlab.sag.core.adapters import VectorRecord
+    from aimlab.sag.exceptions import InvalidInputError
+
+    store = store_cls()
+    for record in (
+        VectorRecord("target", {"id": "other"}),
+        VectorRecord("target", {"_id": "other"}),
+        VectorRecord("target", {}, {"_id": [1.0]}),
+        VectorRecord("", {}),
+    ):
+        with pytest.raises(InvalidInputError):
+            await store.upsert("entity_vectors", [VectorRecord("first", {}), record])
+
+
 async def test_es_bulk_failure_without_item_ids_marks_the_batch_failed() -> None:
     from aimlab.sag.core.adapters import VectorRecord
 
@@ -1165,6 +1181,7 @@ async def test_pgvector_adapter_explicitly_reads_and_decodes_named_vectors(monke
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
 
+    from aimlab.sag.core.adapters import VectorQuery
     from aimlab.sag.core.storage.pgvector_store import PgVectorStore
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -1208,6 +1225,13 @@ async def test_pgvector_adapter_explicitly_reads_and_decodes_named_vectors(monke
         assert records[0].vectors == {"heading_vector": [0.25, 0.75], "content_vector": [0.5, 0.5]}
         assert records[0].payload == {"heading": "title"}
         assert await raw.get_document("source_chunks", "c1") == {"id": "c1", "heading": "title"}
+        for distinct in (None, "heading"):
+            query = VectorQuery(include_vectors=True, distinct_field=distinct)
+            [hit] = await adapter.query("source_chunks", query)
+            assert hit.vectors == records[0].vectors and hit.payload == records[0].payload
+        [plain] = await adapter.query("source_chunks", VectorQuery())
+        assert plain.vectors == {} and plain.payload == {"heading": "title"}
+        assert await raw.count_documents("source_chunks", {"term": {"id": "missing"}}) == 0
     finally:
         await engine.dispose()
 

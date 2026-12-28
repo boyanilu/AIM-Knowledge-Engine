@@ -55,6 +55,21 @@ class Filter:
         return cls("not", children=(child,))
 
 
+class _GenerationPairs(tuple[Filter, ...]):
+    """Recognize an intact pair disjunction without changing the public Filter tree."""
+
+    @classmethod
+    def matching(cls, pairs: list[tuple[str, str]]) -> Filter:
+        children = cls(
+            Filter.all(Filter.eq("source_id", source), Filter.eq("generation_id", generation))
+            for source, generation in pairs
+        )
+        return Filter("or", children=children)
+
+    def values(self) -> list[tuple[str, str]]:
+        return [(node.children[0].value, node.children[1].value) for node in self]
+
+
 @dataclass(frozen=True)
 class VectorRecord:
     """One logical record, with scalar payload and one or more named vectors."""
