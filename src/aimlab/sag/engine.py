@@ -28,12 +28,13 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
     from typing import Literal
 
-    from aimlab.sag._operation_store import OperationStore
+    from aimlab.sag._operation_store import OperationExecution, OperationStore
     from aimlab.sag._record_store import KnowledgeRecordStore
     from aimlab.sag._shared_runtime import EngineRuntime
     from aimlab.sag.config import EngineConfig
     from aimlab.sag.core.resources import ResourceContainer
     from aimlab.sag.core.storage.repositories import RepositoryBundle
+    from aimlab.sag.core.storage.runtime import SqlRuntime
     from aimlab.sag.maintenance import MaintenancePolicy, MaintenanceResult
     from aimlab.sag.modules.load.images._inputs import ValidatedImageInputs
     from aimlab.sag.modules.search.profiles import SearchProfile
@@ -101,6 +102,15 @@ _Fn = TypeVar("_Fn", bound=Callable[..., Awaitable[Any]])
 _SyncFn = TypeVar("_SyncFn", bound=Callable[..., Any])
 
 logger = get_logger("engine")
+
+
+def _sqlite_runtime(container: ResourceContainer) -> SqlRuntime | None:
+    from aimlab.sag.core.adapters.defaults import SqlAlchemyRelationalStore
+
+    store = container.relational
+    if isinstance(store, SqlAlchemyRelationalStore) and store.provider == "sqlite":
+        return cast("SqlRuntime", store.runtime)
+    return None
 
 
 def _normalize_errors(operation: str) -> Callable[[_Fn], _Fn]:
@@ -283,8 +293,12 @@ class DataEngine:
     # ── 生命周期 ──────────────────────────────────────────────
     async def _acquire_resources(self) -> ResourceContainer:
         if self._runtime is not None:
-            return await self._runtime._acquire(self._config)
-        return resources.build_container(self._config, governor=self._governor)
+            container = await self._runtime._acquire(self._config)
+        else:
+            container = resources.build_container(self._config, governor=self._governor)
+        if (sql := _sqlite_runtime(container)) is not None:
+            sql.defer_sqlite_wal()
+        return container
 
     async def _release_resources(self) -> None:
         runtime = getattr(self, "_runtime", None)
@@ -903,6 +917,8 @@ class DataEngine:
             dimensions=self._config.embedding.schema_dimensions,
             create_missing=may_create_vector,
         )
+        if (sql := _sqlite_runtime(self._resources)) is not None:
+            await sql.enable_deferred_wal()
         # replace 模式:对 scope="global" 实体类型做幂等 upsert(按 type 更新已存在、
         # 插入缺失),保证与目标 entity_types 完全一致,且不破坏已有 entity 的外键引用。
         # 注意:不能用 DELETE 清空——Entity.entity_type_id 外键是 ondelete=RESTRICT。
@@ -1245,7 +1261,7 @@ class DataEngine:
         Each data source maps to the permitted source IDs. None permits all its
         visible inputs, while an empty sequence permits none.
         """
-        from aimlab.sag.pipeline import SearchOptions, VectorRecallResult
+        from aimlab.sag.pipeline import SearchOptions, StageInputError, VectorRecallResult
         from aimlab.sag.pipeline.recall import _recall_sources, _recall_vectors
 
         self._require_started()
@@ -1258,6 +1274,12 @@ class DataEngine:
             else:
                 if self._components is not None:
                     raise ConfigError("Vector recall requires engine-managed storage")
+                if self._storage_mode == "lite" and return_type == "chunk":
+                    raise StageInputError(
+                        "storage_mode='lite' 不写入 chunk embedding，不能执行分块向量检索",
+                        stage="search",
+                        code="search_strategy_unavailable_in_storage_mode",
+                    )
                 async with self._governor.slot(RuntimeResource.SEARCH):
                     ids = (
                         ()
@@ -1789,8 +1811,7 @@ class DataEngine:
                 begin_kwargs["input_fingerprint"] = input_fingerprint
         if cancellation is not None and cancellation.is_cancelled:
             raise asyncio.CancelledError
-        await self._ensure_source()
-        state = await store.begin_process(request, **begin_kwargs)
+        state = await store.begin_process(request, provision_source=True, **begin_kwargs)
         if state.status == "succeeded" or (state.status == "failed" and not state.retryable):
             if state.status == "succeeded":
                 await self._cleanup_retired_generations(descriptor.source_id)
@@ -1806,7 +1827,7 @@ class DataEngine:
             )
             return state
 
-        execution = await store.claim(request)
+        execution = await self._claim_operation(request)
         if execution is None:
             current = await store.get(request.context.operation_id)
             if current is None:
@@ -1818,11 +1839,6 @@ class DataEngine:
             )
             return current
 
-        await self._emit_operation_event(
-            execution.state,
-            kind="started",
-            duration_seconds=0,
-        )
         state = execution.state
         advance_kwargs: dict[str, Any] = {}
         if image_inputs is not None:
@@ -1841,12 +1857,7 @@ class DataEngine:
 
         commit_started = False
         try:
-            async with self._operation_lease(
-                request,
-                execution_attempt=execution.state.attempts
-                if _requires_execution_attempt(request)
-                else None,
-            ):
+            async with self._operation_lease(request, execution.state):
                 async with self._governor.slot(
                     RuntimeResource.MUTATION, _cancellation=cancellation
                 ):
@@ -1884,36 +1895,17 @@ class DataEngine:
                                 duration_seconds=perf_counter() - call_started_at,
                             )
                             return state
-        except asyncio.CancelledError:
-            # Generation checkpoints already committed remain reusable. Release
-            # the lease so exact replay need not wait for its expiry.
-            try:
-                await store.fail(
+        except Exception as exc:
+            retryable, code = self._operation_failure(exc)
+            failed = await finish_on_cancel(
+                store.fail(
                     request.context.operation_id,
-                    code="cancelled",
-                    message="operation cancelled",
-                    retryable=True,
+                    code=code,
+                    message=self._safe_operation_failure_message(code, exc),
+                    retryable=retryable,
                     owner_id=request.context.owner_id,
                     execution_attempt=execution.state.attempts,
                 )
-            except Exception:
-                # If storage is unavailable, lease expiry still permits recovery.
-                # A stale worker must not turn cancellation into a second failure.
-                logger.warning(
-                    "Could not release cancelled operation lease; expiry will recover it"
-                )
-            raise
-        except Exception as exc:
-            retryable, code = self._operation_failure(exc)
-            failed = await store.fail(
-                request.context.operation_id,
-                code=code,
-                message=self._safe_operation_failure_message(code, exc),
-                retryable=retryable,
-                owner_id=request.context.owner_id,
-                execution_attempt=execution.state.attempts
-                if _requires_execution_attempt(request)
-                else None,
             )
             if not retryable:
                 await self._cleanup_abandoned_generations(descriptor.source_id)
@@ -2993,12 +2985,50 @@ class DataEngine:
             **({"operation_guard": operation_guard} if operation_guard is not None else {}),
         )
 
+    async def _claim_operation(
+        self,
+        request: ProcessSourceRequest | DeleteSourceRequest | DeleteDataSourceRequest,
+    ) -> OperationExecution | None:
+        # Cancellation can race commit or session cleanup. Only the caller that
+        # received the committed attempt number is allowed to release its lease.
+        attempt: int | None = None
+
+        def claimed(number: int) -> None:
+            nonlocal attempt
+            attempt = number
+
+        try:
+            return await self._operations().claim(request, on_claim=claimed)
+        except asyncio.CancelledError:
+            if attempt is not None:
+                await self._cancel_attempt(request, attempt)
+            raise
+
+    async def _cancel_attempt(
+        self,
+        request: ProcessSourceRequest | DeleteSourceRequest | DeleteDataSourceRequest,
+        attempt: int,
+    ) -> None:
+        try:
+            await finish_on_cancel(
+                self._operations().fail(
+                    request.context.operation_id,
+                    code="cancelled",
+                    message="operation cancelled",
+                    retryable=True,
+                    owner_id=request.context.owner_id,
+                    execution_attempt=attempt,
+                )
+            )
+        except Exception:
+            # Storage may be unavailable or another attempt may already own the lease.
+            logger.warning("Could not release cancelled operation lease; expiry will recover it")
+
     @asynccontextmanager
     async def _operation_lease(
         self,
         request: ProcessSourceRequest | DeleteSourceRequest | DeleteDataSourceRequest,
-        *,
-        execution_attempt: int | None = None,
+        state: OperationResult,
     ) -> AsyncIterator[None]:
         """Heartbeat a long model/storage stage without relying on the platform process."""
         stopped = asyncio.Event()
@@ -3013,12 +3043,7 @@ class DataEngine:
                 except TimeoutError:
                     try:
                         await self._operations().heartbeat(
-                            request,
-                            **(
-                                {"execution_attempt": execution_attempt}
-                                if execution_attempt is not None
-                                else {}
-                            ),
+                            request, execution_attempt=state.attempts
                         )
                     except BaseException as exc:  # noqa: BLE001 - surfaced after stage
                         errors.append(exc)
@@ -3026,12 +3051,18 @@ class DataEngine:
 
         task = asyncio.create_task(_heartbeat())
         try:
-            yield
-            if errors:
-                raise errors[0]
-        finally:
-            stopped.set()
-            await task
+            try:
+                await self._emit_operation_event(state, kind="started", duration_seconds=0)
+                yield
+                if errors:
+                    raise errors[0]
+            finally:
+                # A failed stage still owns the lease while its heartbeat exits.
+                stopped.set()
+                await finish_on_cancel(task)
+        except asyncio.CancelledError:
+            await self._cancel_attempt(request, state.attempts)
+            raise
 
     @staticmethod
     def _operation_failure(exc: Exception) -> tuple[bool, str]:
@@ -3227,7 +3258,7 @@ class DataEngine:
                 duration_seconds=perf_counter() - call_started_at,
             )
             return state
-        claimed = await store.claim(request)
+        claimed = await self._claim_operation(request)
         if claimed is None:
             current = await store.get(request.context.operation_id)
             if current is None:
@@ -3238,11 +3269,6 @@ class DataEngine:
                 duration_seconds=perf_counter() - call_started_at,
             )
             return current
-        await self._emit_operation_event(
-            claimed.state,
-            kind="started",
-            duration_seconds=0,
-        )
         delete_kwargs = (
             {"execution_attempt": claimed.state.attempts}
             if request.context.isolation is not None
@@ -3255,7 +3281,7 @@ class DataEngine:
 
         partition_swept = False
         try:
-            async with self._operation_lease(request, **delete_kwargs):
+            async with self._operation_lease(request, claimed.state):
                 async with self._governor.slot(RuntimeResource.MUTATION):
                     while True:
                         await self._raise_if_operation_deadline_elapsed(request)
@@ -3327,13 +3353,15 @@ class DataEngine:
                             return state
         except Exception as exc:
             retryable, code = self._operation_failure(exc)
-            failed = await store.fail(
-                request.context.operation_id,
-                code=code,
-                message=self._safe_operation_failure_message(code, exc),
-                retryable=retryable,
-                owner_id=request.context.owner_id,
-                **delete_kwargs,
+            failed = await finish_on_cancel(
+                store.fail(
+                    request.context.operation_id,
+                    code=code,
+                    message=self._safe_operation_failure_message(code, exc),
+                    retryable=retryable,
+                    owner_id=request.context.owner_id,
+                    execution_attempt=claimed.state.attempts,
+                )
             )
             await self._emit_operation_event(
                 failed,
@@ -3688,6 +3716,8 @@ class DataEngine:
                     if existing is not None:
                         if existing != source_id:
                             raise StateError("Ambiguous data source identifier")
+                        if name is not None:
+                            await self._operations().assert_provision_allowed(session)
                         return source_id
                 # A retired range has no DataSource row to lock. Serialize its
                 # recreation with a repair sweep using the SQLite file guard or
@@ -3701,6 +3731,8 @@ class DataEngine:
                     )
                     if previous is not None and previous.data_source_id != source_id:
                         raise StateError("Ambiguous data source identifier")
+                    if previous is not None:
+                        await self._operations().assert_provision_allowed(session)
                     session.add(
                         DataSource(
                             id=source_id,

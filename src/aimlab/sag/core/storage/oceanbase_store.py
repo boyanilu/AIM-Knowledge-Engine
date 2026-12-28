@@ -4,8 +4,8 @@
 - 使用向量侧专属 OceanBase ``SqlRuntime``；即使物理同库也不复用关系连接池。
 - 每个逻辑 collection 映射为一张表,列从写入文档自动推断(向量列 → ``VECTOR(N)`` + HNSW cosine 索引;
   标量 → longtext/bigint/double/tinyint;其它 → json)。维度按首个向量长度确定(与 pgvector 一致)。
-- kNN:``cosine_distance(col, '[...]')``,``_score = 1 - 距离``;有向量索引时 ``ORDER BY ... APPROXIMATE``
-  (ANN),否则精确暴力(仍正确);filter_query(ES bool/term/terms/range/exists)→ SQL WHERE。
+- kNN 使用余弦距离，分数为 1 减去距离的一半。带筛选条件时在 SQL WHERE 范围内精确排序。
+  无筛选且有可用索引时，使用 ``ORDER BY ... APPROXIMATE``。
 - V4.3.5 BP1 及以上的单列 NGRAM 全文索引使用 MATCH ... AGAINST，自然语言模式按 BM25 排序。
 
 前置:OceanBase **V4.3.3+**,且租户需配 ``ob_vector_memory_limit_percentage>0`` 方可建/用向量索引;
@@ -327,7 +327,9 @@ class OceanBaseVectorStore:
         select_sql = _select_columns(table, select_cols, split_width)
         predicate = f"`{col}` IS NOT NULL"
         where_sql = f"WHERE {where} AND {predicate}" if where else f"WHERE {predicate}"
-        approx = "APPROXIMATE " if f"{table}.{col}" in self._approx_cols else ""
+        # OceanBase can trim the ANN candidates before applying the visibility
+        # predicate. An excluded nearest neighbor must not consume the limit.
+        approx = "APPROXIMATE " if not where and f"{table}.{col}" in self._approx_cols else ""
         return (
             # _score 对齐 ES ``similarity="cosine"`` 的 (1 + cos) / 2 语义，
             # 见 index_schemas.cosine_distance_to_score。
@@ -354,9 +356,34 @@ class OceanBaseVectorStore:
             # MySQL-mode default collations ignore case and trailing whitespace.
             return f"BINARY `{col}`" if col == "id" or col.endswith("_id") else f"`{col}`"
 
-        def _clause(node: Any) -> str:
+        def _clause(node: Any, *, negate: bool = False) -> str:
             if not isinstance(node, dict):
                 return ""
+            # OceanBase 4.3 can expand NOT (tuple IN (...)) into thousands
+            # of comparisons. Native NOT IN keeps the set lookup intact.
+            membership = "NOT IN" if negate else "IN"
+            for key, columns in (
+                ("generation_pairs", ("source_id", "generation_id")),
+                ("partition_sources", ("data_source_id", "source_id")),
+                ("partition_generations", ("data_source_id", "source_id", "generation_id")),
+            ):
+                if key in node:
+                    fields = ", ".join(_exact(c) for c in columns)
+                    placeholders = ", ".join(
+                        "(" + ", ".join(f":{_p(v)}" for v in row) + ")" for row in node[key]
+                    )
+                    return f"({fields}) {membership} ({placeholders})"
+            if "terms" in node:
+                ((f, vals),) = node["terms"].items()
+                col = _col(f)
+                values = list(vals)
+                if not values:
+                    return "1 = 1" if negate else "1 = 0"
+                keys = ", ".join(f":{_p(v)}" for v in values)
+                return f"{_exact(col)} {membership} ({keys})"
+            if negate:
+                predicate = _clause(node)
+                return f"NOT ({predicate})" if predicate else ""
             if "bool" in node:
                 b = node["bool"]
                 parts: list[str] = []
@@ -373,7 +400,7 @@ class OceanBaseVectorStore:
                         parts.append(" OR ".join(f"({p})" for p in should_parts))
                 must_not = b.get("must_not", [])
                 must_not = must_not if isinstance(must_not, list) else [must_not]
-                parts.extend(f"NOT ({p})" for c in must_not if (p := _clause(c)))
+                parts.extend(p for c in must_not if (p := _clause(c, negate=True)))
                 return " AND ".join(f"({p})" for p in parts) if parts else ""
             if "term" in node:
                 ((f, v),) = node["term"].items()
@@ -383,14 +410,6 @@ class OceanBaseVectorStore:
                 if v is False:
                     return f"(`{col}` = 0 OR `{col}` IS NULL)"
                 return f"{_exact(col)} = :{_p(v)}"
-            if "terms" in node:
-                ((f, vals),) = node["terms"].items()
-                col = _col(f)
-                values = list(vals)
-                if not values:
-                    return "1 = 0"
-                keys = ", ".join(f":{_p(v)}" for v in values)
-                return f"{_exact(col)} IN ({keys})"
             if "range" in node:
                 ((f, conds),) = node["range"].items()
                 col = _col(f)
@@ -717,6 +736,10 @@ class OceanBaseVectorStore:
             cols = await self._scalar_columns(table, include_vector)
             if fields is not None:
                 cols = [name for name in cols if name in fields]
+        # Check exact IDs even when the caller omitted them from the projection.
+        hidden_id = "id" not in cols
+        if hidden_id:
+            cols.insert(0, "id")
         select_sql = _select_columns(index, cols, await self._split_width(table, cols))
         params = {f"id{i}": value for i, value in enumerate(doc_ids)}
         placeholders = ", ".join(f":{key}" for key in params)
@@ -726,7 +749,11 @@ class OceanBaseVectorStore:
         wanted = set(doc_ids)
         async with self._engine().connect() as conn:
             rows = (await conn.execute(text(sql), params)).mappings().all()
-        return [_decode_row(index, dict(row)) for row in rows if row["id"] in wanted]
+        documents = [_decode_row(index, dict(row)) for row in rows if row["id"] in wanted]
+        if hidden_id:
+            for document in documents:
+                del document["id"]
+        return documents
 
     async def delete_partition(self, index: str, data_source_id: str) -> int:
         table = _table_ident(index)

@@ -182,3 +182,58 @@ def test_concurrent_first_writers_preserve_both_documents(tmp_path):
         list(pool.map(write, ("left", "right")))
     rows = LanceImageStore(tmp_path).rows(ImageScope(), columns=("document_id",))
     assert sorted(row["document_id"] for row in rows) == ["left", "right"]
+
+
+def test_concurrent_replays_merge_each_asset_once(tmp_path):
+    # Exercise an existing table so the schema creation lock cannot mask the race.
+    index = ImageIndex(LanceImageStore(tmp_path))
+    index.merge((_SOURCE, "doc", "parked"), 2, [_row(publication="parked")])
+    assets = [_row(f"{i}.png") for i in range(4)]
+    start = Barrier(2, timeout=15)
+
+    def write():
+        writer = ImageIndex(LanceImageStore(tmp_path))
+        start.wait()
+        writer.merge(_BOOK.publication, 2, assets)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(write) for _ in range(2)]
+        for future in futures:
+            future.result()
+
+    expected = {("book.assets", row["image_path"]): "same" for row in assets}
+    assert not index.verify(_BOOK.publication, 2, expected)
+    assert len(list(index.rows(ImageScope()))) == len(assets) + 1
+
+
+def test_replay_repairs_only_duplicate_assets_in_the_batch(tmp_path):
+    store = LanceImageStore(tmp_path)
+    table = store.writable_table(image_table_schema(2))
+    table.add(
+        [
+            _row(),
+            _row(input_fingerprint="conflicting"),
+            _row(directory="other.assets"),
+            _row(publication="parked"),
+        ]
+    )
+    fresh = _row(vector=[0.0, 1.0], input_fingerprint="fresh")
+    ImageIndex(store).merge(_BOOK.publication, 2, [fresh, _row("new.png")])
+    repaired = list(store.rows(_BOOK))
+    assert len(repaired) == 3
+    assert sorted(
+        (row["assets_dir"], row["image_path"], row["vector"], row["input_fingerprint"])
+        for row in repaired
+    ) == [
+        ("book.assets", "a.png", [0.0, 1.0], "fresh"),
+        ("book.assets", "new.png", [1.0, 0.0], "same"),
+        ("other.assets", "a.png", [1.0, 0.0], "same"),
+    ]
+    assert len(list(store.rows(ImageScope()))) == 4
+
+
+def test_lance_rejects_duplicate_assets_before_writing(tmp_path):
+    store = LanceImageStore(tmp_path)
+    with pytest.raises(ValueError, match="重复"):
+        store.merge(_BOOK, 2, [_row(), _row()], replace=False, keep_urls=())
+    assert store.open_table() is None

@@ -353,6 +353,7 @@ class OperationStore:
         self,
         request: ProcessSourceRequest,
         *,
+        provision_source: bool = False,
         runtime_fingerprint: str | None = None,
         input_fingerprint: str | None = None,
     ) -> OperationResult:
@@ -366,6 +367,7 @@ class OperationStore:
             operation_type=OperationType.PROCESS_SOURCE,
             source_id=descriptor.source_id,
             generation_id=_generation_id(request),
+            provision_source=provision_source,
             runtime_fingerprint=runtime_fingerprint,
             input_fingerprint=input_fingerprint,
         )
@@ -447,6 +449,7 @@ class OperationStore:
         operation_type: OperationType,
         source_id: str | None,
         generation_id: str | None,
+        provision_source: bool = False,
         runtime_fingerprint: str | None = None,
         input_fingerprint: str | None = None,
     ) -> OperationResult:
@@ -482,6 +485,7 @@ class OperationStore:
             operation_type=operation_type,
             source_id=source_id,
             generation_id=generation_id,
+            provision_source=provision_source,
             runtime_fingerprint=runtime_fingerprint,
             input_fingerprint=input_fingerprint,
         )
@@ -494,6 +498,7 @@ class OperationStore:
         operation_type: OperationType,
         source_id: str | None,
         generation_id: str | None,
+        provision_source: bool = False,
         runtime_fingerprint: str | None = None,
         input_fingerprint: str | None = None,
     ) -> OperationResult:
@@ -540,6 +545,8 @@ class OperationStore:
                         "idempotency_key already belongs to another operation"
                     )
 
+                if provision_source:
+                    await self._provision_process_owner(session)
                 if isinstance(request, DeleteDataSourceRequest):
                     # MySQL and OceanBase may match a differently cased or padded ID.
                     # Reject the alias before touching any fence or manifest.
@@ -578,7 +585,15 @@ class OperationStore:
                     updated_time=now,
                 )
                 session.add(row)
-                manifest = await session.get(SAGDataSourceManifest, self._data_source_id)
+                # MySQL's first consistent read can predate the winning creator.
+                # Read the current manifest after acquiring the admission locks.
+                manifest = await session.get(
+                    SAGDataSourceManifest,
+                    self._data_source_id,
+                    with_for_update=session.get_bind().dialect.name in {"mysql", "mariadb"},
+                )
+                if manifest is not None and manifest.data_source_id != self._data_source_id:
+                    raise OperationConflictError("ambiguous data source identifier")
                 if manifest is None:
                     session.add(
                         SAGDataSourceManifest(
@@ -653,6 +668,67 @@ class OperationStore:
             fence.fence_token != context.fence_token or fence.operation_id != context.operation_id
         ):
             raise OperationConflictError("fence token is owned by another operation")
+
+    async def _provision_process_owner(self, session: Any) -> None:
+        """Create the owner in the admission transaction so a rejected writer leaves no row."""
+        dialect = session.get_bind().dialect.name
+        mysql = dialect in {"mysql", "mariadb"}
+        query = select(DataSource.id).where(DataSource.id == self._data_source_id)
+        # On MySQL, locking the missing key before concurrent inserts would
+        # deadlock the creators on each other's gap locks.
+        existing = await session.scalar(query if mysql else query.with_for_update())
+        if existing is None:
+            source = {
+                "id": self._data_source_id,
+                "name": f"sag-{uuid.uuid4().hex[:8]}",
+                "description": "created by aimlab-sag DataEngine",
+            }
+            if mysql:
+                from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+                await session.execute(
+                    mysql_insert(DataSource)
+                    .values(**source)
+                    .on_duplicate_key_update(id=DataSource.id)
+                )
+            elif dialect == "postgresql":
+                from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+                await session.execute(
+                    pg_insert(DataSource)
+                    .values(**source)
+                    .on_conflict_do_nothing(index_elements=[DataSource.id])
+                )
+            else:
+                # The existing SQLite file guard serializes creators.
+                session.add(DataSource(**source))
+                await session.flush()
+                return
+        if mysql or existing is None:
+            existing = await session.scalar(query.with_for_update())
+        if existing is None:
+            raise ResourceBusyError("data source disappeared during admission")
+        if existing != self._data_source_id:
+            raise OperationConflictError("ambiguous data source identifier")
+
+    async def assert_provision_allowed(self, session: Any) -> None:
+        """A direct restore has no request fence to protect it from a pending sweep."""
+        # Adopting input isolation is one-way. Once its first range deletion
+        # starts, that fence supersedes any terminal legacy deletion.
+        isolated = _isolation_scope("range-delete", self._data_source_id)
+        status = await session.scalar(
+            select(SAGOperation.status)
+            .join(SAGFence, SAGFence.operation_id == SAGOperation.operation_id)
+            .where(
+                SAGFence.fence_scope.in_((self._data_source_id, isolated)),
+                SAGOperation.data_source_id == self._data_source_id,
+                SAGOperation.operation_type == OperationType.DELETE_DATA_SOURCE.value,
+            )
+            .order_by((SAGFence.fence_scope == isolated).desc())
+            .limit(1)
+        )
+        if status is not None and status != OperationStatus.SUCCEEDED.value:
+            raise ResourceBusyError("storage range deletion must finish before provisioning")
 
     async def _assert_legacy_allowed(self, session: Any) -> None:
         parent = await session.get(SAGFence, _isolation_scope("delete-epoch", self._data_source_id))
@@ -790,7 +866,9 @@ class OperationStore:
         fence.operation_id = context.operation_id
         fence.updated_time = now
 
-    async def claim(self, request: Any) -> OperationExecution | None:
+    async def claim(
+        self, request: Any, *, on_claim: Callable[[int], None] | None = None
+    ) -> OperationExecution | None:
         async with self._session_factory() as session:
             row = await self._get_scoped_operation(session, request.context.operation_id)
             if row is None:
@@ -805,16 +883,15 @@ class OperationStore:
                 row.status == OperationStatus.RUNNING.value
                 and row.lease_expires_at is not None
                 and row.lease_expires_at > now
-                and (
-                    request.context.deadline_at is None or request.context.deadline_at > _aware(now)
-                )
             ):
                 await self._assert_fence(session, row, lock_input=False)
                 return None
-        return await self._claim_guarded(request)
+        return await self._claim_guarded(request, on_claim=on_claim)
 
     @_coordinate_sqlite_write
-    async def _claim_guarded(self, request: Any) -> OperationExecution | None:
+    async def _claim_guarded(
+        self, request: Any, *, on_claim: Callable[[int], None] | None = None
+    ) -> OperationExecution | None:
         context = request.context
         async with self._session_factory() as session:
             row = await self._get_scoped_operation(session, context.operation_id)
@@ -827,19 +904,6 @@ class OperationStore:
                 return None
 
             now = await database_utcnow(session)
-            if context.deadline_at is not None and context.deadline_at <= _aware(now):
-                row.status = OperationStatus.FAILED.value
-                row.error_code = "deadline_exceeded"
-                row.error_message = "operation deadline elapsed before claim"
-                # A deadline belongs to one delivery attempt, not to the immutable
-                # command.  Exact replay may supply a later deadline and continue
-                # from the last durable checkpoint.
-                row.retryable = True
-                row.owner_id = None
-                row.lease_expires_at = None
-                row.updated_time = now
-                await session.commit()
-                return None
             eligible = or_(
                 SAGOperation.status == OperationStatus.ACCEPTED.value,
                 and_(
@@ -854,15 +918,30 @@ class OperationStore:
                     ),
                 ),
             )
-            claimed = await session.execute(
-                update(SAGOperation)
-                .where(
-                    SAGOperation.operation_id == context.operation_id,
-                    SAGOperation.data_source_id == self._data_source_id,
-                    eligible,
-                    self._fence_condition(request) if context.isolation is not None else true(),
+            claim = update(SAGOperation).where(
+                SAGOperation.operation_id == context.operation_id,
+                SAGOperation.data_source_id == self._data_source_id,
+                eligible,
+                self._fence_condition(request) if context.isolation is not None else true(),
+            )
+            if context.deadline_at is not None and context.deadline_at <= _aware(now):
+                # Deadlines belong to deliveries. A late duplicate cannot revoke a
+                # lease or overwrite a receipt committed since the preflight read.
+                await session.execute(
+                    claim.values(
+                        status=OperationStatus.FAILED.value,
+                        error_code="deadline_exceeded",
+                        error_message="operation deadline elapsed before claim",
+                        retryable=True,
+                        owner_id=None,
+                        lease_expires_at=None,
+                        updated_time=now,
+                    )
                 )
-                .values(
+                await session.commit()
+                return None
+            claimed = await session.execute(
+                claim.values(
                     status=OperationStatus.RUNNING.value,
                     owner_id=context.owner_id,
                     heartbeat_at=now,
@@ -877,11 +956,18 @@ class OperationStore:
             if claimed.rowcount != 1:
                 await session.rollback()
                 return None
-            await session.commit()
-            row = await self._get_scoped_operation(session, context.operation_id)
-            if row is None:  # pragma: no cover - protected by the successful update
-                raise OperationConflictError("claimed operation disappeared")
-            return self._execution(row)
+            await session.refresh(row)
+            execution = self._execution(row)
+
+            async def commit() -> None:
+                await session.commit()
+                if on_claim is not None:
+                    on_claim(execution.state.attempts)
+
+            # Lock acquisition remains cancellable. Only the commit and its
+            # acknowledgement need to settle before the caller can release a lease.
+            await finish_on_cancel(commit())
+            return execution
 
     async def heartbeat(
         self, request: Any, *, execution_attempt: int | None = None
@@ -2309,6 +2395,9 @@ class OperationStore:
             if row is None:
                 raise OperationConflictError("operation does not exist")
             if row.status == OperationStatus.SUCCEEDED.value:
+                return self._public(row)
+            if code == "cancelled" and row.status != OperationStatus.RUNNING.value:
+                # A fence takeover can have already retired this attempt.
                 return self._public(row)
             if execution_attempt is not None and row.attempts != execution_attempt:
                 raise ResourceBusyError("operation execution attempt has changed")

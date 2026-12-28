@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, TypeVar
 
 from aimlab.sag._safe_error import safe_error_type
-from aimlab.sag.exceptions import AIError, InvalidInputError, StateError
+from aimlab.sag.exceptions import AIError, AITransientError, InvalidInputError, StateError
 from aimlab.sag.utils.logger import get_logger
 from aimlab.sag.utils.retry import is_retryable_error
 
@@ -80,10 +80,14 @@ class EmbeddingBatchProcessor(BatchProcessor):
         text_extractor: Callable[[T], str],
         embedding_client: Any,
         on_success: Callable[[T, list[float]], Any] | None = None,
+        *,
+        preserve_retryability: bool = False,
     ) -> dict[str, Any]:
         start_time = time.perf_counter()
+        retryable = True
 
         async def _embed_batch(_index: int, batch: Sequence[T]) -> tuple[list[Any], int]:
+            nonlocal retryable
             results: list[Any] = []
             failed = 0
             try:
@@ -117,23 +121,41 @@ class EmbeddingBatchProcessor(BatchProcessor):
                         raise
                     except Exception as retry_exc:  # noqa: BLE001
                         failed += 1
+                        if (
+                            preserve_retryability
+                            and getattr(retry_exc, "retryable", False) is not True
+                        ):
+                            retryable = False
                         self.logger.error(
                             "单条生成向量失败",
                             extra={"error_type": safe_error_type(retry_exc)},
                         )
             return results, failed
 
-        batch_results = await run_batches(
-            split_batches(items, self.batch_size),
-            _embed_batch,
-            concurrency=self.concurrency,
-        )
+        try:
+            batch_results = await run_batches(
+                split_batches(items, self.batch_size),
+                _embed_batch,
+                concurrency=self.concurrency,
+            )
+        except (AIError, ExceptionGroup) as exc:
+            if not preserve_retryability:
+                raise
+            # A provider error can abort sibling batches after a permanent item failure.
+            if not retryable:
+                raise StateError("non-retryable embedding item failure") from exc
+            if isinstance(exc, ExceptionGroup) and all(
+                isinstance(error, AIError) and error.retryable is True for error in exc.exceptions
+            ):
+                raise AITransientError("concurrent embedding requests failed") from exc
+            raise
         results = [item for batch_result, _failed in batch_results for item in batch_result]
         failed_count = sum(failed for _results, failed in batch_results)
         return {
             "total": len(items),
             "success": len(results),
             "failed": failed_count,
+            **({"retryable": retryable and failed_count > 0} if preserve_retryability else {}),
             "results": results,
             "time": f"{time.perf_counter() - start_time:.2f}s",
         }
@@ -223,9 +245,16 @@ async def batch_generate_embeddings(
     on_success: Callable[[T, list[float]], Any] | None = None,
     *,
     concurrency: int = 1,
+    preserve_retryability: bool = False,
 ) -> dict[str, Any]:
     processor = EmbeddingBatchProcessor(batch_size=batch_size, concurrency=concurrency)
-    return await processor.process(items, text_extractor, embedding_client, on_success)
+    return await processor.process(
+        items,
+        text_extractor,
+        embedding_client,
+        on_success,
+        preserve_retryability=preserve_retryability,
+    )
 
 
 async def batch_upsert_vectors(

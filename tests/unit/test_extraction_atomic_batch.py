@@ -179,6 +179,36 @@ async def test_failed_chunk_has_one_completion_progress_log(monkeypatch, caplog)
     assert "invalid output" not in failure_logs[0]
 
 
+@pytest.mark.parametrize(
+    ("stage", "drain"),
+    [
+        ("_load_chunk_content", True),
+        ("_load_entity_types_for_chunk", True),
+        ("_extract_chunk_items_with_recovery", False),
+    ],
+)
+async def test_cancelled_chunk_drains_reads_but_interrupts_generation(monkeypatch, stage, drain):
+    extractor = _extractor()
+    chunk = SimpleNamespace(id="c1", source_type="ARTICLE", chunk_length=1, extra_data={})
+    started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def blocked(*args, **kwargs):
+        started.set()
+        await release.wait()
+        finished.set()
+
+    monkeypatch.setattr(extractor, "_load_chunk_content", AsyncMock(return_value=([1], {})))
+    monkeypatch.setattr(extractor, "_load_entity_types_for_chunk", AsyncMock(return_value=[]))
+    monkeypatch.setattr(extractor, stage, blocked)
+    task = asyncio.create_task(extractor.extract_from_chunk(chunk, _config(chunk_min_length=0)))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set() is drain
+
+
 async def test_extract_from_chunk_logs_traceback_and_chunk_context(monkeypatch, caplog) -> None:
     extractor = _extractor()
     chunk = SimpleNamespace(

@@ -37,13 +37,19 @@ async def resolve_search_scope(scope: SearchScope, resolver: Any = None) -> Sear
             stage="search",
             code="invalid_search_scope_resolution",
         )
-    if scope.source_ids and not set(resolved.source_ids).issubset(scope.source_ids):
+    # Empty optional filters mean unrestricted search, even though the empty
+    # set is mathematically a subset of every caller-supplied allowlist.
+    if scope.source_ids and (
+        not resolved.source_ids or not set(resolved.source_ids).issubset(scope.source_ids)
+    ):
         raise StageInputError(
             "SearchScopeResolver 不能扩大 source_ids",
             stage="search",
             code="invalid_search_scope_resolution",
         )
-    if scope.source_types and not set(resolved.source_types).issubset(scope.source_types):
+    if scope.source_types and (
+        not resolved.source_types or not set(resolved.source_types).issubset(scope.source_types)
+    ):
         raise StageInputError(
             "SearchScopeResolver 不能扩大 source_types",
             stage="search",

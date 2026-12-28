@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from aimlab.sag.exceptions import InvalidInputError
+
 
 def split_lexical(
     query: dict[str, Any] | None,
@@ -22,12 +24,19 @@ def split_lexical(
             for raw in mm.get("fields") or []:
                 name, _, boost = str(raw).partition("^")
                 if name:
-                    fields.append((name, float(boost) if boost else 1.0))
+                    try:
+                        weight = float(boost) if boost else 1.0
+                    except ValueError as exc:
+                        raise InvalidInputError("Expected a numeric multi_match boost") from exc
+                    fields.append((name, weight))
             text = mm.get("query")
             # Keep a text request distinct from a pure filter even when every field is empty.
             return (str(text), fields) if text else None
         if "match" in node:
-            ((f, v),) = node["match"].items()
+            match = node["match"]
+            if not isinstance(match, dict) or len(match) != 1:
+                raise InvalidInputError("match requires exactly one field")
+            ((f, v),) = match.items()
             text = v.get("query") if isinstance(v, dict) else v
             return (str(text), [(f, 1.0)]) if text else None
         return None

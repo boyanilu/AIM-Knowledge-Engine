@@ -12,10 +12,18 @@ import pymysql
 import pytest
 from pymysql.constants import CLIENT
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 
 from aimlab.sag.config import OceanBaseConnectionConfig, RelationalConfig, SQLTLSConfig
 from aimlab.sag.core.storage import mysql_tls, runtime
 from aimlab.sag.exceptions import ValidationError
+
+
+@pytest.mark.parametrize("provider", ["mysql", "oceanbase", "postgres"])
+def test_server_url_preserves_spaces_and_literal_plus_signs(provider):
+    config = RelationalConfig(provider=provider, user="team + user", password="a + b@:/%?#")
+    url = make_url(runtime.SqlRuntime(config).database_url)
+    assert (url.username, url.password) == (config.user, config.password)
 
 
 async def test_sqlite_configures_every_pool_connection(tmp_path):

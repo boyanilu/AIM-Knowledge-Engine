@@ -14,11 +14,15 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
+from aimlab.sag.core.adapters import VectorQuery
 from aimlab.sag.core.adapters.capabilities import Capability, has_capability
 from aimlab.sag.core.adapters.defaults import ParadeDBVectorStoreAdapter, PgVectorStoreAdapter
 from aimlab.sag.core.storage import paradedb_store as pdb
 from aimlab.sag.core.storage.paradedb_store import ParadeDBStore
 from aimlab.sag.core.storage.pgvector_store import PgVectorStore
+from aimlab.sag.exceptions import InvalidInputError
 
 
 def test_tokenizer_selection_by_language() -> None:
@@ -191,12 +195,32 @@ def test_search_skips_unknown_multi_match_fields() -> None:
     assert '"title"' in sql and '"nope"' not in sql
 
 
-def test_search_falls_back_to_pgvector_when_no_field_available() -> None:
-    """全部字段都不存在时退回 pgvector 兜底(纯过滤),而不是报错。"""
+def test_only_filter_queries_fall_back_to_pgvector() -> None:
     columns = ["id", "event_id", "title"]
-    store, conn = _store_with_engine(columns, execute_results=[[]])
+    store, conn = _store_with_engine(columns, execute_results=[])
     query = {"multi_match": {"query": "x", "fields": ["nope^3"]}}
+    assert asyncio.run(store.search("event_vectors_wide", query)) == []
+    conn.execute.assert_not_called()
     with patch.object(PgVectorStore, "search", new=AsyncMock(return_value=[])) as fallback:
-        result = asyncio.run(store.search("event_vectors_wide", query, size=10))
+        asyncio.run(store.search("event_vectors_wide", {"term": {"event_id": "event"}}))
     fallback.assert_awaited_once()
-    assert result == []
+
+
+async def test_paradedb_text_projection_and_invalid_boosts() -> None:
+    row = {"id": "e", "title": "alpha", "title_vector": "[1,0]", "_score": 2.0}
+    raw, conn = _store_with_engine(list(row), execute_results=[[row], [row]])
+    store = ParadeDBVectorStoreAdapter()
+    store._client = raw
+    query = VectorQuery(text="alpha", text_fields=("title^2",), include_vectors=True)
+    [hit] = await store.query("event_vectors_wide", query)
+    assert hit.vectors == {"title_vector": [1.0, 0.0]} and hit.payload == {"title": "alpha"}
+    assert hit.score == 4.0
+    raw._scalar_columns.assert_awaited_once_with("event_vectors_wide", True)
+    for boost in ("nan", "inf", "-1"):
+        with pytest.raises(InvalidInputError):
+            await store.query(
+                "event_vectors_wide", VectorQuery(text="x", text_fields=(f"title^{boost}",))
+            )
+    conn.execute.assert_awaited_once()
+    with pytest.raises(InvalidInputError):
+        await store.query("event_vectors_wide", VectorQuery(text="x", text_fields=("title^1e308",)))

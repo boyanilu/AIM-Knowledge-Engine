@@ -86,6 +86,54 @@ async def test_unpublished_delete_rolls_back_and_replays_without_an_owner(tmp_pa
         await db.dispose()
 
 
+@pytest.mark.parametrize("foreign_keys", [0, 1])
+async def test_reusing_unpublished_partition_never_reveals_old_import(foreign_keys):
+    from aimlab.sag.db import Article, ArticleSection, EntityType, EventEntity
+    from aimlab.sag.partitions import PartitionWriter, inspect_imported_partition
+
+    db = create_async_engine("sqlite+aiosqlite://")
+    sessions = async_sessionmaker(db)
+    try:
+        async with db.begin() as connection:
+            await connection.exec_driver_sql(f"PRAGMA foreign_keys={foreign_keys}")
+        await create_missing_relation_tables(db, "normal")
+        async with sessions.begin() as session:
+            for key in ("target", "Target"):
+                writer = PartitionWriter(session, key)
+                await writer.reserve(key)
+                await writer.add("articles", id=key, title=key)
+                await writer.add(
+                    "sections", id=key, article_id=key, rank=1, heading=key, content=key
+                )
+                binding = {"id": key, "source_type": "ARTICLE", "source_id": key, "article_id": key}
+                await writer.add("chunks", **binding)
+                await writer.add("events", **binding, title=key, summary="", content=key)
+                await writer.add("types", id=key, type="item", name=key)
+                await writer.add(
+                    "entities",
+                    id=key,
+                    entity_type_id=key,
+                    type="item",
+                    name=key,
+                    normalized_name=key,
+                )
+                await writer.add("event_entities", id=key, event_id=key, entity_id=key)
+                await writer.finish()
+        await delete_unpublished_partition_rows(sessions, "target")
+        async with sessions.begin() as session:
+            assert await session.scalar(text("PRAGMA foreign_keys")) == foreign_keys
+            writer = PartitionWriter(session, "target")
+            await writer.reserve("new")
+            await writer.finish()
+            counts, sample = await inspect_imported_partition(session, "target")
+            assert not any(counts.values()) and sample is None
+            assert (await inspect_imported_partition(session, "Target"))[1] == "Target"
+            for model in (Article, ArticleSection, EntityType, EventEntity):
+                assert list(await session.scalars(select(model.id))) == ["Target"]
+    finally:
+        await db.dispose()
+
+
 async def test_delete_recovery_returns_only_the_unfinished_owner_and_current_epoch(tmp_path):
     from aimlab.sag._operation_store import OperationStore, _isolation_scope
     from aimlab.sag.operations import DeleteDataSourceRequest, OperationContext

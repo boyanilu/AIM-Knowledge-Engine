@@ -4,8 +4,8 @@
 - 使用向量侧专属 PostgreSQL ``SqlRuntime``；即使物理同库也不复用关系连接池。
 - 每个逻辑 collection 映射为一张表,列从写入文档自动推断(向量列 → ``vector(N)``,支持时建 HNSW 索引;
   标量 → text/bigint/double/boolean;其它 → jsonb)。
-- kNN:``ORDER BY col <=> :q::vector``(cosine),``_score = 1 - 距离``;filter_query(ES bool/term/terms)
-  翻译为 SQL WHERE(``_id`` → 主键 ``id`` 列)。
+- kNN 使用余弦距离，``_score = 1 - 距离 / 2``。无过滤时按距离排序，可使用 HNSW。
+  有过滤时将 filter_query 翻译为 SQL WHERE，在符合条件的行内按分数精确排序。
 - BM25/词法（``search`` 的 match）退化为 ``ILIKE`` 排序，因此不声明真词法能力。
 """
 
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, cast
 
 from sqlalchemy import bindparam, text
@@ -50,6 +50,23 @@ def _table_ident(index: str) -> str:
 
 def _vec_literal(vec: VectorValue) -> str:
     return "[" + ",".join(repr(float(x)) for x in vec) + "]"
+
+
+def _decode_vectors(
+    index: str, rows: list[dict[str, Any]], columns: Collection[str] | None = None
+) -> None:
+    """Without a pgvector codec, asyncpg returns vector columns as text."""
+    if columns is None:
+        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
+
+        schema = INDEX_SCHEMAS.get(index)
+        if schema is None:
+            return
+        columns = schema.vector_fields
+    for row in rows:
+        for col in columns:
+            if isinstance(value := row.get(col), str):
+                row[col] = json.loads(value)
 
 
 def _col_type(value: Any, *, declared: bool = False) -> str:
@@ -396,6 +413,13 @@ class PgVectorStore:
         def _clause(node: Any) -> str:
             if not isinstance(node, dict):
                 return ""
+            if "generation_pairs" in node:
+                sources, generations = zip(*node["generation_pairs"], strict=True)
+                return (
+                    '("source_id", "generation_id") IN (SELECT * FROM unnest('
+                    f"CAST(:{_p(list(sources))} AS varchar[]), "
+                    f"CAST(:{_p(list(generations))} AS varchar[])))"
+                )
             if "bool" in node:
                 body = node["bool"]
                 parts: list[str] = []
@@ -464,18 +488,27 @@ class PgVectorStore:
         params["qv"] = _vec_literal(vector)
         cols = await self._scalar_columns(table, include_vector)
         select_cols = ", ".join(f'"{c}"' for c in cols)
-        where_sql = f"WHERE {where}" if where else ""
+        # PostgreSQL GREATEST ignores NULL. A missing vector would score 1.0.
+        where_sql = f'WHERE "{col}" IS NOT NULL'
+        if where:
+            where_sql += f" AND ({where})"
+        # HNSW applies filters after fetching approximate candidates. Rank the
+        # visible rows by score, keeping the indexable distance for unfiltered kNN.
+        order_by = "_score DESC" if where else f'"{col}" <=> (:qv)::vector'
         sql = (
             # _score 对齐 ES ``similarity="cosine"`` 的 (1 + cos) / 2 语义，
             # 见 index_schemas.cosine_distance_to_score。
             f"SELECT {select_cols}, "
             f'1 - (LEAST(2, GREATEST(0, "{col}" <=> (:qv)::vector)) / 2) AS _score '
             f'FROM "{table}" {where_sql} '
-            f'ORDER BY "{col}" <=> (:qv)::vector LIMIT {int(size)}'
+            f"ORDER BY {order_by} LIMIT {int(size)}"
         )
         async with self._engine().connect() as conn:
             result = await conn.execute(text(sql), params)
-            return [dict(r._mapping) for r in result.fetchall()]
+            rows = [dict(r._mapping) for r in result.fetchall()]
+        if include_vector:
+            _decode_vectors(index, rows)
+        return rows
 
     # ── search(ES DSL 子集:match → ILIKE;term/terms 过滤)──
     async def search(
@@ -492,7 +525,7 @@ class PgVectorStore:
         table = _table_ident(index)
         if not await self._table_exists(table):
             return {"total": 0, "max_score": 0, "hits": []} if return_full_response else []
-        where, params = self._translate_filter(query if "bool" in (query or {}) else None)
+        where, params = self._translate_filter(query)
         sort = tuple(kwargs.pop("sort", ()))
         order = ""
         # match 子句 → ILIKE 排序
@@ -514,6 +547,8 @@ class PgVectorStore:
         sql = f'SELECT {select_cols} FROM "{table}" {where_sql} {order} LIMIT {int(size)} OFFSET {int(from_)}'
         async with self._engine().connect() as conn:
             rows = [dict(r._mapping) for r in (await conn.execute(text(sql), params)).fetchall()]
+        if include_vector:
+            _decode_vectors(index, rows)
         if return_full_response:
             return {
                 "total": len(rows),
@@ -561,7 +596,7 @@ class PgVectorStore:
         table = _table_ident(index)
         if not await self._table_exists(table):
             return 0
-        where, params = self._translate_filter(query if query and "bool" in query else None)
+        where, params = self._translate_filter(query)
         where_sql = f"WHERE {where}" if where else ""
         async with self._engine().connect() as conn:
             r = await conn.execute(text(f'SELECT count(*) FROM "{table}" {where_sql}'), params)
@@ -625,10 +660,7 @@ class PgVectorStore:
         async with self._engine().connect() as conn:
             result = await conn.execute(statement, {"ids": list(doc_ids)})
             rows = [dict(row._mapping) for row in result.fetchall()]
-        for row in rows:
-            for col in vector_cols:
-                if row.get(col) is not None:
-                    row[col] = json.loads(row[col])
+        _decode_vectors(index, rows, vector_cols)
         return rows
 
     async def delete_partition(self, index: str, data_source_id: str) -> int:

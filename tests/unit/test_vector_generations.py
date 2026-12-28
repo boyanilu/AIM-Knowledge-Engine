@@ -1,15 +1,17 @@
 """Generation operations must never target an active or unrelated database."""
 
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import exc as sa
 
 from aimlab.sag import EngineConfig
 from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EmbeddingConfig,
+    LanceDBVectorConfig,
     LLMConfig,
     OceanBaseConnectionConfig,
     OceanBaseVectorConfig,
@@ -18,7 +20,12 @@ from aimlab.sag.config import (
     RelationalConfig,
 )
 from aimlab.sag.core.storage import generations
-from aimlab.sag.exceptions import StorageError, StorageModeMismatchError, ValidationError
+from aimlab.sag.exceptions import (
+    DatabaseError,
+    StorageError,
+    StorageModeMismatchError,
+    ValidationError,
+)
 from aimlab.sag.storage import (
     discard_vector_generation,
     prepare_vector_generation,
@@ -34,9 +41,10 @@ _OBJECTS = (
 )
 
 
-def _config(vector=None):
+def _config(vector=None, *, data_dir="./.zleap"):
     return EngineConfig(
         storage_mode="normal",
+        data_dir=data_dir,
         vector=vector,
         llm=LLMConfig(api_key="offline", model="offline"),
         embedding=EmbeddingConfig(model="offline"),
@@ -111,6 +119,31 @@ async def test_database_creation_and_retirement_are_bounded(monkeypatch, provide
     ]
 
 
+@pytest.mark.parametrize(
+    ("failure", "retryable"),
+    [
+        (sa.TimeoutError("private details"), True),
+        (sa.OperationalError(None, None, Exception(1213, "private details")), True),
+        (ConnectionResetError("private details"), True),
+        (sa.ProgrammingError(None, None, Exception("private details")), False),
+    ],
+)
+async def test_sql_failure_classification_preserves_redaction(monkeypatch, failure, retryable):
+    runtime = MagicMock(close=AsyncMock())
+    connection = AsyncMock()
+    connection.execution_options.return_value = connection
+    runtime.engine.return_value.connect.return_value.__aenter__.return_value = connection
+    connection.exec_driver_sql.side_effect = failure
+    monkeypatch.setattr(generations, "SqlRuntime", Mock(return_value=runtime))
+    base = _sql("oceanbase", "main")
+    with pytest.raises(DatabaseError) as error:
+        await discard_vector_generation(base, uuid4().hex, active_generation=None)
+    assert error.value.retryable is retryable
+    assert "private details" not in str(error.value.to_dict())
+    assert error.value.__cause__ is None
+    runtime.close.assert_awaited_once()
+
+
 async def test_es_retires_exact_physical_indexes_and_releases_the_client(monkeypatch):
     base = _config(ElasticsearchVectorConfig())
     generation = uuid4().hex
@@ -162,3 +195,29 @@ async def test_activation_uses_uuid_identity_and_preserves_local_ownership(monke
         == f"aim_vectors_{generation}"
     )
     assert await discard_vector_generation(base, None, active_generation=generation) == "lancedb"
+
+
+async def test_local_cleanup_requires_the_original_managed_directory(tmp_path):
+    generation = uuid4().hex
+    for path in (tmp_path / "custom", tmp_path / "other" / "lancedb"):
+        base = _config(LanceDBVectorConfig(path=str(path)), data_dir=str(tmp_path))
+        with pytest.raises(ValidationError):
+            await discard_vector_generation(base, None, active_generation=generation)
+    named = tmp_path / "vector-generations" / vector_generation_name(generation)
+    base = _config(LanceDBVectorConfig(path=str(named)), data_dir=str(tmp_path))
+    with pytest.raises(ValidationError):
+        await discard_vector_generation(base, generation, active_generation=None)
+
+
+async def test_local_rebuild_requires_disjoint_directories(tmp_path):
+    def local(path):
+        return _config(LanceDBVectorConfig(path=str(path)))
+
+    original = tmp_path / "vectors"
+    sibling = tmp_path / "other"
+    original.mkdir()
+    sibling.mkdir()
+    await prepare_vector_generation(local(original), local(sibling))
+    for path in (sibling / ".." / "vectors", original / "next", tmp_path):
+        with pytest.raises(ValidationError):
+            await prepare_vector_generation(local(original), local(path))

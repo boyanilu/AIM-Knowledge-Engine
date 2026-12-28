@@ -147,6 +147,29 @@ def _arrow_batch(rows: list[Row], schema: pa.Schema) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
+def _remove_duplicates(table: Any, scope: ImageScope, assets: dict[AssetKey, str]) -> None:
+    # A replay updates *all* copies left by older concurrent writers. Only after
+    # that commit are they interchangeable. Never select between old vectors.
+    predicate = f"{_where(scope)} AND {_assets(assets)}"
+    rows = (
+        table.search()
+        .where(predicate)
+        .select(["assets_dir", "image_path", "image_url"])
+        .with_row_id(True)
+    )
+    seen: set[AssetKey] = set()
+    duplicates = []
+    for row in rows.to_list():
+        key = row["assets_dir"], row["image_path"]
+        if assets[key] != row["image_url"]:
+            continue
+        if key in seen:
+            duplicates.append(str(row["_rowid"]))
+        seen.add(key)
+    if duplicates:
+        table.delete(f"{predicate} AND _rowid IN ({', '.join(duplicates)})")
+
+
 class LanceImageStore:
     """A synchronous adapter for one physical LanceDB directory."""
 
@@ -174,26 +197,24 @@ class LanceImageStore:
             return None
         return image_table_dimensions(table.schema)
 
-    def writable_table(self, schema: pa.Schema) -> Any:
-        dimensions = schema.field("vector").type.list_size
-        table = self.open_table()
-        if table is not None:
-            _check_width(table, dimensions)
-            if _FINGERPRINT in table.schema.names:
-                return table
-
-        # Concurrent create_table(exist_ok=True) calls can commit two Overwrite
-        # transactions. Serialize schema changes only, then recheck under the lock.
+    def _write_lock(self) -> FileLock:
         self.path.mkdir(parents=True, exist_ok=True)
-        with FileLock(self.path / f".{IMAGE_TABLE_NAME}.lock", timeout=30):
-            db = self.connect()
-            if not _table_exists(db):
-                return db.create_table(IMAGE_TABLE_NAME, schema=schema)
-            table = db.open_table(IMAGE_TABLE_NAME)
-            _check_width(table, dimensions)
-            if _FINGERPRINT not in table.schema.names:
-                table.add_columns(schema.field(_FINGERPRINT))
-            return table
+        return FileLock(self.path / f".{IMAGE_TABLE_NAME}.lock", timeout=30)
+
+    def writable_table(self, schema: pa.Schema) -> Any:
+        with self._write_lock():
+            return self._open_or_create(schema)
+
+    def _open_or_create(self, schema: pa.Schema) -> Any:
+        """Open the latest table under the write lock, upgrading legacy columns if needed."""
+        db = self.connect()
+        if not _table_exists(db):
+            return db.create_table(IMAGE_TABLE_NAME, schema=schema)
+        table = db.open_table(IMAGE_TABLE_NAME)
+        _check_width(table, schema.field("vector").type.list_size)
+        if _FINGERPRINT not in table.schema.names:
+            table.add_columns(schema.field(_FINGERPRINT))
+        return table
 
     def rows(
         self,
@@ -256,22 +277,34 @@ class LanceImageStore:
         if keep_urls:
             predicate += f" AND NOT ({_in('image_url', keep_urls)})"
         if not rows:
-            if replace and (table := self.open_table()) is not None:
-                _check_width(table, dimensions)
-                table.delete(predicate)
+            if replace and self.path.is_dir():
+                with self._write_lock():
+                    if (table := self.open_table()) is not None:
+                        _check_width(table, dimensions)
+                        table.delete(predicate)
             return
+        assets = {(row["assets_dir"], row["image_path"]): row["image_url"] for row in rows}
+        if len(assets) != len(rows):
+            raise ImageIndexInputError("图片索引记录重复")
         schema = image_table_schema(dimensions)
         data = _arrow_batch(rows, schema)
         # Converting to float32 can overflow or underflow a previously valid vector.
         if not all(valid_image_vector(vector.as_py(), dimensions) for vector in data["vector"]):
             raise ImageIndexInputError("图片向量无效")
-        table = self.writable_table(schema)
-        merge = (
-            table.merge_insert(_MERGE_KEYS).when_matched_update_all().when_not_matched_insert_all()
-        )
-        if replace:
-            merge = merge.when_not_matched_by_source_delete(predicate)
-        merge.execute(data)
+        # Two merges can both insert a missing asset when they start at the same
+        # Lance version. Hold the schema lock from opening the table through commit.
+        with self._write_lock():
+            table = self._open_or_create(schema)
+            merge = (
+                table.merge_insert(_MERGE_KEYS)
+                .when_matched_update_all()
+                .when_not_matched_insert_all()
+            )
+            if replace:
+                merge = merge.when_not_matched_by_source_delete(predicate)
+            result = merge.execute(data)
+            if result.num_inserted_rows + result.num_updated_rows > len(rows):
+                _remove_duplicates(table, scope, assets)
 
     def delete(
         self,
@@ -282,12 +315,11 @@ class LanceImageStore:
     ) -> None:
         if scope == ImageScope():
             raise ImageIndexInputError("An image deletion requires an explicit scope")
-        table = self.open_table()
-        if table is None:
+        if not self.path.is_dir():
             return
         extra = ""
         if obsolete is not None:
-            if not obsolete or _FINGERPRINT not in table.schema.names:
+            if not obsolete:
                 return
             matches = " OR ".join(
                 f"(assets_dir = {_literal(directory)} AND image_path = {_literal(path)} "
@@ -297,11 +329,15 @@ class LanceImageStore:
             extra += f" AND ({matches})"
         if keep:
             extra += f" AND (assets_dir IS NULL OR image_path IS NULL OR NOT {_assets(keep)})"
-        if scope.document_ids is None:
-            table.delete(_where(scope) + extra)
-            return
-        # Limit each Lance predicate without reopening the same table for every batch.
-        ids = scope.document_ids
-        for start in range(0, len(ids), IMAGE_DELETE_BATCH_SIZE):
-            batch = replace(scope, document_ids=ids[start : start + IMAGE_DELETE_BATCH_SIZE])
-            table.delete(_where(batch) + extra)
+        with self._write_lock():
+            table = self.open_table()
+            if table is None or (obsolete is not None and _FINGERPRINT not in table.schema.names):
+                return
+            if scope.document_ids is None:
+                table.delete(_where(scope) + extra)
+                return
+            # Limit each Lance predicate without reopening the same table for every batch.
+            ids = scope.document_ids
+            for start in range(0, len(ids), IMAGE_DELETE_BATCH_SIZE):
+                batch = replace(scope, document_ids=ids[start : start + IMAGE_DELETE_BATCH_SIZE])
+                table.delete(_where(batch) + extra)

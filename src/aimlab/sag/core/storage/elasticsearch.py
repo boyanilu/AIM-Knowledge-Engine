@@ -7,17 +7,46 @@ Elasticsearch 存储客户端
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from fnmatch import fnmatchcase
+from typing import Any, cast
 
 from elasticsearch import AsyncElasticsearch
 from elasticsearch.exceptions import NotFoundError
 
 from aimlab.sag._safe_error import safe_error_summary, safe_error_type
 from aimlab.sag.config import ES_NAMESPACE_PATTERN
+from aimlab.sag.core.storage.index_schemas import StorageMode
 from aimlab.sag.exceptions import ConfigError, StorageError, StorageModeError
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("storage.elasticsearch")
+
+_SCOPE_IDS = ("data_source_id", "source_id", "generation_id")
+
+
+def _check_scope_ids(document: dict[str, Any]) -> None:
+    # ES accepts arrays for keyword columns. A row with multiple owners or
+    # generations can satisfy different parts of a filter with different IDs.
+    for key in _SCOPE_IDS:
+        if isinstance(document.get(key), (list, tuple)):
+            raise StorageError(f"Expected a scalar Elasticsearch {key}")
+
+
+def _exact_keyword(mapping: dict[str, Any]) -> bool:
+    return (
+        mapping.get("type") == "keyword"
+        and not mapping.get("normalizer")
+        and mapping.get("null_value") is None
+        and mapping.get("index") is not False
+    )
+
+
+def _require_complete(response: Any) -> None:
+    # HTTP 200 can still carry partial hits or an incomplete refresh.
+    if response.get("timed_out") or response.get("_shards", {}).get("failed"):
+        raise StorageError("Incomplete Elasticsearch response")
+    for hit in response.get("hits", {}).get("hits", []):
+        _check_scope_ids(hit.get("_source") or {})
 
 
 @dataclass
@@ -64,7 +93,7 @@ class ElasticsearchClient:
         ):
             raise ConfigError("Invalid Elasticsearch namespace")
         self._namespace = config.namespace
-        self._storage_mode = storage_mode
+        self._storage_mode = cast(StorageMode, storage_mode)
         self._embedding_dimensions = embedding_dimensions
         self.hosts: list[str]
         client_config: dict[str, Any]
@@ -183,7 +212,16 @@ class ElasticsearchClient:
             dimensions = dims.pop()
         expected = self._mapping_properties(index, dimensions)
         diffs: list[str] = []
+        source = mapping.get("_source", {})
+        if source.get("enabled") is False:
+            diffs.append(f"{index}._source: required for vector reads")
+        includes = source.get("includes") or ()
+        excludes = source.get("excludes") or ()
         for field, expected_mapping in expected.items():
+            if (includes and not any(fnmatchcase(field, p) for p in includes)) or any(
+                fnmatchcase(field, p) for p in excludes
+            ):
+                diffs.append(f"{index}._source: missing {field}")
             actual_mapping = actual.get(field)
             if actual_mapping is None:
                 diffs.append(f"{index}.{field}: 缺少 mapping")
@@ -194,7 +232,22 @@ class ElasticsearchClient:
                         f"{index}.{field}.{key}: {actual_mapping.get(key)!r} "
                         f"!= {expected_mapping[key]!r}"
                     )
+            if expected_mapping["type"] == "keyword" and not _exact_keyword(actual_mapping):
+                diffs.append(f"{index}.{field}: expected exact keyword")
+            # Manifest identifiers are VARCHAR(191). An ignored value can
+            # make a generation appear missing or a partition undeletable.
+            if field in _SCOPE_IDS and actual_mapping.get("ignore_above", 191) < 191:
+                diffs.append(f"{index}.{field}: ignore_above truncates manifest IDs")
+            if (
+                expected_mapping["type"] == "dense_vector"
+                and actual_mapping.get("element_type", "float") != "float"
+            ):
+                diffs.append(f"{index}.{field}.element_type: expected float")
             if "analyzer" in expected_mapping:
+                if "keyword" in expected_mapping["fields"] and not _exact_keyword(
+                    actual_mapping.get("fields", {}).get("keyword", {})
+                ):
+                    diffs.append(f"{index}.{field}.keyword: expected exact keyword")
                 if actual_mapping.get("index") is False:
                     diffs.append(f"{index}.{field}.index: expected searchable text")
                 if actual_mapping.get("search_analyzer", "cjk") != "cjk":
@@ -228,38 +281,38 @@ class ElasticsearchClient:
         ``term`` 过滤匹配不到 UUID → 检索恒空。显式映射把它们建为 ``keyword``,向量建为
         ``dense_vector``(维度按首个向量推断),使 kNN + 过滤开箱即用。
         """
+        for document in documents:
+            _check_scope_ids(document)
         if index in self._ensured_indices:
             return
-        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS, MODE_INDEX_NAMES
+        from aimlab.sag.core.storage.index_schemas import (
+            INDEX_SCHEMAS,
+            MODE_INDEX_NAMES,
+            dimensions_for_index,
+            is_vector,
+        )
 
         decl = INDEX_SCHEMAS.get(index)
-        mode = self._storage_mode
-        if decl is not None and index not in MODE_INDEX_NAMES[mode]:
-            raise StorageError(f"storage_mode={mode} 禁止访问向量索引 {index}")
-        if await self.index_exists(index):
-            dims = None
-            for doc in documents:
-                for f in decl.vector_fields if decl else ():
-                    v = doc.get(f)
-                    if isinstance(v, (list, tuple)) and len(v) > 8:
-                        dims = len(v)
-                        break
-                if dims:
-                    break
-            await self.validate_declared_index(index, dims)
-            self._ensured_indices.add(index)
+        if decl is None:
             return
-        dims = self._embedding_dimensions
+        mode = self._storage_mode
+        if index not in MODE_INDEX_NAMES[mode]:
+            raise StorageError(f"storage_mode={mode} 禁止访问向量索引 {index}")
+        dims = dimensions_for_index(mode, index, self._embedding_dimensions)
         if dims is None:
-            for doc in documents:
-                for field in decl.vector_fields if decl else ():
-                    value = doc.get(field)
-                    if isinstance(value, (list, tuple)) and len(value) > 8:
-                        dims = len(value)
-                        break
-                if dims:
-                    break
-        if decl is not None and dims is not None:
+            dims = next(
+                (
+                    len(value)
+                    for doc in documents
+                    for field in decl.vector_fields
+                    if is_vector(value := doc.get(field), declared=True)
+                ),
+                None,
+            )
+        if await self.validate_declared_index(index, dims) is None:
+            if dims is None:
+                # A metadata-only bulk write would auto-create a dynamic mapping.
+                raise StorageError(f"无法确定 {index} 的向量维度")
             await self.create_declared_index(index, dims)
         self._ensured_indices.add(index)
 
@@ -321,7 +374,8 @@ class ElasticsearchClient:
         if not targets:
             return
         try:
-            await self.client.indices.refresh(index=",".join(targets))
+            response = await self.client.indices.refresh(index=",".join(targets))
+            _require_complete(response)
         except Exception as exc:
             logger.error(
                 "刷新 Elasticsearch 查询视图失败",
@@ -360,10 +414,8 @@ class ElasticsearchClient:
         mapping = await self.get_mapping(index)
         field = mapping.get("properties", {}).get("data_source_id", {})
         if (
-            field.get("type") != "keyword"
-            or field.get("normalizer")
+            not _exact_keyword(field)
             or field.get("null_value") == data_source_id
-            or field.get("index") is False
             or field.get("ignore_above", len(data_source_id)) < len(data_source_id)
         ):
             raise StorageSchemaMismatchError("Partition deletion requires an exact data_source_id")
@@ -477,6 +529,7 @@ class ElasticsearchClient:
                 query = {"match_all": {}}
 
             response = await self.client.count(index=self._physical_index(index), query=query)
+            _require_complete(response)
             return response["count"]
         except Exception as e:
             logger.error("统计文档数量失败", extra={"error_type": safe_error_type(e)})
@@ -542,6 +595,7 @@ class ElasticsearchClient:
                 search_params["routing"] = routing
 
             response = await self.client.search(**search_params)
+            _require_complete(response)
 
             if return_full_response:
                 # 返回完整信息
@@ -617,6 +671,7 @@ class ElasticsearchClient:
                 source_excludes=None if include_vector else ["vector", "*_vector"],
                 routing=routing,
             )
+            _require_complete(response)
 
             # Bulk writes store the record ID in ES metadata, outside _source.
             return [

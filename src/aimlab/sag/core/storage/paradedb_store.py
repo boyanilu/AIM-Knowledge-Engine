@@ -17,13 +17,20 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from sqlalchemy import text
 
 from aimlab.sag._safe_error import safe_error_type
 from aimlab.sag.core.storage.lexical import split_lexical
-from aimlab.sag.core.storage.pgvector_store import PgVectorStore, _ident, _table_ident
+from aimlab.sag.core.storage.pgvector_store import (
+    PgVectorStore,
+    _decode_vectors,
+    _ident,
+    _table_ident,
+)
+from aimlab.sag.exceptions import InvalidInputError
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("storage.paradedb")
@@ -202,26 +209,20 @@ class ParadeDBStore(PgVectorStore):
             return {"total": 0, "max_score": 0, "hits": []} if return_full_response else []
 
         needle, requested = lexical
-        where, params = self._translate_filter(query if "bool" in (query or {}) else None)
+        where, params = self._translate_filter(query)
 
         # 只保留已存在的文本列;multi_match 可能引用 schema 外的字段(防御)。
         available = await self._existing_columns(table)
         fields: list[tuple[str, float]] = []
         for raw_field, boost in requested:
+            if not math.isfinite(boost) or boost <= 0:
+                raise InvalidInputError("Expected a finite positive BM25 boost")
             field = _ident(raw_field.removesuffix(".keyword"))
             if field in available:
                 fields.append((field, boost))
         if not fields:
-            return await super().search(
-                index,
-                query,
-                size=size,
-                from_=from_,
-                routing=routing,
-                return_full_response=return_full_response,
-                include_vector=include_vector,
-                **kwargs,
-            )
+            # Falling back to a pure filter would silently discard the search text.
+            return {"total": 0, "max_score": 0, "hits": []} if return_full_response else []
 
         columns = await self._scalar_columns(table, include_vector)
         rows = await self._bm25_rows(
@@ -234,6 +235,8 @@ class ParadeDBStore(PgVectorStore):
             limit=from_ + size,
         )
         rows = rows[from_ : from_ + size]
+        if include_vector:
+            _decode_vectors(index, rows)
 
         if not return_full_response:
             return [{k: v for k, v in row.items() if k != "_score"} for row in rows]
@@ -281,6 +284,8 @@ class ParadeDBStore(PgVectorStore):
                 if rid is None:
                     continue
                 score = float(row.get("_score") or 0.0) * boost
+                if not math.isfinite(score):
+                    raise InvalidInputError("BM25 boost produced a non-finite score")
                 prev = merged.get(rid)
                 if prev is not None and prev[1] >= score:
                     continue

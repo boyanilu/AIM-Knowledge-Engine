@@ -14,6 +14,7 @@ from typing import Any, Literal, cast
 
 from aimlab.sag._safe_error import safe_error_summary
 from aimlab.sag.core.adapters.capabilities import Capability
+from aimlab.sag.core.adapters.es_filters import generation_filter, partition_filter, terms_filter
 from aimlab.sag.core.adapters.models import (
     BulkResult,
     FailedItem,
@@ -25,6 +26,8 @@ from aimlab.sag.core.adapters.models import (
     VectorQuery,
     VectorRecord,
     VectorTableResult,
+    _GenerationPairs,
+    _PartitionGroups,
 )
 from aimlab.sag.exceptions import (
     ConfigError,
@@ -46,11 +49,31 @@ def _backend_filter(expression: Filter | None, *, provider: str) -> dict[str, An
             field = f"{field}.keyword"
         return {"term": {field: expression.value}}
     if op == "in":
+        if provider == "es":
+            return terms_filter(str(expression.field), expression.value)
         return {"terms": {str(expression.field): list(expression.value)}}
     if op == "range":
         return {"range": {str(expression.field): expression.value}}
     if op == "exists":
         return {"exists": {"field": str(expression.field)}}
+    if op == "or" and isinstance(expression.children, _PartitionGroups):
+        if provider == "oceanbase":
+            field = (
+                "partition_generations"
+                if expression.children.with_generations
+                else "partition_sources"
+            )
+            return {field: expression.children.keys()}
+        if provider == "es" and expression.children.with_generations:
+            if compact := partition_filter(expression.children):
+                return compact
+    if op == "or" and isinstance(expression.children, _GenerationPairs):
+        # A per-row disjunction exceeds query depth, parameter and clause limits.
+        # Keep the source and generation paired, including before kNN ranking.
+        if provider in {"lancedb", "pgvector", "paradedb", "oceanbase"}:
+            return {"generation_pairs": expression.children.values()}
+        if provider == "es" and (compact := generation_filter(expression.children.values())):
+            return compact
     children = [
         item for child in expression.children if (item := _backend_filter(child, provider=provider))
     ]
@@ -125,7 +148,7 @@ def _split_document(
 def _relation_rows(response: dict[str, Any]) -> list[dict[str, Any]]:
     """投影 fetch_relation_vectors 的返回:只保留带 event_id/entity_id 的关系文档。"""
     return [
-        hit["source"]
+        {key: hit["source"].get(key) for key in ("event_id", "entity_id", "vector")}
         for hit in response.get("hits", [])
         if hit.get("source") and hit["source"].get("event_id") and hit["source"].get("entity_id")
     ]
@@ -155,25 +178,39 @@ class _VectorStoreOperations:
     def _raw(self) -> Any:
         raise NotImplementedError
 
+    @staticmethod
+    def _validate_record_ids(records: Sequence[VectorRecord]) -> None:
+        # Receipts are keyed by record.id. Do not let the document sent to
+        # storage address a different row when its fields are flattened.
+        for record in records:
+            if not record.id:
+                raise InvalidInputError("Vector records require non-empty IDs")
+            if any(
+                key in record.vectors or record.payload.get(key, record.id) != record.id
+                for key in ("id", "_id")
+            ):
+                raise InvalidInputError("Vector record payload cannot override the ID")
+
+    @staticmethod
+    def _document(record: VectorRecord) -> dict[str, Any]:
+        document = {**record.payload, **record.vectors, "id": record.id}
+        document.pop("_id", None)
+        return document
+
     async def upsert(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
+        self._validate_record_ids(records)
         return await self._bulk_write(collection, records, insert_only=False)
 
     async def insert_many(self, collection: str, records: Sequence[VectorRecord]) -> BulkResult:
-        ids = {record.id for record in records}
-        if len(ids) != len(records) or "" in ids:
-            raise InvalidInputError("Insert requires unique non-empty IDs")
-        if any(
-            key in record.payload or key in record.vectors
-            for record in records
-            for key in ("id", "_id")
-        ):
-            raise InvalidInputError("Insert record payload cannot override the ID")
+        self._validate_record_ids(records)
+        if len({record.id for record in records}) != len(records):
+            raise InvalidInputError("Insert requires unique IDs")
         return await self._bulk_write(collection, records, insert_only=True)
 
     async def _bulk_write(
         self, collection: str, records: Sequence[VectorRecord], *, insert_only: bool
     ) -> BulkResult:
-        documents = [{"id": record.id, **record.payload, **record.vectors} for record in records]
+        documents = [self._document(record) for record in records]
         try:
             detail = await self._raw().bulk_index(
                 collection,
@@ -242,7 +279,7 @@ class _VectorStoreOperations:
         source_kwargs: dict[str, object] = {}
         if self.provider == "es" and not request.include_vectors:
             source_kwargs["source_excludes"] = ["vector", "*_vector"]
-        if self.provider == "oceanbase" and request.include_vectors:
+        if self.provider in {"pgvector", "paradedb", "oceanbase"} and request.include_vectors:
             source_kwargs["include_vector"] = True
         raw_hits: list[dict[str, Any]]
         if request.vector is not None:
@@ -295,6 +332,7 @@ class _VectorStoreOperations:
                     field=request.distinct_field,
                     limit=request.limit,
                     sort=request.sort,
+                    **source_kwargs,
                 )
             else:
                 kwargs: dict[str, Any] = {}
@@ -354,7 +392,17 @@ class _VectorStoreOperations:
             # ES 用 _source 投影 + _doc 文档序扫描;其余后端需要显式带出 vector 列
             {
                 "sort": [{"_doc": "asc"}],
-                "_source": {"includes": ["event_id", "entity_id", "vector"]},
+                "_source": {
+                    # Read the scope IDs to reject ambiguous historical records.
+                    "includes": [
+                        "event_id",
+                        "entity_id",
+                        "vector",
+                        "data_source_id",
+                        "source_id",
+                        "generation_id",
+                    ]
+                },
             }
             if self.provider == "es"
             else {"include_vector": True}
@@ -376,6 +424,7 @@ class _VectorStoreOperations:
         field: str,
         limit: int,
         sort: tuple[tuple[str, str], ...] = (),
+        **source_kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Page non-ES stores until ``limit`` distinct values have been collected."""
         page_size = max(100, min(limit, 1000))
@@ -390,6 +439,7 @@ class _VectorStoreOperations:
                 from_=offset,
                 return_full_response=True,
                 sort=sort,
+                **source_kwargs,
             )
             page = self._response_hits(response)
             if not page:
@@ -813,7 +863,7 @@ class ESVectorStore(_VectorStoreOperations):
 
         error_by_id: dict[str, str] = {}
         for route, batch in batches.items():
-            documents = [{"id": record.id, **record.payload, **record.vectors} for record in batch]
+            documents = [self._document(record) for record in batch]
             try:
                 detail = await self._raw().bulk_index(
                     collection,

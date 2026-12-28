@@ -41,12 +41,18 @@ def any_id(column: Any, values: Collection[str] | BindParameter[Any]) -> Any:
     return and_(column.in_(values), _key(column).in_(values))
 
 
+def check_limit(limit: int) -> None:
+    # SQLite interprets a negative LIMIT as an unbounded query.
+    if not isinstance(limit, int) or limit < 0:
+        raise InvalidInputError("Read limit must be a nonnegative integer")
+
+
 def visible_generation(
     model: Any,
     *,
     data_source_id: str | None = None,
 ) -> Any:
-    """Match the ready generation, or a generation-less row of a never-managed input."""
+    """Match published rows, including unversioned carriers from early releases."""
     if model is Article:
         # The article carrier can be staged before its new chunks become visible.
         source_id = Article.id
@@ -61,18 +67,20 @@ def visible_generation(
     ready = manifests.where(same_id(SAGSourceManifest.status, "ready"))
     managed: ColumnElement[bool]
     active: ColumnElement[bool]
-    if data_source_id is None:
+    unversioned = generation_id.is_(None)
+    if data_source_id is None or model is Article:
         # Point reads and cross-source joins look up just the matching manifest by primary key.
         same_input = same_id(SAGSourceManifest.source_id, source_id)
         managed = manifests.where(same_input).correlate(model).exists()
-        active = (
-            ready.where(
-                same_input,
-                same_id(SAGSourceManifest.active_generation_id, generation_id),
+        current = same_id(SAGSourceManifest.active_generation_id, generation_id)
+        if model is Article:
+            # PublishedPartition accepts early articles without a generation
+            # marker. Only a ready manifest with a publication may expose one.
+            unversioned = or_(unversioned, same_id(generation_id, ""))
+            current = and_(
+                SAGSourceManifest.active_generation_id.is_not(None), or_(unversioned, current)
             )
-            .correlate(model)
-            .exists()
-        )
+        active = ready.where(same_input, current).correlate(model).exists()
     else:
         # For aggregates, let SQLite build the set of visible pairs once per query.
         managed = _key(source_id).in_(manifests)
@@ -88,7 +96,7 @@ def visible_generation(
         .correlate(model)
         .exists()
     )
-    visible = and_(~inactive_source, or_(active, and_(generation_id.is_(None), ~managed)))
+    visible = and_(~inactive_source, or_(active, and_(unversioned, ~managed)))
     return (
         visible
         if data_source_id is None

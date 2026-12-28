@@ -14,7 +14,7 @@ from aimlab.sag.core.adapters.models import Filter, VectorQuery
 from aimlab.sag.core.ai.base import BaseLLMClient, LLMRetryClient
 from aimlab.sag.core.ai.embedding import EmbeddingClient
 from aimlab.sag.db import Entity, EventEntity, SourceEvent
-from aimlab.sag.exceptions import AIAuthError, AITransientError, StorageError
+from aimlab.sag.exceptions import AIAuthError, AITransientError, ResourceBusyError, StorageError
 from aimlab.sag.operations import OperationContext, ProcessSourceRequest
 from aimlab.sag.pipeline import (
     ExtractionExecutionOptions,
@@ -262,6 +262,69 @@ async def test_event_embedding_retry_uses_all_final_errors(tmp_path, monkeypatch
         result = await engine.process_source(request)
         assert result.status == ("succeeded" if failure == "transient" else "failed")
         assert len(models) == calls
+
+
+@pytest.mark.parametrize(
+    ("repository", "failure"),
+    [
+        ("entities", "transient"),
+        ("entities", "legacy"),
+        ("event_entities", "partial"),
+        ("event_entities", "mixed"),
+        ("event_entities", "provider_busy"),
+        ("event_entities", "provider_rejected"),
+    ],
+)
+async def test_entity_embedding_retry_uses_final_failures(
+    tmp_path, monkeypatch, models, committed_receipt, repository, failure
+):
+    data_source_id = str(uuid4())
+    request = _request(data_source_id, isolated=failure != "legacy", embedding_batch_size=1)
+    async with DataEngine(_config(tmp_path), data_source_id=data_source_id) as engine:
+        embedding = engine.resources.embedding
+        batch, single = embedding.batch_generate, embedding.generate
+        batches, fallbacks = [], []
+
+        async def batch_failure(texts):
+            target = "Acme" if repository == "entities" else "owner"
+            if target not in texts[0]:
+                return await batch(texts)
+            batches.append(texts)
+            if failure == "provider_rejected" and len(batches) == 1:
+                raise AIAuthError("unauthorized")
+            if failure.startswith("provider_"):
+                raise AITransientError("provider busy")
+            raise ResourceBusyError("batch unavailable")
+
+        async def fallback(text):
+            fallbacks.append(text)
+            if len(fallbacks) == 1:
+                if failure == "mixed":
+                    raise StorageError("invalid input", retryable=False)
+                if failure == "partial":
+                    return await single(text)
+            raise ResourceBusyError("item unavailable")
+
+        monkeypatch.setattr(embedding, "batch_generate", batch_failure)
+        monkeypatch.setattr(embedding, "generate", fallback)
+        first = await engine.process_source(request)
+        assert batches
+        assert len(fallbacks) == (0 if failure.startswith("provider_") else len(batches))
+        assert first.status == "failed" and first.checkpoint == "extract_prepared"
+        retryable = failure in {"transient", "partial", "provider_busy"}
+        assert first.retryable is retryable
+        saved = await committed_receipt(engine, first)
+        calls = len(models)
+        relations = await _relations(engine, request)
+
+    async with DataEngine(_config(tmp_path), data_source_id=data_source_id) as engine:
+        replay = await engine.process_source(request)
+        assert len(models) == calls
+        if retryable:
+            assert replay.status == "succeeded" and replay.attempts == 2
+            assert await _relations(engine, request) == relations
+        else:
+            assert replay == saved
 
 
 @pytest.mark.parametrize("failure", ["permanent", "mixed", "mixed_batches", "unknown", "legacy"])
