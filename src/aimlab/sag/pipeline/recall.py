@@ -30,7 +30,7 @@ class VectorRecallResult:
     @property
     def result_count(self) -> int:
         return len(
-            {(hit.payload["data_source_id"], hit.id) for hit in (*self.content, *self.title)}
+            {(hit.payload.get("data_source_id"), hit.id) for hit in (*self.content, *self.title)}
         )
 
 
@@ -64,8 +64,8 @@ async def _recall_vectors(
     top_k: int,
     dimensions: int | None,
 ) -> VectorRecallResult:
+    from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
     from aimlab.sag.core.storage.repositories.search_scope import active_generation_vector_filter
-    from aimlab.sag.multimodal.types import valid_image_vector
 
     for key in visibility.inactive_data_source_ids:
         sources.pop(key, None)
@@ -92,7 +92,7 @@ async def _recall_vectors(
         vector = await resources.embedding.generate(query)
     else:
         vector = query
-    if not valid_image_vector(vector, dimensions):
+    if not valid_cosine_vector(vector, dimensions):
         raise InvalidInputError("Expected a finite, non-zero vector of the configured width")
     embedded = perf_counter()
 

@@ -1,56 +1,59 @@
 # Contributing to AIM Knowledge Engine
 
-## Choose the target branch
+## Environment
 
-| Change | Start from | Open a pull request to |
-| --- | --- | --- |
-| Feature, fix, documentation or CI | Latest `dev` | `dev` |
-| Release (maintainers only) | This repository's `dev` | `main` |
-
-Use a short-lived branch for each change. Do not push directly to `dev` or `main`.
-Check your remotes before pushing. For a clone of this repository with write access, run
+Use Python 3.11 or 3.12 and uv. Run these commands from a fresh engine worktree.
 
 ```sh
-git fetch origin
-git switch --no-track -c feat/short-description origin/dev
+uv venv --python 3.12
+uv pip install -e ".[dev]"
+uv pip check
 ```
 
-For a fork, keep your fork as `origin`. Add the original repository once as `upstream` and branch from its latest `dev`.
+## Checks
 
-```sh
-git remote add upstream https://github.com/boyanilu/AIM-Knowledge-Engine.git
-git fetch upstream
-git switch --no-track -c feat/short-description upstream/dev
-```
+Run the checks that cover your change. Add a regression test for each behavior change.
 
-## Verify the change
+| Area | Checks |
+| --- | --- |
+| Documentation | Verify links, examples and commands. Run `git diff --check`. |
+| Python | Run `uv run --no-sync ruff check src tests scripts`, `uv run --no-sync ruff format --check src tests scripts` and `uv run --no-sync mypy`. |
+| Engine behavior | Run the affected tests or `uv run --no-sync python -X utf8 -m pytest -q tests/unit` for the unit suite. |
+| Packaging, storage or retrieval | Follow the [AIM compatibility checks](docs/aim-compatibility.md). [CI](.github/workflows/ci.yml) tests the installed wheel on Linux and Windows. |
 
-Follow the [development setup](README.md#从本仓库安装) with Python 3.11 or 3.12 and uv.
-Run the checks that cover your changes. For documentation, check the links and commands and run `git diff --check`.
+Use disposable storage. Integration tests can read `.env`. For offline runs set
+`PYTHON_DOTENV_DISABLED=1` and clear inherited model and external service settings.
 
-```sh
-uv run --no-sync ruff check src tests scripts
-uv run --no-sync ruff format --check src tests scripts
-uv run --no-sync mypy
-uv run --no-sync python -X utf8 -m pytest -q tests/unit
-```
+## Pull requests
 
-Add regression tests for behavior changes. For storage, retrieval or packaging changes, follow the [AIM compatibility checks](docs/aim-compatibility.md). Use temporary data and isolated services. Keep credentials, local configuration, downstream source and knowledge base data out of commits and logs.
+- Branch from the latest `dev` of [AIM Knowledge Engine](https://github.com/boyanilu/AIM-Knowledge-Engine) and target `dev`. Verify the remote and diff before pushing. Contributors using a fork push to their fork.
+- Use an English title and [summary](.github/pull_request_template.md). Include compatibility impact, test results and any skipped checks. Keep local configuration, credentials, data and downstream code out of commits.
+- Rerun affected checks after resolving conflicts. Wait for passing CI and maintainer approval. If CI job names or the matrix change, check the [required checks](https://github.com/boyanilu/AIM-Knowledge-Engine/rules).
+- Only maintainers open release PRs from this repository's `dev` to `main`. Review the full diff, document migration and rollback, and use a merge commit. Never push directly to either branch.
 
-## Open and review the pull request
+## Release to PyPI
 
-After committing, push to your own remote and explicitly select `dev` as the base.
-For a fork, replace the value of `--head` with `YOUR_GITHUB_USERNAME:feat/short-description`.
+The [Python distribution workflow](.github/workflows/publish.yml) builds a wheel
+from the source distribution, checks both files with Twine and exercises a clean
+wheel installation. Pull requests and **Run workflow** only produce a GitHub
+artifact named `distributions`. Merging to `main` or pushing a tag does not upload
+anything to PyPI.
 
-```sh
-git push -u origin feat/short-description
-gh pr create --repo boyanilu/AIM-Knowledge-Engine --base dev --head feat/short-description
-```
+Before the first release, configure a [pending trusted publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+for `aimlab-sag` on PyPI. Use owner `boyanilu`, repository `AIM-Knowledge-Engine`,
+workflow filename `publish.yml` and environment `pypi`. Keep the GitHub environment
+restricted to version tags (`v*.*.*`) and require maintainer approval. The publish
+job uses OIDC and needs no stored PyPI token.
 
-Use an English title and summary. Explain the purpose, compatibility impact, related issues and test results in the [PR template](.github/pull_request_template.md). Rerun affected checks after resolving conflicts.
-
-[CI](.github/workflows/ci.yml) checks the PR target and source before testing the installed wheel on Ubuntu and Windows with Python 3.11 and 3.12. A fork's `dev` branch cannot be used for a release. Pushes to `dev` and `main` also run the test matrix.
-
-Wait for green CI and a maintainer's approval before merging. This is a team convention on `dev`. The [rules for main](https://github.com/boyanilu/AIM-Knowledge-Engine/rules) require an up-to-date PR with passing checks, block force pushes and deletion, and allow no bypass. GitHub does not require a separate approving reviewer.
-
-For a release, review the complete `dev` to `main` diff and describe any downstream migration and rollback steps. If `dev` is behind `main`, bring the missing commits into `dev` through a PR first. Use a merge commit for the release to preserve the shared history.
+1. Update [the version](src/aimlab/sag/__about__.py) and [changelog](CHANGELOG.md)
+   on a branch off `dev`. Follow the PR process above.
+2. After the release PR merges and CI passes, run the workflow manually on
+   `main`. Inspect the two distributions and SHA-256 values in the build log.
+3. When ready to publish, create a stable GitHub Release tagged `vX.Y.Z` at
+   the reviewed merge commit. The tag must match the package version and point
+   to a commit on the first-parent history of `main`.
+4. Check the release run's commit and artifacts before approving the `pypi`
+   deployment. The publish job uploads those files without rebuilding them.
+   Verify the version and file hashes on PyPI and install the release in a
+   clean environment. Updating AIM's [dependency pins](docs/aim-compatibility.md)
+   is a separate change.

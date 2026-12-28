@@ -133,3 +133,33 @@ def test_publication_filter_precision_and_replay(reopen):
     finally:
         index.delete_documents([doc])
     assert not list(reopen().rows(ImageScope(document_ids=(doc,))))
+
+
+def test_upload_recovery_ranks_matching_assets_with_a_shared_display_id(reopen):
+    doc = uuid4().hex
+    sources = ["near-" + doc, "upload-" + doc]
+    scope = ImageScope(publications_by_source=dict.fromkeys(sources, ("live",)))
+    index = reopen()
+    try:
+        for source, vector in zip(sources, ([1, 0, 0, 0], [0, 1, 0, 0]), strict=True):
+            row = {
+                "id": f"{doc}:figure.png",
+                "source_id": source,
+                "document_id": doc,
+                "assets_dir": "book.assets",
+                "image_path": "figure.png",
+                "image_url": f"/{source}/figure.png?publication=live",
+                "input_fingerprint": source,
+                "vector": vector,
+            }
+            index.merge((source, doc, "live"), 4, [row])
+        [hit] = index.search(
+            [1, 0, 0, 0],
+            scope=scope,
+            top_k=1,
+            fingerprint_match=lambda row: row["input_fingerprint"] == sources[1],
+        )
+        assert hit["source_id"] == sources[1]
+        assert hit["recall_origin"] == "fingerprint"
+    finally:
+        index.delete_documents([doc])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy import text
@@ -26,6 +27,7 @@ from aimlab.sag.exceptions import (
     ValidationError,
 )
 from aimlab.sag.multimodal.types import IMAGE_TABLE_NAME
+from aimlab.sag.utils.retry import is_retryable_db_error
 
 from .index_schemas import INDEX_SCHEMAS, MODE_INDEX_NAMES
 from .runtime import SqlRuntime
@@ -76,9 +78,13 @@ async def _connection(vector: _SQLVector) -> AsyncIterator[AsyncConnection]:
             await runtime.close()
     except SagError:
         raise
-    except Exception:
+    except Exception as exc:
+        # Let the host retry transient failures without exposing driver diagnostics.
         raise DatabaseError(
-            "Vector generation SQL operation failed", provider=vector.provider
+            "Vector generation SQL operation failed",
+            provider=vector.provider,
+            retryable=isinstance(exc, (ConnectionError, TimeoutError, BlockingIOError))
+            or is_retryable_db_error(exc),
         ) from None
 
 
@@ -95,7 +101,9 @@ async def prepare_vector_generation(base: EngineConfig, target: EngineConfig) ->
     if type(vector) is not type(candidate):
         raise ValidationError("Cannot change vector backend during a rebuild")
     if isinstance(vector, LanceDBVectorConfig) and isinstance(candidate, LanceDBVectorConfig):
-        if vector.path == candidate.path:
+        original = Path(vector.path).resolve()
+        destination = Path(candidate.path).resolve()
+        if original.is_relative_to(destination) or destination.is_relative_to(original):
             raise ValidationError("A generation requires a separate vector directory")
         return
     if isinstance(vector, ElasticsearchVectorConfig) and isinstance(
@@ -131,7 +139,9 @@ async def discard_vector_generation(
 
     None designates the original destination. Never drop its database, only
     declared vector objects. Return the validated directory name for local
-    cleanup by the host, or None after a server operation.
+    cleanup by the host, or None after a server operation. Local cleanup
+    requires the original data_dir/lancedb configuration. Hosts with custom
+    paths must manage their own directory layout.
     """
     name = vector_generation_name(generation) if generation is not None else None
     active = vector_generation_name(active_generation) if active_generation is not None else None
@@ -140,6 +150,8 @@ async def discard_vector_generation(
     objects = _objects(base)
     vector = base.vector
     if isinstance(vector, LanceDBVectorConfig):
+        if Path(vector.path) != Path(base.data_dir) / "lancedb":
+            raise ValidationError("Expected the original data_dir/lancedb destination")
         return name or "lancedb"
     if isinstance(vector, ElasticsearchVectorConfig):
         if vector.namespace is not None:

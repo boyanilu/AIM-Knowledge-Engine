@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, TypeAlias, TypeGuard
@@ -23,6 +25,30 @@ def is_vector(value: object, *, declared: bool = False) -> TypeGuard[VectorValue
         and len(value) > (0 if declared else 8)
         and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value)
     )
+
+
+def cosine_vector(vector: object, dimensions: int | None) -> array[float] | None:
+    """Validate at storage precision. A finite float64 can overflow or round to zero."""
+    if not isinstance(vector, (list, tuple)) or (
+        dimensions is not None and len(vector) != dimensions
+    ):
+        return None
+    if any(isinstance(value, bool) for value in vector):
+        return None
+    try:
+        values = array("f", vector)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # Cosine backends multiply in float32. Even representable components
+    # can all square to zero or produce an infinite squared norm.
+    squares = array("f", (value * value for value in values))
+    norm_squared = array("f", [sum(squares)])[0]
+    return values if norm_squared > 0 and math.isfinite(norm_squared) else None
+
+
+def valid_cosine_vector(vector: object, dimensions: int | None) -> bool:
+    """Return whether the supplied embedding can be stored for cosine search."""
+    return cosine_vector(vector, dimensions) is not None
 
 
 @dataclass(frozen=True)

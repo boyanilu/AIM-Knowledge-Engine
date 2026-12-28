@@ -70,10 +70,13 @@ KeyMap = dict[str, dict[str, str]]
 
 
 def _binding(kind: str, row: Record) -> None:
+    source_id = row.get("source_id")
     if kind in ("chunks", "events") and (
         row.get("source_type") != "ARTICLE"
         or row.get("conversation_id")
-        or row.get("article_id") not in (None, row["source_id"])
+        or not isinstance(source_id, str)
+        or not source_id.strip()
+        or row.get("article_id") not in (None, source_id)
     ):
         raise ValidationError("Unexpected partition input binding")
 
@@ -457,23 +460,30 @@ class PartitionConflict(ValidationError):
 
 
 async def _datetime_units(session: AsyncSession) -> dict[str, dict[str, int]]:
-    """Read the actual DATETIME resolution in microseconds once per MySQL import."""
+    """Compare timezone-naive columns at their stored resolution in microseconds."""
+    units = {
+        kind: {
+            column.name: 1
+            for column in model.__table__.c
+            if isinstance(column.type, DateTime) and not column.type.timezone
+        }
+        for kind, model in _MODELS.items()
+    }
     if session.get_bind().dialect.name not in {"mysql", "mariadb"}:
-        return {}
+        return units
     kinds = {model.__table__.name: kind for kind, model in _MODELS.items()}
     query = text(
         "SELECT table_name, column_name, datetime_precision FROM information_schema.columns "
         "WHERE table_schema = DATABASE() AND table_name IN :tables AND data_type = 'datetime'"
     ).bindparams(bindparam("tables", expanding=True))
-    units: dict[str, dict[str, int]] = {}
     for table, column, digits in await session.execute(query, {"tables": tuple(kinds)}):
-        units.setdefault(kinds[table], {})[column] = 10 ** (6 - int(digits))
+        units[kinds[table]][column] = 10 ** (6 - int(digits))
     return units
 
 
 def _stored_time(value: datetime, unit: int) -> datetime:
-    # MySQL DATETIME stores wall time. Truncate before binding so changing
-    # TIME_TRUNCATE_FRACTIONAL between checkpoints cannot change the outcome.
+    # Preserve wall time as in existing archives. Truncate before binding so
+    # MySQL's TIME_TRUNCATE_FRACTIONAL cannot change the outcome on replay.
     return value.replace(tzinfo=None, microsecond=value.microsecond // unit * unit)
 
 
@@ -503,6 +513,7 @@ class PartitionWriter:
         self.partition = partition
         self._pending: dict[str, list[Record]] = {}
         self._remaining = dict.fromkeys(PARTITION_KINDS, 0)
+        self._replayed: dict[str, set[str]] = {}
         self._time_units: dict[str, dict[str, int]] = {}
         self._reserved = False
 
@@ -541,6 +552,8 @@ class PartitionWriter:
         else:
             if source.id != self.partition:
                 raise PartitionConflict("Ambiguous partition ID")
+            # Count tombstones too. A deletion after a checkpoint must conflict
+            # even when a replay omits that event from the supplied records.
             for kind, model in _MODELS.items():
                 query = _partition_rows(kind, self.partition).with_only_columns(
                     func.count(model.id)
@@ -565,6 +578,8 @@ class PartitionWriter:
                 raise ValidationError("Cross-partition write")
         if "generation_id" in table.c and fields.setdefault("generation_id", None) is not None:
             raise ValidationError("Cannot insert a managed generation")
+        if kind == "events" and fields.get("status") == "DELETED":
+            raise ValidationError("Cannot import a deleted event")
         _binding(kind, fields)
         rows = self._pending.setdefault(kind, [])
         if rows and fields.keys() != rows[0].keys():
@@ -574,8 +589,12 @@ class PartitionWriter:
         if len(rows) == _BATCH:
             await self.flush()
 
-    async def _check_prefix(self, kind: str, batch: list[Record]) -> None:
+    async def _consume_prefix(self, kind: str, batch: list[Record]) -> None:
         expected = {row["id"]: row for row in batch}
+        # Counting the same saved row twice could conceal an unrelated row.
+        seen = self._replayed.setdefault(kind, set())
+        if len(expected) != len(batch) or not seen.isdisjoint(expected):
+            raise PartitionConflict(f"Partition {kind} prefix contains duplicate keys")
         query = _partition_rows(kind, self.partition).where(_MODELS[kind].id.in_(tuple(expected)))
         if kind == "events":
             query = query.where(SourceEvent.not_deleted())
@@ -590,6 +609,11 @@ class PartitionWriter:
             for row in stored
         ):
             raise PartitionConflict(f"Partition {kind} prefix does not match the saved import plan")
+        self._remaining[kind] -= len(batch)
+        if self._remaining[kind]:
+            seen.update(expected)
+        else:
+            del self._replayed[kind]
 
     async def _validate_links(self, kind: str, rows: list[Record]) -> None:
         for field, target in _TARGETS.items():
@@ -607,7 +631,8 @@ class PartitionWriter:
                     ).all()
                 )
                 if any(
-                    row.get(field) and chunks.get(row[field]) != row["source_id"] for row in rows
+                    row.get(field) is not None and chunks.get(row[field]) != row["source_id"]
+                    for row in rows
                 ):
                     raise ValidationError("Partition has a dangling chunk reference")
             elif set(await self.session.scalars(query.with_only_columns(model.id))) != ids:
@@ -617,8 +642,7 @@ class PartitionWriter:
         for kind, rows in self._pending.items():
             size = min(self._remaining[kind], len(rows))
             if size:
-                await self._check_prefix(kind, rows[:size])
-                self._remaining[kind] -= size
+                await self._consume_prefix(kind, rows[:size])
             if size != len(rows):
                 pending = rows[size:]
                 await self._validate_links(kind, pending)

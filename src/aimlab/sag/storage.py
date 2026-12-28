@@ -49,6 +49,7 @@ from aimlab.sag.core.storage.generations import (
     prepare_vector_generation,
     vector_generation_name,
 )
+from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
 from aimlab.sag.exceptions import SagError
 
 
@@ -95,5 +96,6 @@ __all__ = [
     "pending_partition_delete",
     "prepare_vector_generation",
     "sqlite_has_content",
+    "valid_cosine_vector",
     "vector_generation_name",
 ]

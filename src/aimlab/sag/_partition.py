@@ -173,6 +173,40 @@ async def pending_partition_delete(
         raise StorageError("Could not recover the pending partition delete") from exc
 
 
+async def _delete_sqlite_dependents(session: AsyncSession, source: str) -> None:
+    """Replace the missing cascades on a host connection with foreign keys disabled."""
+    from sqlalchemy import delete, or_, select
+
+    from aimlab.sag.db import (
+        Article,
+        ArticleSection,
+        ChatConversation,
+        ChatMessage,
+        Entity,
+        EntityType,
+        EventEntity,
+        SourceChunk,
+        SourceEvent,
+    )
+
+    articles = select(Article.id).where(Article.data_source_id == source)
+    conversations = select(ChatConversation.id).where(ChatConversation.data_source_id == source)
+    events = select(SourceEvent.id).where(SourceEvent.data_source_id == source)
+    entities = select(Entity.id).where(Entity.data_source_id == source)
+    for model, match in (
+        (EventEntity, or_(EventEntity.event_id.in_(events), EventEntity.entity_id.in_(entities))),
+        (ArticleSection, ArticleSection.article_id.in_(articles)),
+        (ChatMessage, ChatMessage.conversation_id.in_(conversations)),
+        (SourceChunk, SourceChunk.data_source_id == source),
+        (EntityType, or_(EntityType.data_source_id == source, EntityType.article_id.in_(articles))),
+        (Article, Article.data_source_id == source),
+        (ChatConversation, ChatConversation.data_source_id == source),
+    ):
+        await session.execute(
+            delete(model).where(match).execution_options(synchronize_session=False)
+        )
+
+
 async def delete_unpublished_partition_rows(
     sessions: async_sessionmaker[AsyncSession], data_source_id: str
 ) -> None:
@@ -181,7 +215,7 @@ async def delete_unpublished_partition_rows(
     The caller must exclude writers and confirm the vector sweep first. Use
     DataEngine.delete_data_source for a managed range with operations and fences.
     """
-    from sqlalchemy import and_, cast, delete, literal
+    from sqlalchemy import and_, cast, delete, literal, text
     from sqlalchemy.dialects.mysql import BINARY
 
     from aimlab.sag.db import DataSource, Entity, KBDocument, SourceEvent
@@ -192,7 +226,9 @@ async def delete_unpublished_partition_rows(
             if _missing_sqlite_file(session):
                 return
             await _owner_exists(session, data_source_id, lock=True)
-            mysql = session.get_bind().dialect.name in {"mysql", "mariadb"}
+            dialect = session.get_bind().dialect.name
+            if dialect == "sqlite" and not await session.scalar(text("PRAGMA foreign_keys")):
+                await _delete_sqlite_dependents(session, data_source_id)
             # Events and entities can restrict cascades. KBDocument has no FK,
             # so its cleanup is still necessary after a missing owner.
             for model, key in (
@@ -202,7 +238,7 @@ async def delete_unpublished_partition_rows(
                 (DataSource, DataSource.id),
             ):
                 match = key == data_source_id
-                if mysql:
+                if dialect in {"mysql", "mariadb"}:
                     # Preserve the indexed comparison while excluding collation aliases.
                     match = and_(match, cast(key, BINARY) == cast(literal(data_source_id), BINARY))
                 await session.execute(delete(model).where(match))

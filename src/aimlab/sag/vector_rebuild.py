@@ -6,7 +6,6 @@ Each page is detached before embedding or vector I/O starts.
 
 from __future__ import annotations
 
-import math
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -17,13 +16,16 @@ from sqlalchemy.orm import contains_eager, joinedload, selectinload
 
 from aimlab.sag.config import EngineConfig
 from aimlab.sag.core.adapters import AdapterRegistry, EmbeddingAdapter, VectorStore, registry
-from aimlab.sag.core.resources import build_storage
+from aimlab.sag.core.resources import build_storage, close_model
+from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
 from aimlab.sag.core.storage.schema import prepare_vector_schema
 from aimlab.sag.db.models import Entity, EventEntity, SourceChunk, SourceEvent
 from aimlab.sag.exceptions import (
     InvalidInputError,
     StorageError,
     StorageInitializationRequiredError,
+    StorageModeError,
+    StorageSchemaMismatchError,
 )
 from aimlab.sag.readers._scope import any_id, same_id, visible_generation
 
@@ -64,7 +66,7 @@ class VectorRebuildRecord:
     entity_name: str = ""
 
 
-def _project(row: Any, *, published: bool) -> VectorRebuildRecord:
+def _project(row: Any) -> VectorRebuildRecord:
     extra = row.extra_data or {}
     if isinstance(row, SourceChunk):
         payload = {
@@ -81,38 +83,19 @@ def _project(row: Any, *, published: bool) -> VectorRebuildRecord:
             "content_length": row.chunk_length,
         }
     elif isinstance(row, SourceEvent):
-        if published:
-            from aimlab.sag.modules.extract.saver import EventSaver
+        from aimlab.sag.modules.extract.saver import EventSaver
 
-            if any(
-                link.entity is None or link.entity.data_source_id != row.data_source_id
-                for link in row.event_associations
-            ):
-                raise InvalidInputError("Event has an invalid entity binding")
-            payload = EventSaver.event_vector_payload(row)
-        else:
-            # Isolated imports use the compact event record without graph metadata.
-            payload = {
-                "id": row.id,
-                "event_id": row.id,
-                "data_source_id": row.data_source_id,
-                "source_id": row.source_id,
-                "source_type": row.source_type,
-                "generation_id": row.generation_id,
-                "article_id": row.article_id,
-                "conversation_id": row.conversation_id,
-                "chunk_id": row.chunk_id,
-                "title": row.title,
-                "summary": row.summary,
-                "content": row.content,
-                "category": row.category or "",
-                "entity_ids": [],
-                "created_time": row.created_time.isoformat() if row.created_time else None,
-            }
+        if any(
+            link.entity is None or link.entity.data_source_id != row.data_source_id
+            for link in row.event_associations
+        ):
+            raise InvalidInputError("Event has an invalid entity binding")
+        payload = EventSaver.event_vector_payload(row)
     elif isinstance(row, Entity):
         payload = {
             "id": row.id,
             "entity_id": row.id,
+            "data_source_id": row.data_source_id,
             "source_config_id": row.data_source_id,
             "type": row.type,
             "name": row.name,
@@ -128,22 +111,36 @@ def _project(row: Any, *, published: bool) -> VectorRebuildRecord:
             "id": row.id,
             "event_id": row.event_id,
             "entity_id": row.entity_id,
+            "data_source_id": event.data_source_id,
             "source_config_id": event.data_source_id,
             "source_id": event.source_id,
             "generation_id": event.generation_id,
             "source_type": event.source_type,
+            "article_id": event.article_id,
+            "conversation_id": event.conversation_id,
+            "parent_id": event.parent_id,
+            "level": event.level,
             "description": row.description or "",
             "created_time": row.created_time.isoformat() if row.created_time else None,
         }
-        if published:
-            payload.update(
-                parent_id=event.parent_id,
-                article_id=event.article_id,
-                conversation_id=event.conversation_id,
-                level=event.level,
-            )
         return VectorRebuildRecord(row.id, payload, extra, event.title, row.entity.name)
     return VectorRebuildRecord(row.id, payload, extra)
+
+
+async def _candidate_dimensions(store: VectorStore, configured: int | None) -> int:
+    if configured is not None:
+        return configured
+    # Normal-mode collections share one width. Read it from the physical schema
+    # so a malformed first row cannot define the contract for subsequent rows.
+    name = _COLLECTIONS["chunks"].name
+    width = await store.validate_schema_object(name, None)
+    if width is None:
+        raise StorageInitializationRequiredError(
+            "Incomplete candidate vector schema", missing_objects=[name]
+        )
+    if type(width) is not int or width < 1:
+        raise StorageSchemaMismatchError("Invalid candidate vector width")
+    return width
 
 
 class VectorRebuildReader:
@@ -161,7 +158,6 @@ class VectorRebuildReader:
             raise InvalidInputError("A vector rebuild requires a data source")
         self._source = data_source_id
         self._sessions = session_factory
-        self._published = document_ids is not None
         chunks = select(SourceChunk).where(same_id(SourceChunk.data_source_id, data_source_id))
         event_scope = same_id(SourceEvent.data_source_id, data_source_id)
         entities = select(Entity).where(same_id(Entity.data_source_id, data_source_id))
@@ -188,7 +184,7 @@ class VectorRebuildReader:
                 SourceEvent.not_deleted(),
             )
         links = select(EventEntity).join(EventEntity.event).where(event_scope)
-        if self._published:
+        if document_ids is not None:
             entities = entities.where(Entity.id.in_(links.with_only_columns(EventEntity.entity_id)))
         self._queries: dict[str, Any] = {
             "chunks": chunks,
@@ -228,7 +224,7 @@ class VectorRebuildReader:
         query = self._queries[kind].order_by(model.id).limit(batch_size)
         if ids_only:
             query = query.with_only_columns(model.id)
-        elif kind == "events" and self._published:
+        elif kind == "events":
             query = query.options(
                 selectinload(SourceEvent.event_associations).joinedload(EventEntity.entity)
             )
@@ -250,10 +246,11 @@ class VectorRebuildReader:
     ) -> AsyncIterator[list[VectorRebuildRecord]]:
         """Resume strictly after the last successfully written ID of this kind."""
         async for rows in self._pages(kind, after=after, batch_size=batch_size, ids_only=False):
-            yield [_project(row, published=self._published) for row in rows]
+            yield [_project(row) for row in rows]
 
     async def verify(self, vector_store: VectorStore, *, dimensions: int | None) -> None:
-        """Verify all expected IDs, routing, dimensions and finite values after publication."""
+        """Check all vector roles for a complete rebuild, including headings and titles."""
+        dimensions = await _candidate_dimensions(vector_store, dimensions)
         for kind, spec in _COLLECTIONS.items():
             async for ids in self._pages(kind, after="", batch_size=64, ids_only=True):
                 pending = set(ids)
@@ -271,12 +268,7 @@ class VectorRebuildReader:
                             )
                         pending.remove(row["id"])
                         for field in spec.fields:
-                            vector = row[field]
-                            if (
-                                not vector
-                                or len(vector) != dimensions
-                                or not all(map(math.isfinite, vector))
-                            ):
+                            if not valid_cosine_vector(row[field], dimensions):
                                 raise StorageError(f"Invalid {kind} vector in the candidate index")
                 if pending:
                     raise StorageError(f"Missing or misrouted {kind} record in the candidate index")
@@ -289,6 +281,11 @@ class VectorRebuildTarget:
     embedding_client: EmbeddingAdapter
 
 
+def _require_normal_mode(config: EngineConfig) -> None:
+    if config.storage_mode != "normal":
+        raise StorageModeError("Vector rebuilds require storage_mode='normal'")
+
+
 @asynccontextmanager
 async def open_vector_rebuild(
     config: EngineConfig,
@@ -296,12 +293,13 @@ async def open_vector_rebuild(
     adapters: AdapterRegistry | None = None,
 ) -> AsyncIterator[VectorRebuildTarget]:
     """Prepare a candidate vector schema and own only the resources needed to rebuild it."""
+    _require_normal_mode(config)
     async with AsyncExitStack() as stack:
         storage = build_storage(config, adapters=adapters)
         stack.push_async_callback(storage.aclose)
         scan = await prepare_vector_schema(
             storage.vector,
-            storage_mode="normal",
+            storage_mode=config.storage_mode,
             dimensions=config.embedding.schema_dimensions,
             create_missing=True,
         )
@@ -310,7 +308,7 @@ async def open_vector_rebuild(
                 "Incomplete target vector schema", missing_objects=list(scan.missing_objects)
             )
         embedding = (adapters or registry).create_embedding(config=config.embedding)
-        stack.push_async_callback(embedding.close)
+        stack.push_async_callback(close_model, embedding)
         yield VectorRebuildTarget(storage.relational.session_factory(), storage.vector, embedding)
 
 
@@ -321,6 +319,7 @@ async def count_published_vectors(
     *,
     adapters: AdapterRegistry | None = None,
 ) -> int:
+    _require_normal_mode(config)
     if not document_ids:
         return 0
     storage = build_storage(config, adapters=adapters)
@@ -343,12 +342,13 @@ async def verify_published_vectors(
     adapters: AdapterRegistry | None = None,
 ) -> None:
     """Inspect the candidate schema without creating missing indexes, even for an empty workspace."""
+    _require_normal_mode(config)
     storage = build_storage(config, adapters=adapters)
     try:
-        dimensions = config.embedding.schema_dimensions
+        dimensions = await _candidate_dimensions(storage.vector, config.embedding.schema_dimensions)
         scan = await prepare_vector_schema(
             storage.vector,
-            storage_mode="normal",
+            storage_mode=config.storage_mode,
             dimensions=dimensions,
             create_missing=False,
         )

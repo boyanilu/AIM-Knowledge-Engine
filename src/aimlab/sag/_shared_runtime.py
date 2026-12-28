@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack
+from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
@@ -15,7 +16,22 @@ from aimlab.sag.runtime import RuntimeGovernor
 if TYPE_CHECKING:
     from aimlab.sag.config import EngineConfig
     from aimlab.sag.engine import DataEngine
+    from aimlab.sag.guard.ports import ContentGuard
     from aimlab.sag.observability import EngineObserver
+
+
+def _guard_instance(config: EngineConfig) -> ContentGuard | None:
+    if config.guard is None or isinstance(config.guard.provider, str):
+        return None
+    return config.guard.provider
+
+
+def _copy_config(config: EngineConfig) -> EngineConfig:
+    # A directly supplied guard is a live plugin and can own locks. Only copy its settings.
+    guard = _guard_instance(config)
+    if guard is None:
+        return config.model_copy(deep=True)
+    return deepcopy(config, {id(guard): guard})
 
 
 class EngineRuntime:
@@ -27,7 +43,7 @@ class EngineRuntime:
     """
 
     def __init__(self, config: EngineConfig, *, adapters: AdapterRegistry | None = None) -> None:
-        self._config = config.model_copy(deep=True)
+        self._config = _copy_config(config)
         self._adapters = adapters.copy() if adapters is not None else AdapterRegistry()
         self._governor = RuntimeGovernor(self._config.runtime_limits)
         self._lock = asyncio.Lock()
@@ -41,7 +57,7 @@ class EngineRuntime:
 
     def matches(self, config: EngineConfig) -> bool:
         """Require identical settings apart from per-binding prompt language."""
-        if self._closed:
+        if self._closed or _guard_instance(self._config) is not _guard_instance(config):
             return False
         if self._config.vector is not None and self._config.vector.provider == "paradedb":
             # ParadeDB uses the language to choose its physical index tokenizer.
@@ -63,9 +79,9 @@ class EngineRuntime:
             raise StateError("EngineRuntime is closed")
         if language is not None and language not in ("zh", "en"):
             raise ConfigError("Unsupported prompt language")
-        config = self._config.model_copy(
-            deep=True, update={"language": language or self._config.language}
-        )
+        config = _copy_config(self._config)
+        if language is not None:
+            config.language = language
         if not self.matches(config):
             raise ConfigError("This vector backend requires a separate runtime for each language")
         return DataEngine(

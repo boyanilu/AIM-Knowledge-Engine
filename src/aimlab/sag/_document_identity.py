@@ -14,6 +14,7 @@ from sqlalchemy import URL, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from aimlab.sag.config import EngineConfig, RelationalConfig
+from aimlab.sag.core.resources import close_model
 from aimlab.sag.exceptions import ConfigError, InvalidInputError, ServiceUnavailableError
 
 if TYPE_CHECKING:
@@ -82,15 +83,20 @@ async def _entity_contract(
 async def _model_identities(config: EngineConfig, factories: Any) -> dict[str, Any]:
     async with AsyncExitStack() as stack:
         llm = factories.create_llm(config=config.llm)
-        stack.push_async_callback(llm.close)
+        stack.push_async_callback(close_model, llm)
         embedding = factories.create_embedding(config=config.embedding)
-        stack.push_async_callback(embedding.close)
-        llm_id, embedding_id = llm.reuse_identity(), embedding.reuse_identity()
-        if llm_id is None or embedding_id is None:
-            raise ServiceUnavailableError(
-                "A document adapter has no model identity", details={"component": "model_identity"}
-            )
-        return {"llm": asdict(llm_id), "embedding": asdict(embedding_id)}
+        stack.push_async_callback(close_model, embedding)
+        identities = {}
+        for name, adapter in (("llm", llm), ("embedding", embedding)):
+            reuse = getattr(adapter, "reuse_identity", None)
+            identity = reuse() if callable(reuse) else None
+            if identity is None:
+                raise ServiceUnavailableError(
+                    "A document adapter has no model identity",
+                    details={"component": "model_identity"},
+                )
+            identities[name] = asdict(identity)
+        return identities
 
 
 async def document_configuration_digest(

@@ -1,0 +1,89 @@
+name: Python distribution
+
+on:
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  build:
+    name: Check wheel and source distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PYTHON_DOTENV_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check that the release points to a main commit
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]
+          [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$GITHUB_SHA" ]]
+          git rev-list --first-parent origin/main | grep -Fx -- "$GITHUB_SHA"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Build the wheel from the sdist and check both files
+        shell: bash
+        run: |
+          python -m pip install uv==0.13.7
+          uv build --no-sources
+          uvx --from twine==7.0.0 twine check --strict dist/*
+          uv venv --python 3.12
+          uv pip install dist/*.whl "packaging>=23"
+          uv pip check
+          uv run --no-sync python -I scripts/check_install.py
+      - name: Match the files and release tag to the installed version
+        shell: bash
+        run: |
+          version=$(.venv/bin/python -I -c 'from importlib.metadata import version; print(version("aimlab-sag"))')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == release && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+            echo "::error::Expected release tag v$version"
+            exit 1
+          fi
+          files=(dist/*)
+          [[ ${#files[@]} == 2 ]]
+          sha256sum "dist/aimlab_sag-$version-py3-none-any.whl" "dist/aimlab_sag-$version.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    # Pull requests and manual runs only build and verify the package.
+    if: >-
+      github.repository == 'boyanilu/AIM-Knowledge-Engine' &&
+      github.event_name == 'release' && github.event.action == 'published' &&
+      !github.event.release.draft && !github.event.release.prerelease &&
+      github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: pypi-${{ github.ref }}
+    environment:
+      name: pypi
+      url: https://pypi.org/project/aimlab-sag/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

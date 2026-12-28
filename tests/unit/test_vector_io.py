@@ -94,7 +94,7 @@ async def test_server_projection_keeps_width_precision_and_missing_required_rows
                     "id": key,
                     "data_source_id": "s",
                     "content_vector": values,
-                    "heading_vector": None,
+                    "heading_vector": values if key == "b" else None,
                 }
                 for key in ids
                 if key != "empty"
@@ -118,4 +118,26 @@ async def test_server_projection_keeps_width_precision_and_missing_required_rows
     for batch in batches:
         assert batch["content_vector"].type == pa.list_(pa.float32(), len(values))
         assert batch["content_vector"][0].as_py() == values
-        assert batch["heading_vector"].null_count == 1
+    table = pa.Table.from_batches(batches)
+    assert table["heading_vector"].type == table["content_vector"].type
+    assert table["heading_vector"].to_pylist() == [None, values]
+
+
+@pytest.mark.parametrize("dimensions", [None, 3])
+async def test_server_projection_keeps_one_type_after_empty_leading_batches(dimensions):
+    class Documents:
+        async def get_documents(self, index, ids, **kwargs):
+            vector = [1, 2, 3] if ids == ["b"] else None
+            return [{"id": ids[0], "heading_vector": vector}]
+
+    store = OceanBaseVectorStoreAdapter(embedding_dimensions=dimensions)
+    store._client = Documents()
+    batches = [
+        batch
+        async for batch in store.read_vector_batches(
+            "source_chunks", ["heading_vector"], ids=["a", "b", "c"], batch_size=1
+        )
+    ]
+    column = pa.Table.from_batches(batches)["heading_vector"]
+    assert column.type == pa.list_(pa.float32(), dimensions or -1)
+    assert column.to_pylist() == [None, [1, 2, 3], None]

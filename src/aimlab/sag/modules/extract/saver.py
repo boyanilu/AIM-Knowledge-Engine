@@ -711,6 +711,7 @@ class EventSaver:
                 batch_size=config.embedding_batch_size,
                 on_success=build_document,
                 concurrency=config.embedding_concurrency,
+                preserve_retryability=preserve_retryability,
             )
             documents = embedding_result["results"]
             embedding_failed = embedding_result["failed"]
@@ -718,10 +719,19 @@ class EventSaver:
                 {str(entity.id) for entity in entities}
                 - {str(document["id"]) for document in documents}
             )
+            if embedding_failed_ids:
+                from aimlab.sag.exceptions import VectorSyncError
+
+                raise VectorSyncError(
+                    provider=self._entity_repo.vector_store.provider,
+                    collection=self._entity_repo.INDEX_NAME,
+                    failed_ids=embedding_failed_ids,
+                    reason="embedding generation failed",
+                    retryable=preserve_retryability and embedding_result["retryable"],
+                )
         else:
             documents = [build_document(entity) for entity in entities]
             embedding_failed = 0
-            embedding_failed_ids = []
 
         # 阶段2: 批量索引
         index_result = await batch_upsert_vectors(
@@ -735,16 +745,6 @@ class EventSaver:
 
         indexed = index_result["indexed"]
         vector_failed = index_result["failed"]
-
-        if embedding_failed_ids:
-            from aimlab.sag.exceptions import VectorSyncError
-
-            raise VectorSyncError(
-                provider=self._entity_repo.vector_store.provider,
-                collection=self._entity_repo.INDEX_NAME,
-                failed_ids=embedding_failed_ids,
-                reason="embedding generation failed",
-            )
 
         total_time = time.perf_counter() - start_time
 
@@ -1010,6 +1010,7 @@ class EventSaver:
             batch_size=config.embedding_batch_size,
             on_success=build_document,
             concurrency=config.embedding_concurrency,
+            preserve_retryability=preserve_retryability,
         )
 
         documents = embedding_result["results"]
@@ -1018,6 +1019,16 @@ class EventSaver:
             {str(association.id) for association in event_entities}
             - {str(document["id"]) for document in documents}
         )
+        if embedding_failed_ids:
+            from aimlab.sag.exceptions import VectorSyncError
+
+            raise VectorSyncError(
+                provider=self.repositories.event_entities.vector_store.provider,
+                collection=self.repositories.event_entities.INDEX_NAME,
+                failed_ids=embedding_failed_ids,
+                reason="embedding generation failed",
+                retryable=preserve_retryability and embedding_result["retryable"],
+            )
 
         # 阶段2: 批量索引（使用工具）
         index_result = await batch_upsert_vectors(
@@ -1031,15 +1042,6 @@ class EventSaver:
 
         indexed = index_result["indexed"]
         vector_failed = index_result["failed"]
-        if embedding_failed_ids:
-            from aimlab.sag.exceptions import VectorSyncError
-
-            raise VectorSyncError(
-                provider=self.repositories.event_entities.vector_store.provider,
-                collection=self.repositories.event_entities.INDEX_NAME,
-                failed_ids=embedding_failed_ids,
-                reason="embedding generation failed",
-            )
         total_time = time.perf_counter() - start_time
 
         stats = {

@@ -7,12 +7,15 @@ get/delete/update、缺表安全、以及一个 repository 级端到端。
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 
+from aimlab.sag.core.adapters import VectorRecord
 from aimlab.sag.core.storage.lancedb_store import LanceDBStore, _is_stale_snapshot_error
+from aimlab.sag.exceptions import InvalidInputError
 
 DIM = 16
 
@@ -101,6 +104,171 @@ async def test_bulk_index_upsert_is_idempotent(store: LanceDBStore) -> None:
     # 重复写入同 id → 不新增(merge_insert upsert)
     await store.bulk_index("entity_vectors", _entities())
     assert await store.count_documents("entity_vectors") == 3
+
+
+@pytest.mark.parametrize("insert_only", [False, True])
+async def test_same_ids_across_independent_writers(tmp_path, store, insert_only):
+    collection = "entity_vectors"
+    other = LanceDBStore(str(tmp_path / "lancedb"))
+    await store.create_declared_table(collection, DIM)
+    await other.validate_declared_table(collection, DIM)
+    try:
+        results = await asyncio.gather(
+            *(
+                client.bulk_index(
+                    collection, _entities(), return_details=True, insert_only=insert_only
+                )
+                for client in (store, other)
+            )
+        )
+        assert sorted(result["success_count"] for result in results) == (
+            [0, 3] if insert_only else [3, 3]
+        )
+        assert await store.count_documents(collection) == 3
+        assert await other.count_documents(collection) == 3
+    finally:
+        await other.close()
+
+
+async def test_repeated_batch_ids_are_not_inserted_twice(store):
+    a, b, _ = _entities()
+    collection = "entity_vectors"
+    with pytest.raises(InvalidInputError):
+        await store.bulk_index(collection, [a, b, a], insert_only=True)
+    assert await store.count_documents(collection) == 0
+    await store.bulk_index(collection, [a, b, {**a, "name": "latest"}])
+    assert await store.count_documents(collection) == 2
+    assert (await store.get_document(collection, a["id"]))["name"] == "latest"
+
+
+async def test_upsert_repairs_only_the_replayed_duplicate_ids(store):
+    collection = "entity_vectors"
+    a, b, c = _entities()
+    await store.bulk_index(collection, [a, b])
+    table = await store._open_table(collection)
+    # Simulate two concurrent inserts left by a previous engine.
+    await table.add([store._normalize_row(table, row["id"], row) for row in [a, b]])
+    await store.bulk_index(collection, [{**a, "name": "latest"}, c])
+    assert await table.count_rows("id = 'e1'") == 1
+    assert (await store.get_document(collection, "e1"))["name"] == "latest"
+    assert await table.count_rows("id = 'e2'") == 2
+    assert await table.count_rows("id = 'e3'") == 1
+
+
+async def test_mixed_insert_reports_only_existing_ids_and_preserves_values(vector_store):
+    collection = "entity_vectors"
+    first = VectorRecord("a'1", {"name": "old"}, {"vector": unit(0)})
+    changed = VectorRecord(first.id, {"name": "new"}, {"vector": unit(1)})
+    fresh = VectorRecord("b", {"name": "fresh"}, {"vector": unit(2)})
+    await vector_store.insert_many(collection, [first])
+    receipt = await vector_store.insert_many(collection, [changed, fresh])
+    assert receipt.succeeded_ids == (fresh.id,)
+    assert [failed.id for failed in receipt.failed_items] == [first.id]
+    rows = await vector_store.get_many(collection, [first.id, fresh.id])
+    assert [row.payload["name"] for row in rows] == ["old", "fresh"]
+
+
+async def test_lance_upsert_cannot_redirect_a_record(vector_store):
+    record = VectorRecord("target", {"id": "other"}, {"vector": unit(0)})
+    with pytest.raises(InvalidInputError):
+        await vector_store.upsert("entity_vectors", [record])
+    assert not await vector_store.get_many("entity_vectors", ["target", "other"])
+
+
+@pytest.mark.parametrize("partition", [False, True])
+async def test_delete_cannot_change_mixed_insert_snapshot(
+    store, vector_store, tmp_path, monkeypatch, partition
+):
+    collection = "entity_vectors"
+    other = LanceDBStore(str(tmp_path / "lancedb"))
+    records = [
+        VectorRecord(k, {"data_source_id": k}, {"vector": unit(0)}) for k in ("a", "b", "new")
+    ]
+    await vector_store.insert_many(collection, records[:2])
+    table = await store._open_table(collection)
+    version, lock = table.version, other._write_lock
+    snapshot, deleting = asyncio.Event(), asyncio.Event()
+
+    def entering_lock(index):
+        deleting.set()
+        return lock(index)
+
+    async def interleaved_version():
+        before = await version()
+        snapshot.set()
+        # Wait for the other client to queue for the lock or finish an unguarded delete.
+        await deleting.wait()
+        await vector_store.get_many(collection, ["a"])  # Refresh this client's cached table.
+        return before
+
+    async def delete():
+        await snapshot.wait()
+        try:
+            if partition:
+                await other.delete_partition(collection, "a")
+            else:
+                await other.delete_document(collection, "a")
+        finally:
+            deleting.set()
+
+    monkeypatch.setattr(other, "_write_lock", entering_lock)
+    monkeypatch.setattr(table, "version", interleaved_version)
+    try:
+        receipt, _ = await asyncio.wait_for(
+            asyncio.gather(vector_store.insert_many(collection, records), delete()), timeout=10
+        )
+        assert receipt.succeeded_ids == ("new",)
+        assert [item.id for item in receipt.failed_items] == ["a", "b"]
+        rows = await vector_store.get_many(collection, ["a", "b", "new"])
+        assert [row.id for row in rows] == ["b", "new"]
+    finally:
+        await other.close()
+
+
+async def test_delete_does_not_create_missing_database(tmp_path, store, vector_store):
+    assert not await store.delete_document("entity_vectors", "missing")
+    assert await store.delete_partition("entity_vectors", "missing") is None
+    await vector_store.delete_partition("missing")
+    assert not (tmp_path / "lancedb").exists()
+
+
+@pytest.mark.parametrize(
+    ("operation", "remaining"), [("merge", 3), ("document", 2), ("partition", 1)]
+)
+async def test_cancellation_drains_dispatched_lance_write(store, monkeypatch, operation, remaining):
+    collection = "entity_vectors"
+    await store.create_declared_table(collection, DIM)
+    table = await store._open_table(collection)
+    if operation == "merge":
+        target, method = type(table.merge_insert("id")), "execute"
+        write = store.bulk_index(collection, _entities())
+    else:
+        await store.bulk_index(collection, _entities())
+        target, method = type(table), "delete"
+        write = (
+            store.delete_document(collection, "e1")
+            if operation == "document"
+            else store.delete_partition(collection, "s1")
+        )
+    execute = getattr(target, method)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked(self, data):
+        started.set()
+        await release.wait()
+        return await execute(self, data)
+
+    monkeypatch.setattr(target, method, blocked)
+    task = asyncio.create_task(write)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert await store.count_documents(collection) == remaining
 
 
 async def test_filter_sort_happens_before_limit(store: LanceDBStore) -> None:

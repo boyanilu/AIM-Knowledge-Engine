@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 from aimlab.sag.core.adapters.capabilities import Capability
+from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS, dimensions_for_index
 from aimlab.sag.exceptions import InvalidInputError
 
 
@@ -49,6 +50,9 @@ async def read_batches(
     if ids is None:
         raise InvalidInputError("This adapter requires explicit vector IDs")
     names = list(dict.fromkeys(["id", "data_source_id", *fields]))
+    schema = INDEX_SCHEMAS.get(collection)
+    shared = set(fields).intersection(schema.vector_fields) if schema else set()
+    shared_type = None
     for start in range(0, len(ids), batch_size):
         group = ids[start : start + batch_size]
         rows = await raw.get_documents(
@@ -61,12 +65,23 @@ async def read_batches(
         )
         if not rows:
             continue
+        if shared and shared_type is None:
+            # Declared columns share a width. If the first projection is entirely
+            # null and unconfigured, keep list<float32> for the whole stream.
+            width = next(
+                (len(v) for row in rows for key in shared if (v := row.get(key)) is not None),
+                dimensions_for_index(store._storage_mode, collection, store._embedding_dimensions),
+            )
+            shared_type = pa.list_(pa.float32(), width or -1)
         columns = {
             key: pa.array([row.get(key) for row in rows], type=pa.string())
             for key in ("id", "data_source_id")
         }
         for field in fields:
             vectors = [row.get(field) for row in rows]
-            width = next((len(vector) for vector in vectors if vector is not None), -1)
-            columns[field] = pa.array(vectors, type=pa.list_(pa.float32(), width))
+            dtype = shared_type if field in shared else None
+            if dtype is None:
+                size = next((len(vector) for vector in vectors if vector is not None), -1)
+                dtype = pa.list_(pa.float32(), size)
+            columns[field] = pa.array(vectors, type=dtype)
         yield pa.record_batch(columns)

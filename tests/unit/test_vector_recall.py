@@ -10,18 +10,24 @@ from aimlab.sag.config import EmbeddingConfig, LLMConfig, RuntimeLimits
 from aimlab.sag.core.adapters import VectorHit, VectorRecord
 from aimlab.sag.db.models import SAGDataSourceManifest, SAGSourceManifest
 from aimlab.sag.exceptions import InvalidInputError
-from aimlab.sag.pipeline import SearchStageError
+from aimlab.sag.pipeline import SearchStageError, StageInputError, VectorRecallResult
 from aimlab.sag.runtime import RuntimeResource
 
 _QUERY = [1.0, 0.0] * 8
 _WEAKER = [0.8, 0.6] * 8
 
 
+def test_result_count_handles_projected_hits_and_keeps_namespaces_distinct():
+    projected = VectorHit("e", 1.0, {})
+    scoped = VectorHit("e", 1.0, {"data_source_id": "p"})
+    assert VectorRecallResult(content=(projected, scoped), title=(projected,)).result_count == 2
+
+
 @pytest.fixture
-async def recall_engine(tmp_path):
+async def recall_engine(tmp_path, request):
     observed = []
     config = EngineConfig(
-        storage_mode="normal",
+        storage_mode=getattr(request, "param", "normal"),
         data_dir=str(tmp_path),
         llm=LLMConfig(model="offline", api_key="not-used"),
         embedding=EmbeddingConfig(model="offline", schema_dimensions=len(_QUERY)),
@@ -101,19 +107,36 @@ async def test_recall_filters_each_partition_and_generation_before_top_k(
     embed.assert_awaited_once()
 
 
+@pytest.mark.parametrize("recall_engine", ["lite"], indirect=True)
+async def test_lite_rejects_chunk_recall_before_embedding(recall_engine, monkeypatch):
+    engine, _ = recall_engine
+    embed = AsyncMock(return_value=_QUERY)
+    monkeypatch.setattr(engine.resources.embedding, "generate", embed)
+    assert not (await engine.recall_vectors("unused", sources={"one": ()})).content
+    with pytest.raises(StageInputError) as error:
+        await engine.recall_vectors("unused", sources={"one": None})
+    assert error.value.code == "search_strategy_unavailable_in_storage_mode"
+    embed.assert_not_awaited()
+    assert not (
+        await engine.recall_vectors("event", sources={"one": None}, return_type="event")
+    ).content
+    embed.assert_awaited_once_with("event")
+
+
 async def test_recall_observes_failures_and_rejects_out_of_scope_hits(recall_engine, monkeypatch):
     engine, observed = recall_engine
     bad = VectorHit("wrong", 1.0, {"data_source_id": "one", "source_id": "b"})
     store = AsyncMock(return_value=[bad])
     monkeypatch.setattr(engine.resources.vector, "query", store)
     allowed = {"one": ("a",), "two": ("b",)}
-    with pytest.raises(InvalidInputError):
-        await engine.recall_vectors([float("nan")] * 16, sources=allowed)
+    for value in (float("nan"), 1e-100, 1e90):
+        with pytest.raises(InvalidInputError):
+            await engine.recall_vectors([value] * 16, sources=allowed)
     store.assert_not_called()
     with pytest.raises(SearchStageError, match="outside"):
         await engine.recall_vectors(_QUERY, sources=allowed)
     assert [e.outcome for e in observed if isinstance(e, SearchEvent)] == [
-        SearchOutcome.REQUEST_REJECTED,
+        *[SearchOutcome.REQUEST_REJECTED] * 3,
         SearchOutcome.EXECUTION_FAILED,
     ]
     assert engine.runtime_snapshot[RuntimeResource.SEARCH].active == 0

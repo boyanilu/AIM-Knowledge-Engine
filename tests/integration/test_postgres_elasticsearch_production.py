@@ -47,6 +47,7 @@ from aimlab.sag.pipeline import (
     ChunkOptions,
     ChunkSetRef,
     ExtractionOptions,
+    RankingOptions,
     SearchOptions,
     SearchRequest,
     SearchScope,
@@ -620,6 +621,14 @@ async def test_postgres_elasticsearch_complete_public_lifecycle(
         assert {item.data_source_id for item in source_filtered.chunks} == {namespace_a}
         assert {item.source_id for item in source_filtered.chunks} == {source_a}
 
+        # Atomic selects five events by default. With identical facts all five
+        # can belong to one namespace. Ask the deterministic ranker for both sets.
+        assert final_a.result is not None and result_b.result is not None
+        expected_events = {
+            (namespace, event_id)
+            for namespace, result in ((namespace_a, final_a.result), (namespace_b, result_b.result))
+            for event_id in result["event_ref"]["event_ids"]
+        }
         atomic_result = await engine_a.search(
             multi_request.model_copy(
                 update={
@@ -627,15 +636,13 @@ async def test_postgres_elasticsearch_complete_public_lifecycle(
                         strategy="atomic",
                         top_k=100,
                         return_type="event",
+                        ranking=RankingOptions(llm_select_top_n=len(expected_events)),
                     )
                 }
             )
         )
-        assert atomic_result.events
-        assert {item.data_source_id for item in atomic_result.events} == {
-            namespace_a,
-            namespace_b,
-        }
+        assert {(item.data_source_id, item.id) for item in atomic_result.events} == expected_events
+        assert {item.data_source_id for item in atomic_result.events} == {namespace_a, namespace_b}
 
         production_rff_result = await engine_a.search(
             multi_request.model_copy(
@@ -692,7 +699,6 @@ async def test_postgres_elasticsearch_complete_public_lifecycle(
             item.id for item in second_page.result.chunks
         )
 
-        assert final_a.result is not None
         chunk_ref = ChunkSetRef.model_validate(final_a.result["chunk_ref"])
         chunk_id = chunk_ref.chunk_ids[0]
         assert await engine_a.read_chunk(source_a, chunk_id) is not None
@@ -703,7 +709,7 @@ async def test_postgres_elasticsearch_complete_public_lifecycle(
 
         deleted = await engine_a.delete_source(
             DeleteSourceRequest(
-                context=_context(namespace_a, "delete-source-a", 2),
+                context=_context(namespace_a, f"delete-source-a-{run_id}", 2),
                 data_source_id=namespace_a,
                 source_id=source_a,
             )
@@ -720,7 +726,7 @@ async def test_postgres_elasticsearch_complete_public_lifecycle(
 
         namespace_deleted = await engine_b.delete_data_source(
             DeleteDataSourceRequest(
-                context=_context(namespace_b, "delete-namespace-b", 2),
+                context=_context(namespace_b, f"delete-namespace-b-{run_id}", 2),
                 data_source_id=namespace_b,
             )
         )

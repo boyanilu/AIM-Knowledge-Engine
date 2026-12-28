@@ -6,7 +6,16 @@ AIM-Knowledge-Engine is based on the [zleap-sag 0.15.0 source distribution](http
 
 The four `ToolGood.Words.*.py` files and `README.MD` in `src/aimlab/sag/modules/guard/toolgood_words/` match the files in the [ToolGood.Words Python directory](https://github.com/toolgood/ToolGood.Words/tree/43adc0eeb8cb8df647ce6433c8814980add2317b/python). The Python files credit Lin Zhijun, 2020. The [bundled Apache License 2.0](LICENSES/ToolGood.Words.txt) includes the toolgood.com copyright notice.
 
-The `BannedWords.txt` data file is included unchanged from the zleap-sag source distribution. That release does not provide a separate license or identify an independent source for the list.
+## BannedWords.txt
+
+The bundled list matches `src/zleap/sag/modules/guard/toolgood_words/BannedWords.txt`
+in the zleap-sag 0.15.0 source distribution and the corresponding file in its
+wheel. That release does not provide a separate license or identify an
+independent source for the list.
+
+```text
+SHA-256  6b3bfc63cc4dd87346074b9ae9ec45cc301f7dfd8a2d6e070d8bf0afed68e0a0
+```
 
 ## Qwen tokenizer
 

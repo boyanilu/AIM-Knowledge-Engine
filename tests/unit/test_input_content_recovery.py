@@ -156,18 +156,19 @@ async def test_evicted_image_is_revalidated_before_model_use(tmp_path, monkeypat
     changed = png + b"changed"
     seen = []
     async with DataEngine(config, data_source_id=request.context.fence_scope) as engine:
-        ensure = engine._ensure_source
+        store = engine._operations()
+        begin = store.begin_process
 
-        async def change_after_validation():
+        async def change_after_validation(*args, **kwargs):
             first.write_bytes(changed)
-            return await ensure()
+            return await begin(*args, **kwargs)
 
         async def analyze(messages, **kwargs):
             url = messages[-1].content[-1]["image_url"]["url"]
             seen.append(base64.b64decode(url.split(",", 1)[1]))
             return _image_analysis_response()
 
-        monkeypatch.setattr(engine, "_ensure_source", change_after_validation)
+        monkeypatch.setattr(store, "begin_process", change_after_validation)
         monkeypatch.setattr(engine.resources.vlm, "chat_with_schema", analyze)
         result = await engine.process_source(request)
         assert result.status == "failed"

@@ -84,7 +84,8 @@ class VectorStore(Protocol):
 
         Select by IDs, or by partition for VECTOR_SCAN stores. With IDs, data_source_id
         is a routing hint. Verify the returned partition before using a row. Missing
-        records or null required fields are omitted. No result ordering is guaranteed.
+        records or null required fields are omitted. Both fields and required_fields
+        name vector columns. No result ordering is guaranteed.
         """
         ...
 

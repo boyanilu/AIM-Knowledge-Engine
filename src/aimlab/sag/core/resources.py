@@ -25,6 +25,15 @@ if TYPE_CHECKING:
     from aimlab.sag.core.ai.jev import JevClient
 
 
+async def close_model(adapter: Any) -> None:
+    """Release a model adapter if it provides a sync or async close hook."""
+    close = getattr(adapter, "close", None) or getattr(adapter, "aclose", None)
+    if close is not None:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+
+
 @dataclass(frozen=True)
 class StorageResources:
     """关系与向量资源的独立所有权边界。"""
@@ -64,13 +73,8 @@ class ResourceContainer:
         """关闭当前实例拥有的 AI 客户端与存储资源。"""
         first_error: BaseException | None = None
         for adapter in (self.vlm, self.llm, self.embedding, self.rerank, self.jev):
-            close = getattr(adapter, "close", None) or getattr(adapter, "aclose", None)
-            if close is None:
-                continue
             try:
-                result = close()
-                if inspect.isawaitable(result):
-                    await result
+                await close_model(adapter)
             except BaseException as exc:  # noqa: BLE001 - close all owned resources
                 first_error = first_error or exc
         try:

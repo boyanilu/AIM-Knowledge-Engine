@@ -162,6 +162,19 @@ def test_lexical_rejects_non_indexed_field_instead_of_returning_every_row(field:
         ranked_matches("event_vectors_wide", *request, {}, projection="id", where="", limit=1)
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"match": {}},
+        {"bool": {"must": {"match": {"title": "x", "content": "y"}}}},
+        {"multi_match": {"query": "x", "fields": ["title^abc"]}},
+    ],
+)
+def test_sql_lexical_rejects_malformed_match_or_boost(query) -> None:
+    with pytest.raises(InvalidInputError):
+        split_lexical(query)
+
+
 def test_each_matching_field_covers_the_requested_page_before_max_aggregation() -> None:
     sql = ranked_matches(
         "source_chunks",

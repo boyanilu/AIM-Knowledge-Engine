@@ -55,19 +55,26 @@ class SourceChunkRepository(BaseRepository):
 
         from aimlab.sag.core.storage.repositories.search_scope import (
             source_event_scope_predicate,
+            source_id_predicate,
         )
         from aimlab.sag.db import SourceChunk, SourceEvent
 
         assert scope is not None
         statement = select(SourceChunk.id)
         if data_source_ids:
-            statement = statement.where(SourceChunk.data_source_id.in_(data_source_ids))
+            statement = statement.where(
+                source_id_predicate(SourceChunk.data_source_id, data_source_ids)
+            )
         elif data_source_id:
-            statement = statement.where(SourceChunk.data_source_id == data_source_id)
+            statement = statement.where(
+                source_id_predicate(SourceChunk.data_source_id, [data_source_id])
+            )
         if candidate_chunk_ids:
             statement = statement.where(SourceChunk.id.in_(candidate_chunk_ids))
         if scope.source_ids:
-            statement = statement.where(SourceChunk.source_id.in_(list(scope.source_ids)))
+            statement = statement.where(
+                source_id_predicate(SourceChunk.source_id, scope.source_ids)
+            )
         if scope.source_types:
             statement = statement.where(SourceChunk.source_type.in_(list(scope.source_types)))
         if scope.start_time is not None or scope.end_time is not None:

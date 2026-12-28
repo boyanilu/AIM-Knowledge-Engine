@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, NamedTuple
 
@@ -13,7 +13,7 @@ from sqlalchemy import and_, case, func, or_, select
 from aimlab.sag.db.models import Entity, EventEntity, SourceEvent
 from aimlab.sag.exceptions import InvalidInputError
 
-from ._scope import PublishedQueries, any_id, same_id
+from ._scope import PublishedQueries, any_id, check_limit, same_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +94,13 @@ class EventLink(NamedTuple):
 class EventQueries(PublishedQueries):
     """Read events and relationships at the requested database cutoff."""
 
+    def _interval_start(self, value: datetime) -> datetime | str:
+        # SQLite stores CURRENT_TIMESTAMP without a fraction. Bind the shorter
+        # spelling for >= and < so both it and the ORM's .000000 start here.
+        if value.microsecond == 0 and self._session.get_bind().dialect.name == "sqlite":
+            return value.replace(tzinfo=None).isoformat(" ")
+        return value
+
     async def overview(
         self, *, buckets: int, categories: int, empty_category: str = ""
     ) -> Overview:
@@ -152,14 +159,22 @@ class EventQueries(PublishedQueries):
                     )
                 )
             else:
-                step = (max_time - min_time) / buckets
-                boundaries = [min_time + step * index for index in range(buckets + 1)]
+                # Round each boundary up to the first representable instant
+                # in its bucket. Rounding the step instead can lose max_time.
+                span_us = (max_time - min_time) // timedelta(microseconds=1)
+                boundaries = [
+                    min_time + timedelta(microseconds=(span_us * i + buckets - 1) // buckets)
+                    for i in range(buckets + 1)
+                ]
+                starts = [self._interval_start(t) for t in boundaries[:-1]]
                 count_columns = []
-                for index in range(buckets):
-                    lower = boundaries[index]
-                    upper = boundaries[index + 1]
+                for index, lower in enumerate(starts):
                     condition = event_time >= lower
-                    condition &= event_time <= upper if index == buckets - 1 else event_time < upper
+                    condition &= (
+                        event_time <= max_time
+                        if index == buckets - 1
+                        else event_time < starts[index + 1]
+                    )
                     count_columns.append(
                         func.sum(case((condition, 1), else_=0)).label(f"bucket_{index}")
                     )
@@ -314,11 +329,24 @@ class EventQueries(PublishedQueries):
             ).limit(per_event)
         return [EntityLink(*row) for row in await self._session.execute(stmt)]
 
-    def _stored_time(self, event_id: str, as_of: datetime) -> Any:
-        # Compare the stored value used by ORDER BY. SQLite server defaults omit
-        # microseconds, but binding a Python datetime appends .000000.
+    async def _page_order(self, count: Any, event_time: Any) -> tuple[int, Any]:
+        """Count the scope and choose one key for sorting and cursor comparisons."""
+        if self._session.get_bind().dialect.name != "sqlite":
+            return int(await self._session.scalar(count) or 0), event_time
+
+        # CURRENT_TIMESTAMP omits the ORM's .000000 suffix. Only mixed stores
+        # need normalization. Keep the indexed COALESCE order otherwise.
+        width = func.length(event_time)
+        total, shortest, longest = (
+            await self._session.execute(count.add_columns(func.min(width), func.max(width)))
+        ).one()
+        if shortest != longest:
+            event_time = func.replace(event_time, ".000000", "")
+        return int(total), event_time
+
+    def _stored_time(self, event_id: str, as_of: datetime, order_time: Any) -> Any:
         return (
-            select(func.coalesce(SourceEvent.start_time, SourceEvent.created_time))
+            select(order_time)
             .where(self._events(as_of, point=True), same_id(SourceEvent.id, event_id))
             .correlate(None)
             .scalar_subquery()
@@ -337,19 +365,24 @@ class EventQueries(PublishedQueries):
             raise InvalidInputError("Timeline page size must be positive")
         event_time = func.coalesce(SourceEvent.start_time, SourceEvent.created_time)
         scope = self._events(as_of)
+        count = select(func.count()).select_from(SourceEvent).where(scope)
+        total, order_time = await self._page_order(count, event_time)
 
         def before(rank: int, event_id: str, *, older: bool) -> Any:
-            when = self._stored_time(event_id, as_of)
-            return or_(
-                event_time < when if older else event_time > when,
-                and_(
-                    event_time == when,
+            start = end = self._stored_time(event_id, as_of, order_time)
+            if order_time is not event_time:
+                # Keep the range predicate on the raw index. For a whole second
+                # the cursor spans both spellings; fractional times stay exact.
+                end = func.substr(start.concat(".000000"), 1, 26)
+            return and_(
+                event_time <= end if older else event_time >= start,
+                or_(
+                    event_time < start if older else event_time > end,
                     SourceEvent.rank > rank if older else SourceEvent.rank < rank,
-                ),
-                and_(
-                    event_time == when,
-                    SourceEvent.rank == rank,
-                    SourceEvent.id > event_id if older else SourceEvent.id < event_id,
+                    and_(
+                        SourceEvent.rank == rank,
+                        SourceEvent.id > event_id if older else SourceEvent.id < event_id,
+                    ),
                 ),
             )
 
@@ -362,23 +395,36 @@ class EventQueries(PublishedQueries):
             SourceEvent.start_time,
             SourceEvent.rank,
             event_time,
-        ).where(scope)
+        )
         if boundary is not None:
             stmt = stmt.where(before(*boundary, older=older))
+        # Give SQLite the tighter cursor bound before the scope's as_of bound.
+        stmt = stmt.where(scope)
+        if order_time is not event_time:
+            # Use the raw index to restrict the sort to this page, including
+            # all ties at its far boundary in either timestamp spelling.
+            cutoff = await self._session.scalar(
+                stmt.with_only_columns(event_time)
+                .order_by(event_time.desc() if older else event_time.asc())
+                .offset(limit)
+                .limit(1)
+            )
+            if cutoff is not None:
+                stmt = stmt.where(
+                    event_time >= self._interval_start(cutoff) if older else event_time <= cutoff
+                )
         ordering = (
-            (event_time.desc(), SourceEvent.rank.asc(), SourceEvent.id.asc())
+            (order_time.desc(), SourceEvent.rank.asc(), SourceEvent.id.asc())
             if older
-            else (event_time.asc(), SourceEvent.rank.desc(), SourceEvent.id.desc())
+            else (order_time.asc(), SourceEvent.rank.desc(), SourceEvent.id.desc())
         )
         result = await self._session.execute(stmt.order_by(*ordering).limit(limit + 1))
         rows = [TimelineEvent(*row) for row in result]
         page = rows[:limit]
         if not older:
             page.reverse()
-        count = select(func.count()).select_from(SourceEvent).where(scope)
-        total = int(await self._session.scalar(count) or 0)
         ordinal = 0
-        if page:
+        if page and (boundary is not None or not older):
             head = page[0]
             ordinal = int(
                 await self._session.scalar(
@@ -399,6 +445,7 @@ class EventQueries(PublishedQueries):
         boundary: tuple[float, str] | None = None,
     ) -> tuple[int, list[EventLink]]:
         """Return total visible events in an inclusive interval and an adjacent keyset page."""
+        check_limit(limit)
         event_time = func.coalesce(SourceEvent.start_time, SourceEvent.created_time)
         pairs = (
             select(
@@ -434,25 +481,25 @@ class EventQueries(PublishedQueries):
             .where(self._events(as_of), Entity.created_time <= as_of)
         )
         if after is not None:
-            stmt = stmt.where(event_time >= after)
+            stmt = stmt.where(event_time >= self._interval_start(after))
         if before is not None:
             stmt = stmt.where(event_time <= before)
-        count = await self._session.scalar(select(func.count()).select_from(stmt.subquery()))
+        count, order_time = await self._page_order(stmt.with_only_columns(func.count()), event_time)
         if boundary is not None:
             last_weight, last_id = boundary
-            last_time = self._stored_time(last_id, as_of)
+            last_time = self._stored_time(last_id, as_of, order_time)
             stmt = stmt.where(
                 or_(
-                    event_time < last_time,
-                    and_(event_time == last_time, pairs.c.weight < last_weight),
+                    order_time < last_time,
+                    and_(order_time == last_time, pairs.c.weight < last_weight),
                     and_(
-                        event_time == last_time,
+                        order_time == last_time,
                         pairs.c.weight == last_weight,
                         pairs.c.event_id < last_id,
                     ),
                 )
             )
         stmt = stmt.order_by(
-            event_time.desc(), pairs.c.weight.desc(), pairs.c.event_id.desc()
+            order_time.desc(), pairs.c.weight.desc(), pairs.c.event_id.desc()
         ).limit(limit)
-        return int(count or 0), [EventLink(*row) for row in await self._session.execute(stmt)]
+        return count, [EventLink(*row) for row in await self._session.execute(stmt)]

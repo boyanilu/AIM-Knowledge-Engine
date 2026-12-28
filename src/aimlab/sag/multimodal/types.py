@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeAlias
 from urllib.parse import quote
 
+from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
 from aimlab.sag.exceptions import InvalidInputError, StorageError, StorageSchemaMismatchError
 
 IMAGE_TABLE_NAME = "document_images"
@@ -58,14 +58,7 @@ def publication_query(publication_id: str | None) -> str:
 
 
 def valid_image_vector(vector: object, dimensions: int | None) -> bool:
-    if not isinstance(vector, (list, tuple)) or (
-        dimensions is not None and len(vector) != dimensions
-    ):
-        return False
-    try:
-        return all(not isinstance(x, bool) and math.isfinite(x) for x in vector) and any(vector)
-    except (TypeError, ValueError, OverflowError):
-        return False
+    return valid_cosine_vector(vector, dimensions)
 
 
 @dataclass(frozen=True, slots=True)

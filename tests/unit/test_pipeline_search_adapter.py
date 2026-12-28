@@ -720,6 +720,23 @@ async def test_creator_scope_is_resolved_and_cannot_be_expanded() -> None:
         )
 
 
+@pytest.mark.parametrize("restriction", [{"source_ids": ("s1",)}, {"source_types": ("article",)}])
+async def test_creator_resolver_cannot_remove_an_input_restriction(restriction) -> None:
+    class DroppingResolver:
+        async def resolve(self, scope):
+            return SearchScope(data_source_ids=scope.data_source_ids)
+
+    adapter = _adapter(searcher=CapturingSearcher(), scope_resolver=DroppingResolver())
+    with pytest.raises(StageInputError, match="不能扩大"):
+        await adapter.search(
+            SearchRequest(
+                query="q",
+                scope=SearchScope(data_source_ids=("ds",), creator_ids=("c",), **restriction),
+                options=SearchOptions(strategy="atomic", return_type="chunk"),
+            )
+        )
+
+
 async def test_unsupported_output_options_fail_explicitly() -> None:
     adapter = _adapter(searcher=CapturingSearcher())
     with pytest.raises(UnknownSearchStrategyError):
@@ -874,7 +891,14 @@ async def test_fetch_relation_vectors_builds_es_query_shape() -> None:
             self.calls.append(kwargs)
             return {
                 "hits": [
-                    {"source": {"event_id": "e1", "entity_id": "k1", "vector": [1.0, 0.0]}},
+                    {
+                        "source": {
+                            "event_id": "e1",
+                            "entity_id": "k1",
+                            "vector": [1.0, 0.0],
+                            "source_id": "s1",
+                        }
+                    },
                     {"source": {"event_id": "e2", "entity_id": "k2", "vector": [0.0, 1.0]}},
                     {"source": {"event_id": "e3"}},  # 缺 entity_id → 丢弃
                     {"source": {}},  # 空 → 丢弃
@@ -899,7 +923,16 @@ async def test_fetch_relation_vectors_builds_es_query_shape() -> None:
     assert call["index"] == "event_entity_vectors"
     assert call["size"] == 200
     assert call["sort"] == [{"_doc": "asc"}]
-    assert call["_source"] == {"includes": ["event_id", "entity_id", "vector"]}
+    assert call["_source"] == {
+        "includes": [
+            "event_id",
+            "entity_id",
+            "vector",
+            "data_source_id",
+            "source_id",
+            "generation_id",
+        ]
+    }
     assert call["return_full_response"] is True
     bool_filter = call["query"]["bool"]["filter"]
     assert {"terms": {"event_id": ["e1", "e2", "e3"]}} in bool_filter
