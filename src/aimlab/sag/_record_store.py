@@ -6,8 +6,13 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import and_, delete, exists, func, or_, select
+from sqlalchemy import and_, delete, exists, func, literal, select
 
+from aimlab.sag.core.storage.repositories.search_scope import (
+    active_generation_predicate,
+    resolve_active_generations,
+    source_id_predicate,
+)
 from aimlab.sag.db import (
     Article,
     ArticleSection,
@@ -18,12 +23,14 @@ from aimlab.sag.db import (
     EntityType,
     EventEntity,
     KBDocument,
+    SAGDataSourceManifest,
     SAGSourceManifest,
     SourceChunk,
     SourceEvent,
 )
 from aimlab.sag.exceptions import InvalidInputError
 from aimlab.sag.pipeline.contracts import EventDetail, EventEntityDetail, SourceType
+from aimlab.sag.readers._scope import same_id, visible_generation
 from aimlab.sag.records import (
     ChunkRecord,
     DeleteReport,
@@ -76,67 +83,61 @@ class KnowledgeRecordStore:
         self._repositories = repositories
         self._data_source_id = data_source_id
 
-    async def _source_manifest(self, session: Any, source_id: str) -> Any:
-        return await session.get(SAGSourceManifest, (self._data_source_id, source_id))
-
-    @staticmethod
-    def _generation_clause(model: Any, manifest: Any) -> Any:
-        if manifest is None:
-            return model.generation_id.is_(None)
-        if manifest.status == "ready" and manifest.active_generation_id is not None:
-            return model.generation_id == manifest.active_generation_id
-        return model.generation_id == "__sag_no_visible_generation__"
-
-    async def _source_generation_predicate(
-        self,
-        session: Any,
-        model: Any,
-        source_ids: Sequence[str],
-    ) -> Any:
-        unique_source_ids = tuple(dict.fromkeys(source_ids))
-        manifests = list(
-            (
-                await session.scalars(
-                    select(SAGSourceManifest).where(
-                        SAGSourceManifest.data_source_id == self._data_source_id,
-                        SAGSourceManifest.source_id.in_(unique_source_ids),
-                    )
-                )
-            ).all()
-        )
-        manifest_by_source = {manifest.source_id: manifest for manifest in manifests}
-        branches: list[Any] = []
-        for source_id in unique_source_ids:
-            manifest = manifest_by_source.get(source_id)
-            branches.append(
-                and_(
-                    model.source_id == source_id,
-                    self._generation_clause(model, manifest),
-                )
+    async def _source_snapshot(
+        self, session: Any, source_id: str
+    ) -> tuple[bool, SAGSourceManifest | None]:
+        # Either manifest can be absent for unversioned records. Keep one row
+        # in that case and capture both visibility decisions in one round trip.
+        statement = (
+            select(SAGSourceManifest, SAGDataSourceManifest.active)
+            .select_from(select(literal(1)).subquery())
+            .outerjoin(
+                SAGDataSourceManifest,
+                same_id(SAGDataSourceManifest.data_source_id, self._data_source_id),
             )
-        return or_(*branches) if branches else model.source_id == "__sag_no_source__"
+            .outerjoin(
+                SAGSourceManifest,
+                and_(
+                    same_id(SAGSourceManifest.data_source_id, self._data_source_id),
+                    same_id(SAGSourceManifest.source_id, source_id),
+                ),
+            )
+        )
+        manifest, active = (await session.execute(statement)).one()
+        visible = active is not False and (
+            manifest is None
+            or (manifest.status == "ready" and manifest.active_generation_id is not None)
+        )
+        return visible, manifest
+
+    def _source_scope(self, model: Any, source_id: str, manifest: SAGSourceManifest | None) -> Any:
+        return and_(
+            same_id(model.data_source_id, self._data_source_id),
+            same_id(model.source_id, source_id),
+            same_id(model.generation_id, manifest.active_generation_id if manifest else None),
+        )
 
     async def source_state(self, source_id: str) -> SourceState | None:
         async with self._session_factory() as session:
-            manifest = await self._source_manifest(session, source_id)
-            if manifest is not None and manifest.status != "ready":
+            visible, manifest = await self._source_snapshot(session, source_id)
+            if not visible:
                 return None
             carrier = await session.get(Article, source_id)
             physical_type = "ARTICLE"
             if carrier is None:
                 carrier = await session.get(ChatConversation, source_id)
                 physical_type = "CHAT"
-            if carrier is None or carrier.data_source_id != self._data_source_id:
+            if (
+                carrier is None
+                or carrier.id != source_id
+                or carrier.data_source_id != self._data_source_id
+            ):
                 return None
             pipeline = (carrier.extra_data or {}).get("sag_pipeline") or {}
-            chunk_generation = self._generation_clause(SourceChunk, manifest)
-            event_generation = self._generation_clause(SourceEvent, manifest)
             chunk_count = int(
                 await session.scalar(
                     select(func.count(SourceChunk.id)).where(
-                        SourceChunk.data_source_id == self._data_source_id,
-                        SourceChunk.source_id == source_id,
-                        chunk_generation,
+                        self._source_scope(SourceChunk, source_id, manifest),
                     )
                 )
                 or 0
@@ -144,9 +145,7 @@ class KnowledgeRecordStore:
             event_count = int(
                 await session.scalar(
                     select(func.count(SourceEvent.id)).where(
-                        SourceEvent.data_source_id == self._data_source_id,
-                        SourceEvent.source_id == source_id,
-                        event_generation,
+                        self._source_scope(SourceEvent, source_id, manifest),
                         SourceEvent.not_deleted(),
                     )
                 )
@@ -177,12 +176,11 @@ class KnowledgeRecordStore:
 
     async def read_chunk(self, source_id: str, chunk_id: str) -> ChunkRecord | None:
         async with self._session_factory() as session:
-            manifest = await self._source_manifest(session, source_id)
             statement = select(SourceChunk).where(
-                SourceChunk.data_source_id == self._data_source_id,
-                SourceChunk.source_id == source_id,
-                SourceChunk.id == chunk_id,
-                self._generation_clause(SourceChunk, manifest),
+                same_id(SourceChunk.data_source_id, self._data_source_id),
+                same_id(SourceChunk.source_id, source_id),
+                same_id(SourceChunk.id, chunk_id),
+                visible_generation(SourceChunk),
             )
             row = (await session.scalars(statement)).first()
         if row is None or not (row.content or "").strip():
@@ -207,18 +205,16 @@ class KnowledgeRecordStore:
             )
 
         async with self._session_factory() as session:
-            manifest = await self._source_manifest(session, source_id)
-            chunk_generation = self._generation_clause(SourceChunk, manifest)
-            event_generation = self._generation_clause(SourceEvent, manifest)
+            visible, manifest = await self._source_snapshot(session, source_id)
+            if not visible:
+                return ()
             chunks = list(
                 (
                     await session.scalars(
                         select(SourceChunk)
                         .where(
-                            SourceChunk.data_source_id == self._data_source_id,
-                            SourceChunk.source_id == source_id,
-                            SourceChunk.id.in_(unique_chunk_ids),
-                            chunk_generation,
+                            self._source_scope(SourceChunk, source_id, manifest),
+                            source_id_predicate(SourceChunk.id, unique_chunk_ids),
                         )
                         .order_by(SourceChunk.rank, SourceChunk.id)
                     )
@@ -229,11 +225,9 @@ class KnowledgeRecordStore:
                     await session.scalars(
                         select(SourceEvent)
                         .where(
-                            SourceEvent.data_source_id == self._data_source_id,
-                            SourceEvent.source_id == source_id,
-                            SourceEvent.chunk_id.in_(unique_chunk_ids),
+                            self._source_scope(SourceEvent, source_id, manifest),
+                            source_id_predicate(SourceEvent.chunk_id, unique_chunk_ids),
                             SourceEvent.not_deleted(),
-                            event_generation,
                         )
                         .order_by(SourceEvent.chunk_id, SourceEvent.level, SourceEvent.rank)
                     )
@@ -244,10 +238,10 @@ class KnowledgeRecordStore:
                 (
                     await session.execute(
                         select(EventEntity, Entity)
-                        .join(Entity, Entity.id == EventEntity.entity_id)
+                        .join(Entity, same_id(Entity.id, EventEntity.entity_id))
                         .where(
-                            EventEntity.event_id.in_(event_ids),
-                            Entity.data_source_id == self._data_source_id,
+                            source_id_predicate(EventEntity.event_id, event_ids),
+                            same_id(Entity.data_source_id, self._data_source_id),
                         )
                         .order_by(EventEntity.event_id, Entity.name, Entity.id)
                     )
@@ -291,14 +285,11 @@ class KnowledgeRecordStore:
             raise InvalidInputError("offset must not be negative")
         if not 1 <= limit <= _MAX_OUTLINE_PAGE_SIZE:
             raise InvalidInputError(f"limit must be between 1 and {_MAX_OUTLINE_PAGE_SIZE}")
-        base = [
-            SourceEvent.data_source_id == self._data_source_id,
-            SourceEvent.source_id == source_id,
-            SourceEvent.not_deleted(),
-        ]
         async with self._session_factory() as session:
-            manifest = await self._source_manifest(session, source_id)
-            base.append(self._generation_clause(SourceEvent, manifest))
+            visible, manifest = await self._source_snapshot(session, source_id)
+            if not visible:
+                return OutlinePage(entries=(), total=0, offset=offset, limit=limit)
+            base = (self._source_scope(SourceEvent, source_id, manifest), SourceEvent.not_deleted())
             top_count = int(
                 await session.scalar(
                     select(func.count(SourceEvent.id)).where(*base, SourceEvent.level == 0)
@@ -349,11 +340,13 @@ class KnowledgeRecordStore:
         if not 1 <= entity_limit <= _MAX_GRAPH_ENTITIES:
             raise InvalidInputError(f"entity_limit must be between 1 and {_MAX_GRAPH_ENTITIES}")
         async with self._session_factory() as session:
-            generation_scope = await self._source_generation_predicate(
-                session, SourceEvent, unique_source_ids
+            snapshot = await resolve_active_generations(
+                session, (self._data_source_id,), unique_source_ids
             )
+            generation_scope = active_generation_predicate(SourceEvent, scope=snapshot)
+            assert generation_scope is not None  # An explicit snapshot always yields a predicate.
             scope = (
-                SourceEvent.data_source_id == self._data_source_id,
+                source_id_predicate(SourceEvent.source_id, unique_source_ids),
                 generation_scope,
                 SourceEvent.not_deleted(),
             )
@@ -368,9 +361,9 @@ class KnowledgeRecordStore:
             total_entities = int(
                 await session.scalar(
                     select(func.count(func.distinct(EventEntity.entity_id)))
-                    .join(SourceEvent, SourceEvent.id == EventEntity.event_id)
-                    .join(Entity, Entity.id == EventEntity.entity_id)
-                    .where(*scope, Entity.data_source_id == self._data_source_id)
+                    .join(SourceEvent, same_id(SourceEvent.id, EventEntity.event_id))
+                    .join(Entity, same_id(Entity.id, EventEntity.entity_id))
+                    .where(*scope, same_id(Entity.data_source_id, self._data_source_id))
                 )
                 or 0
             )
@@ -389,10 +382,10 @@ class KnowledgeRecordStore:
                 (
                     await session.execute(
                         select(EventEntity, Entity)
-                        .join(Entity, Entity.id == EventEntity.entity_id)
+                        .join(Entity, same_id(Entity.id, EventEntity.entity_id))
                         .where(
-                            EventEntity.event_id.in_(event_ids),
-                            Entity.data_source_id == self._data_source_id,
+                            source_id_predicate(EventEntity.event_id, event_ids),
+                            same_id(Entity.data_source_id, self._data_source_id),
                         )
                         .order_by(EventEntity.weight.desc(), EventEntity.id)
                     )

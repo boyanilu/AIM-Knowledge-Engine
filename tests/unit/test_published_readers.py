@@ -1,8 +1,9 @@
 """Exercise the public read API on a real database with overlapping input IDs."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateTable
 
@@ -160,6 +161,148 @@ async def test_reads_follow_publication_changes_without_reviving_tombstones(sess
     assert await content.article("doc") is None
     assert await events.entity("entity") is None
     assert await events.event("masked") is None
+
+
+@pytest.mark.parametrize("extra", [None, {"sag_pipeline": {"generation_id": ""}}])
+async def test_early_article_is_visible_only_for_a_published_input(session, extra):
+    content = ContentQueries(session, {"a": ("doc",)})
+    article = await session.get(Article, "doc")
+    manifest = await session.get(SAGSourceManifest, ("a", "doc"))
+    article.extra_data = extra
+    article.content = "early carrier"
+    await session.flush()
+    assert await content.article("doc") == "early carrier"
+    assert await content.chunk("c-masked") is None
+    manifest.active_generation_id = None
+    await session.flush()
+    assert await content.article("doc") is None
+    manifest.active_generation_id = "g2"
+    manifest.status = "deleted"
+    await session.flush()
+    assert await content.article("doc") is None
+
+
+async def test_limited_reads_break_ties_by_id(session):
+    # Tie every ordering key except ID, both within a document and across documents.
+    stamp = datetime(2024, 1, 1)
+    for doc, key in (("first", "z2"), ("first", "z1"), ("second", "a1")):
+        fields = {
+            "data_source_id": "a",
+            "source_id": doc,
+            "source_type": "ARTICLE",
+            "created_time": stamp,
+        }
+        session.add(SourceChunk(id=f"c-{key}", content="match", **fields))
+        session.add(SourceEvent(id=key, title=key, summary="", content="", **fields))
+        session.add(
+            EventEntity(id=f"edge-{key}", entity_id="entity", event_id=key, created_time=stamp)
+        )
+        await session.flush()
+
+    scope = {"a": ("first", "second")}
+    content, graph = ContentQueries(session, scope), GraphQueries(session, scope)
+    assert (await content.headings(limit=1))[0].id == "c-a1"
+    assert (await content.grep("match", limit=1))[0].id == "c-a1"
+    assert (await graph.context("entity", limit=1))[0].title == "a1"
+    assert (await graph.associations(["z2", "z1", "a1"], limit=1))[0].event_id == "a1"
+    _, rows = await graph.events_by_input(limit=2)
+    assert [row.id for row in rows] == ["a1", "z1"]
+
+
+async def test_negative_limits_cannot_disable_sql_row_bounds(session):
+    scope = {"a": None}
+    content, graph = ContentQueries(session, scope), GraphQueries(session, scope)
+    events = EventQueries(session, scope)
+    for read, arguments in (
+        (content.headings, {}),
+        (content.grep, {"pattern": "head"}),
+        (content.image_references, {"paths": ["head"]}),
+        (graph.candidates, {"chunks": {}, "events": {"a": ["head"]}, "per_chunk": 1}),
+        (graph.events_by_input, {}),
+        (graph.associations, {"event_ids": ["head"]}),
+        (graph.entities, {}),
+        (graph.context, {"entity_id": "entity"}),
+        (events.events_for_entity, {"entity_id": "entity", "as_of": datetime(2099, 1, 1)}),
+    ):
+        with pytest.raises(InvalidInputError, match="limit"):
+            await read(limit=-1, **arguments)
+
+
+async def test_entity_interval_includes_sqlite_server_and_orm_times(session):
+    start = datetime(2024, 1, 1)
+    head = await session.get(SourceEvent, "head")
+    head.start_time = None
+    head.created_time = func.datetime("2024-01-01")
+    await session.commit()
+
+    events = EventQueries(session, {"a": None})
+    total, rows = await events.events_for_entity(
+        "entity", as_of=datetime(2099, 1, 1), limit=5, after=start, before=start
+    )
+    assert total == 2
+    assert {row.event_id for row in rows} == {"head", "tail"}
+
+
+async def test_mixed_sqlite_timestamp_spellings_share_one_timeline_position(session):
+    # Both events occur at midnight. The server timestamp omits the .000000
+    # suffix, but the earlier narrative rank and stronger link must still win.
+    head = await session.get(SourceEvent, "head")
+    head.start_time = None
+    head.created_time = func.datetime("2024-01-01")
+    (await session.get(EventEntity, "link-head")).weight = 2
+    await session.flush()
+
+    events = EventQueries(session, {"a": None})
+    as_of = datetime(2099, 1, 1)
+    first = await events.timeline(as_of=as_of, limit=1)
+    assert [row.id for row in first.rows] == ["head"]
+    second = await events.timeline(as_of=as_of, limit=1, boundary=(head.rank, "head"))
+    assert (second.rows[0].id, second.first_ordinal) == ("tail", 1)
+    back = await events.timeline(
+        as_of=as_of, limit=1, older=False, boundary=(second.rows[0].rank, "tail")
+    )
+    assert (back.rows[0].id, back.first_ordinal) == ("head", 0)
+
+    total, rows = await events.events_for_entity("entity", as_of=as_of, limit=1)
+    assert (total, rows[0].event_id) == (2, "head")
+    _, rows = await events.events_for_entity("entity", as_of=as_of, limit=1, boundary=(2, "head"))
+    assert [row.event_id for row in rows] == ["tail"]
+
+
+async def test_overview_counts_sqlite_server_times_in_the_right_bucket(session):
+    for name, second in (("head", 0), ("tail", 1)):
+        row = await session.get(SourceEvent, name)
+        row.start_time = None
+        row.created_time = func.datetime("2024-01-01", f"+{second} seconds")
+    session.add(
+        SourceEvent(
+            id="end",
+            data_source_id="a",
+            source_id="doc",
+            source_type="ARTICLE",
+            generation_id="g2",
+            title="end",
+            summary="",
+            content="",
+            start_time=datetime(2024, 1, 1, 0, 0, 2),
+        )
+    )
+    await session.commit()
+
+    stats = await EventQueries(session, {"a": None}).overview(buckets=2, categories=0)
+    assert stats.event_count == 3
+    assert [bucket.count for bucket in stats.time_buckets] == [1, 2]
+
+
+@pytest.mark.parametrize("microseconds", [1, 1_000_001])
+async def test_overview_preserves_endpoints_at_microsecond_precision(session, microseconds):
+    end = datetime(2024, 1, 1) + timedelta(microseconds=microseconds)
+    (await session.get(SourceEvent, "tail")).start_time = end
+    await session.commit()
+
+    stats = await EventQueries(session, {"a": None}).overview(buckets=8, categories=0)
+    assert stats.time_buckets[-1].end == end
+    assert [bucket.count for bucket in stats.time_buckets] == [1, 0, 0, 0, 0, 0, 0, 1]
 
 
 async def test_timeline_and_neighbors_count_only_visible_pairs(session):

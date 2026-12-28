@@ -11,7 +11,7 @@ from sqlalchemy import and_, func, literal, or_, select
 
 from aimlab.sag.db.models import Entity, EventEntity, SourceEvent
 
-from ._scope import PublishedQueries, any_id, same_id
+from ._scope import PublishedQueries, any_id, check_limit, same_id
 
 
 class GraphEvent(NamedTuple):
@@ -80,6 +80,7 @@ class GraphQueries(PublishedQueries):
         per_chunk: int,
     ) -> list[GraphEvent]:
         """Hydrate direct event matches and bounded evidence from each matching chunk."""
+        check_limit(limit)
         filters = [
             and_(same_id(SourceEvent.data_source_id, partition), any_id(column, ids))
             for column, keys in ((SourceEvent.chunk_id, chunks), (SourceEvent.id, events))
@@ -115,6 +116,7 @@ class GraphQueries(PublishedQueries):
 
     async def events_by_input(self, *, limit: int) -> tuple[int, list[GraphEvent]]:
         """Return scoped entity count and round-robin event samples across input documents."""
+        check_limit(limit)
         scope = self._events()
         count = await self._session.scalar(
             select(func.count(func.distinct(EventEntity.entity_id)))
@@ -126,7 +128,7 @@ class GraphQueries(PublishedQueries):
             func.row_number()
             .over(
                 partition_by=(SourceEvent.data_source_id, SourceEvent.source_id),
-                order_by=(SourceEvent.rank.asc(), SourceEvent.created_time.desc()),
+                order_by=(SourceEvent.rank.asc(), SourceEvent.created_time.desc(), SourceEvent.id),
             )
             .label("position")
         )
@@ -137,12 +139,13 @@ class GraphQueries(PublishedQueries):
         )
         stmt = (
             select(*(ranked.c[name] for name in GraphEvent._fields))
-            .order_by(ranked.c.position.asc(), ranked.c.created_time.desc())
+            .order_by(ranked.c.position.asc(), ranked.c.created_time.desc(), ranked.c.id)
             .limit(limit)
         )
         return int(count or 0), [GraphEvent(*row) for row in await self._session.execute(stmt)]
 
     async def associations(self, event_ids: Collection[str], *, limit: int) -> list[Association]:
+        check_limit(limit)
         if not event_ids:
             return []
         stmt = (
@@ -162,7 +165,7 @@ class GraphQueries(PublishedQueries):
                 same_id(Entity.data_source_id, SourceEvent.data_source_id),
                 self._events(point=True),
             )
-            .order_by(EventEntity.weight.desc(), EventEntity.created_time.asc())
+            .order_by(EventEntity.weight.desc(), EventEntity.created_time.asc(), EventEntity.id)
             .limit(limit)
         )
         return [Association(*row) for row in await self._session.execute(stmt)]
@@ -170,6 +173,7 @@ class GraphQueries(PublishedQueries):
     async def entities(
         self, *, limit: int, types: Collection[str] | None = None
     ) -> list[RankedEntity]:
+        check_limit(limit)
         heat = (
             select(
                 EventEntity.entity_id,
@@ -198,6 +202,7 @@ class GraphQueries(PublishedQueries):
         return [RankedEntity(*row) for row in await self._session.execute(stmt)]
 
     async def context(self, entity_id: str, *, limit: int) -> list[EventText]:
+        check_limit(limit)
         stmt = (
             select(SourceEvent.title, SourceEvent.summary, SourceEvent.content)
             .join(EventEntity, same_id(EventEntity.event_id, SourceEvent.id))
@@ -207,6 +212,7 @@ class GraphQueries(PublishedQueries):
                 same_id(Entity.data_source_id, SourceEvent.data_source_id),
                 self._events(),
             )
+            .order_by(SourceEvent.created_time.desc(), SourceEvent.id)
             .limit(limit)
         )
         return [EventText(*row) for row in await self._session.execute(stmt)]

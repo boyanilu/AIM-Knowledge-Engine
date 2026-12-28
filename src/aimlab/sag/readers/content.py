@@ -10,7 +10,7 @@ from sqlalchemy import case, or_, select
 
 from aimlab.sag.db.models import Article, ArticleSection, SourceChunk
 
-from ._scope import PublishedQueries, any_id, same_id
+from ._scope import PublishedQueries, any_id, check_limit, same_id
 
 
 class Heading(NamedTuple):
@@ -40,10 +40,11 @@ class ContentQueries(PublishedQueries):
     """Read published bodies and pieces of evidence from one or more partitions."""
 
     async def headings(self, *, limit: int) -> list[Heading]:
+        check_limit(limit)
         stmt = (
             select(SourceChunk.id, SourceChunk.heading, SourceChunk.rank)
             .where(self._where(SourceChunk))
-            .order_by(SourceChunk.rank)
+            .order_by(SourceChunk.rank, SourceChunk.id)
             .limit(limit)
         )
         return [Heading(*row) for row in await self._session.execute(stmt)]
@@ -57,17 +58,19 @@ class ContentQueries(PublishedQueries):
 
     async def grep(self, pattern: str, *, limit: int) -> list[TextHit]:
         """Case-insensitive literal matches, including SQL wildcard characters."""
+        check_limit(limit)
         needle = pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         stmt = (
             select(SourceChunk.id, SourceChunk.heading, SourceChunk.content, SourceChunk.source_id)
             .where(self._where(SourceChunk), SourceChunk.content.ilike(f"%{needle}%", escape="\\"))
-            .order_by(SourceChunk.rank)
+            .order_by(SourceChunk.rank, SourceChunk.id)
             .limit(limit)
         )
         return [TextHit(*row) for row in await self._session.execute(stmt)]
 
     async def image_references(self, paths: Collection[str], *, limit: int) -> list[Chunk]:
         """Return possible references, prioritizing exact path matches for caller-side parsing."""
+        check_limit(limit)
         if not paths:
             return []
         columns = (SourceChunk.content, SourceChunk.raw_content)
