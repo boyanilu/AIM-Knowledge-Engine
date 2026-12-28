@@ -17,6 +17,7 @@ from aimlab.sag.db.models import (
     SourceEvent,
 )
 from aimlab.sag.db.schema import create_missing_relation_tables
+from aimlab.sag.exceptions import ValidationError
 from aimlab.sag.partitions import (
     PARTITION_KINDS,
     PartitionConflict,
@@ -60,8 +61,67 @@ async def test_private_writer_checks_cross_partition_edges_and_inactive_sources(
         assert await inspect_imported_partition(session, "original") is None
 
 
+async def test_private_writer_requires_source_ids(sessions):
+    async with sessions() as session:
+        writer = PartitionWriter(session, "shadow")
+        await writer.reserve("name")
+        for kind in ("chunks", "events"):
+            with pytest.raises(ValidationError, match="input binding"):
+                await writer.add(kind, id="key", source_type="ARTICLE")
+
+
+async def _write_event(sessions, **changes):
+    async with sessions.begin() as session:
+        writer = PartitionWriter(session, "shadow")
+        await writer.reserve("name", replay=True)
+        await writer.add("articles", id="a", title="doc")
+        await writer.add(
+            "events",
+            id="e",
+            source_type="ARTICLE",
+            source_id="a",
+            title="event",
+            summary="",
+            content="body",
+            **changes,
+        )
+        await writer.finish()
+
+
+async def test_private_writer_rejects_empty_chunk_id(sessions):
+    with pytest.raises(ValidationError, match="chunk reference"):
+        await _write_event(sessions, chunk_id="")
+
+
+async def test_import_rejects_deleted_events_and_conflicts_on_later_deletion(sessions):
+    with pytest.raises(ValidationError, match="deleted event"):
+        await _write_event(sessions, status="DELETED")
+    await _write_event(sessions)
+    async with sessions.begin() as session:
+        event = await session.get(SourceEvent, "e")
+        event.status = "DELETED"
+    with pytest.raises(PartitionConflict, match="events prefix"):
+        await _write_event(sessions)
+
+
+async def test_import_replay_rejects_duplicate_keys_across_batches(sessions):
+    async def write(*keys):
+        async with sessions.begin() as session:
+            writer = PartitionWriter(session, "shadow")
+            await writer.reserve("name", replay=True)
+            for key in keys:
+                await writer.add("articles", id=key, title=key)
+                await writer.flush()
+            await writer.finish()
+
+    await write("a", "b")
+    with pytest.raises(PartitionConflict, match="articles prefix"):
+        await write("a", "a", "c")
+    await write("a", "b", "c")
+
+
 async def test_import_replay_preserves_native_datetime_precision(sessions):
-    supplied = datetime(2026, 12, 31, 23, 59, 59, 999999)
+    supplied = datetime.fromisoformat("2026-12-31T23:59:59.999999+07:00")
 
     async def write(value):
         async with sessions.begin() as session:
@@ -72,6 +132,7 @@ async def test_import_replay_preserves_native_datetime_precision(sessions):
 
     await write(supplied)
     await write(supplied)
+    await write(supplied.replace(tzinfo=None))
     with pytest.raises(PartitionConflict, match="articles prefix"):
         await write(supplied - timedelta(microseconds=1))
 
