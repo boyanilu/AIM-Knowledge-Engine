@@ -542,7 +542,11 @@ class OperationStore:
         # First adoption must wait for standalone compensation. Once input
         # isolation is active, standalone writes have already been disabled.
         async with (
-            standalone_commit_guard(self._session_factory, self._data_source_id)
+            standalone_commit_guard(
+                self._session_factory,
+                self._data_source_id,
+                shared_admission=request.context.isolation is not None,
+            )
             if standalone_allowed
             else nullcontext()
         ):

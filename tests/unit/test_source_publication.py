@@ -15,6 +15,7 @@ from test_offline_pipeline import stub_ai as stub_ai
 import aimlab.sag._operation_store as operation_store
 import aimlab.sag._pipeline_adapters as adapters
 from aimlab.sag import DataEngine
+from aimlab.sag._stage_commit import _StageGate
 from aimlab.sag.core.adapters import VectorRecord
 from aimlab.sag.db import (
     Article,
@@ -650,6 +651,33 @@ async def test_cancelled_direct_index_restores_first_write(tmp_path, monkeypatch
     async with DataEngine(_config(tmp_path), data_source_id="P") as reopened:
         ref = await reopened.ingest(article, index_options=options)
         assert (await reopened.read_chunk("A", ref.chunk_ids[0])).content == article.content
+
+
+async def test_network_admissions_overlap_and_cancellation_does_not_release_other_admissions():
+    gate = _StageGate()
+    admitted, waiting, writing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def other_input():
+        async with gate.hold(shared_admission=True):
+            admitted.set()
+            await asyncio.Event().wait()
+
+    async def standalone():
+        waiting.set()
+        async with gate.hold(shared_admission=False):
+            writing.set()
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with gate.hold(shared_admission=True):
+            other = tasks.create_task(other_input())
+            await admitted.wait()
+            tasks.create_task(standalone())
+            await waiting.wait()
+            other.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await other
+            assert not writing.is_set()
+        await writing.wait()
 
 
 @pytest.mark.parametrize("mode", ["direct", "managed", "isolated"])

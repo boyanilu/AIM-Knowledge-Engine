@@ -63,8 +63,11 @@ the source status. Cross-chunk parent summaries require a full refresh.
 Standalone extractions may generate events concurrently. The engine commits
 them in sequence within each data source because different documents can
 share entity vectors. SQLite also coordinates processes using the same
-local file. Cancellation waits for pending SQL writes and any required
-restoration of relations and vectors.
+local file. For a network database, standalone stages coordinate within
+one event loop. Use managed operations for writes from multiple processes.
+The first managed requests wait for any standalone rollback and can then
+acquire their own input leases concurrently. Cancellation waits for pending
+SQL writes and any required restoration of relations and vectors.
 
 Extraction limits count distinct entities by type and trimmed, lowercased
 name. A single character is valid. If the provider request is split for

@@ -8,11 +8,40 @@ from weakref import WeakValueDictionary
 
 from aimlab.sag._sqlite_write_guard import sqlite_coordination_path, sqlite_write_guard
 
-_commit_locks: WeakValueDictionary[tuple[Any, ...], asyncio.Lock] = WeakValueDictionary()
+
+class _StageGate:
+    """Let first admissions race in SQL, but exclude standalone snapshots and rollback."""
+
+    def __init__(self) -> None:
+        self._entry = asyncio.Lock()
+        self._stage = asyncio.Lock()
+        self._admissions = 0
+
+    @asynccontextmanager
+    async def hold(self, *, shared_admission: bool) -> AsyncIterator[None]:
+        # A queued writer holds entry while waiting for the last admission.
+        # Exits never wait on entry, including cancellation during a transaction.
+        async with self._entry:
+            if not shared_admission or not self._admissions:
+                await self._stage.acquire()
+            if shared_admission:
+                self._admissions += 1
+        try:
+            yield
+        finally:
+            if shared_admission:
+                self._admissions -= 1
+            if not self._admissions:
+                self._stage.release()
+
+
+_commit_gates: WeakValueDictionary[tuple[Any, ...], _StageGate] = WeakValueDictionary()
 
 
 @asynccontextmanager
-async def standalone_commit_guard(session_factory: Any, data_source_id: str) -> AsyncIterator[None]:
+async def standalone_commit_guard(
+    session_factory: Any, data_source_id: str, *, shared_admission: bool = False
+) -> AsyncIterator[None]:
     """Serialize standalone snapshots and compensation for a shared entity namespace.
 
     SQLite's separate guard also covers other engines and processes on the file.
@@ -37,5 +66,6 @@ async def standalone_commit_guard(session_factory: Any, data_source_id: str) -> 
         else id(session_factory)
     )
     key = (asyncio.get_running_loop(), database, data_source_id)
-    async with _commit_locks.setdefault(key, asyncio.Lock()):
+    gate = _commit_gates.setdefault(key, _StageGate())
+    async with gate.hold(shared_admission=shared_admission):
         yield
