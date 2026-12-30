@@ -343,7 +343,7 @@ async def test_all_vector_providers_expose_the_same_neutral_contract(provider: s
             assert dimensions == 2
             self.schema_names.add(name)
 
-        async def refresh_indexes(self, indexes):
+        async def refresh_indexes(self, indexes, *, allow_missing=False):
             self.refreshed_indexes = tuple(indexes)
 
     store = registry.create_vector_store(provider)

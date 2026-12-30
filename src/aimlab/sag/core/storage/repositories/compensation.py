@@ -19,6 +19,9 @@ async def capture_vector_snapshots(
     async def snapshot(repository: Any, ids: Sequence[str]) -> list[Any]:
         if not ids:
             return []
+        refresh = getattr(repository.vector_store, "_refresh_for_update", None)
+        if refresh is not None:
+            await refresh(repository.INDEX_NAME)
         return list(await repository.vector_store.get_many(repository.INDEX_NAME, list(ids)))
 
     return list(await asyncio.gather(*(snapshot(repository, ids) for repository, ids in groups)))
@@ -34,14 +37,11 @@ async def restore_vector_snapshots(
     for (repository, ids), records in zip(groups, snapshots, strict=True):
         if ids:
             try:
-                current = await repository.vector_store.get_many(repository.INDEX_NAME, list(ids))
-                current_ids = [record.id for record in current]
-                if current_ids:
-                    deleted = await repository.vector_store.delete(
-                        repository.INDEX_NAME, current_ids
-                    )
-                    if deleted.failed_items:
-                        errors.append(f"{repository.INDEX_NAME}.cleanup_failed_items")
+                # Delete is idempotent. Filtering through an ordinary search
+                # first would miss writes that have not become visible yet.
+                deleted = await repository.vector_store.delete(repository.INDEX_NAME, list(ids))
+                if deleted.failed_items:
+                    errors.append(f"{repository.INDEX_NAME}.cleanup_failed_items")
             except Exception as exc:
                 errors.append(f"{repository.INDEX_NAME}.cleanup_exception({safe_error_type(exc)})")
         if records:
@@ -51,6 +51,7 @@ async def restore_vector_snapshots(
                 )
                 if restored.failed_items:
                     errors.append(f"{repository.INDEX_NAME}.restore_failed_items")
+                await repository.vector_store.publish((repository.INDEX_NAME,))
             except Exception as exc:
                 errors.append(f"{repository.INDEX_NAME}.restore_exception({safe_error_type(exc)})")
     return errors

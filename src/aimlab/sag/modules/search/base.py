@@ -56,6 +56,7 @@ class _SearchExecutionState:
     seen_event_ids: set[str] = field(default_factory=set)
     event_score_cache: dict[str, float] = field(default_factory=dict)
     event_score_components: dict[str, dict[str, float]] = field(default_factory=dict)
+    llm_rank_only: bool = False
     recall_channels: dict[str, list[str]] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
     stage_stats: dict[str, Any] = field(default_factory=dict)
@@ -729,7 +730,10 @@ class BaseGraphSearchExecutor:
         for candidate_id in candidate_ids:
             score = state.event_score_components.get(candidate_id, {}).get("vector", 0.0)
             if not score:
-                score = state.candidates.pool_score(candidate_id) or 0.0
+                pooled_score = state.candidates.pool_score(candidate_id)
+                if pooled_score is not None:
+                    score = pooled_score
+                    state.event_score_components.setdefault(candidate_id, {})["vector"] = score
             vector_scores[candidate_id] = score
         candidate_limit = plan.ranking.candidate_limit or len(vector_scores)
         coarse_ids = _sort_scores(vector_scores)[:candidate_limit]
@@ -884,6 +888,7 @@ class BaseGraphSearchExecutor:
                     "fallback_reason": f"{exc.code}",
                 },
             )
+        state.llm_rank_only = component == "llm" and not scores
         for event_id, score in scores.items():
             state.event_score_components.setdefault(event_id, {})[component] = score
         return ranked_ids, scores, {"method": method, "fallback_reason": None}
@@ -1057,6 +1062,10 @@ class BaseGraphSearchExecutor:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 raise TimeoutError
+            # On coarse clocks, subtracting the same tick used to set the
+            # deadline can round a fractional budget slightly above its cap.
+            if plan.ranking.timeout_seconds is not None:
+                remaining = min(remaining, plan.ranking.timeout_seconds)
             call_options["timeout"] = remaining
         try:
             response = _response_dict(
@@ -1195,7 +1204,10 @@ class BaseGraphSearchExecutor:
     ) -> tuple[SearchHit, ...]:
         # 事项去重到 chunk 后数量会缩水（父事项无 chunk_id、多事项同 chunk），需要补齐到 top_k。
         chunks = await self._hydrator.chunks_from_events(
-            final_event_ids, scores, components=state.event_score_components
+            final_event_ids,
+            scores,
+            components=state.event_score_components,
+            llm_rank_only=state.llm_rank_only,
         )
         deficit = plan.top_k - len(chunks)
         if deficit <= 0:
@@ -1214,6 +1226,7 @@ class BaseGraphSearchExecutor:
                     final_event_ids + extra_event_ids,
                     scores,
                     components=state.event_score_components,
+                    llm_rank_only=state.llm_rank_only,
                 )
             )[: plan.top_k]
             logger.info(

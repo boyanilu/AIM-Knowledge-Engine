@@ -67,7 +67,8 @@ local file. For a network database, standalone stages coordinate within
 one event loop. Use managed operations for writes from multiple processes.
 The first managed requests wait for any standalone rollback and can then
 acquire their own input leases concurrently. Cancellation waits for pending
-SQL writes and any required restoration of relations and vectors.
+SQL writes, dispatched Elasticsearch writes and any required restoration of
+relations and vectors.
 
 Extraction limits count distinct entities by type and trimmed, lowercased
 name. A single character is valid. If the provider request is split for
@@ -113,7 +114,9 @@ of a rejected event moves to the closest retained ancestor or becomes a root.
   `include_ranked_candidates=True` shows up to 20 candidates before the final limit.
 - RRF hits keep the reciprocal rank sum in `hit.score`. For events and their
   chunks, `hit.metadata["score_source"] == "rrf"` identifies this scale.
-  `vector_score` in the same metadata gives the winning event's query similarity
+  When an LLM selects by rank alone, `hit.score` remains `None` and
+  `hit.metadata["score_source"] == "llm"` identifies the model order.
+  For both kinds of ranking, `vector_score` gives the winning event's query similarity
   when available, on the engine's `(1 + cosine) / 2` scale. Direct chunk
   supplements retain their own vector score and
   `recall_channel="query_chunk_fallback"`.
@@ -270,10 +273,18 @@ contain the other. In the default layout, pass the original configuration
 with `data_dir/lancedb` to `discard_vector_generation`. Hosts with custom
 layouts manage local directory retirement themselves.
 
-For Elasticsearch, keep `_source` enabled for all declared fields. A first
-write needs a known embedding width or at least one valid vector to establish
-the mapping. After that, individual vector fields may be null. Searches and
-refreshes report partial shard failures to the caller.
+When provisioning server indexes with `DataEngine.init_schema()`, set
+`embedding.schema_dimensions` (`EMBEDDING_SCHEMA_DIMENSIONS`) to the vector
+width returned by your model. Missing widths are reported before table
+creation. Existing complete indexes and local LanceDB can be opened without
+that setting. The request parameter `request_dimensions` is independent.
+
+For Elasticsearch, keep `_source` enabled for all declared fields. Direct
+adapter writes need a known width or at least one valid vector to establish
+the mapping. After that, individual vector fields may be null. Before taking
+a rollback snapshot or looking up document routing for deletion, the engine
+refreshes the affected index. Searches and refreshes report partial shard
+failures to the caller.
 
 In `read_vector_batches`, use vector column names for both `fields` and
 `required_fields`. The latter omits rows with nulls in the named columns.

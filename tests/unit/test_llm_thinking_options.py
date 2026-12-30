@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 from aimlab.sag.core.ai.litellm_client import LiteLLMClient
@@ -74,6 +75,31 @@ async def test_openai_transport_includes_qwen_disable_switch(
     await client.chat([LLMMessage(role=LLMRole.USER, content="hi")])
 
     assert captured["extra_body"] == {"enable_thinking": False}
+
+
+async def test_litellm_respects_per_call_ranking_budget_without_changing_defaults(
+    monkeypatch: Any,
+) -> None:
+    calls = []
+
+    async def chunks():
+        yield SimpleNamespace(choices=[SimpleNamespace(delta=_Message())])
+
+    async def complete(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return chunks() if kwargs.get("stream") else _Response()
+
+    monkeypatch.setattr(
+        "aimlab.sag.core.ai.litellm_client._load_litellm",
+        lambda: SimpleNamespace(acompletion=complete),
+    )
+    client = LiteLLMClient(_config(model="qwen3.6-flash", enable_think=False))
+    messages = [LLMMessage(role=LLMRole.USER, content="hi")]
+    assert (await client.chat(messages, timeout=0.75)).content == "ok"
+    assert [item async for item in client.chat_stream(messages, timeout=1.25)] == [("ok", None)]
+    await client.chat(messages)
+    assert [call["timeout"] for call in calls] == [0.75, 1.25, client.config.timeout]
+    assert all(call["num_retries"] == 0 for call in calls)
 
 
 class _Message:
