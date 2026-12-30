@@ -7,18 +7,19 @@ import hashlib
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
-from sqlalchemy import and_, or_, select, true, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag._extraction_progress import extraction_progress_summary
 from aimlab.sag._sqlite_write_guard import sqlite_coordination_path, sqlite_write_guard
+from aimlab.sag._stage_commit import standalone_commit_guard
 from aimlab.sag.db import (
     DataSource,
     SAGDataSourceManifest,
@@ -118,16 +119,66 @@ def _terminal_request_payload(row: SAGOperation) -> dict[str, Any]:
     return payload
 
 
+def _process_success(
+    row: SAGOperation,
+    now: datetime,
+    result_payload: dict[str, Any],
+    generation_id: str | None,
+    identity: str | None,
+) -> dict[str, Any]:
+    terminal = _terminal_request_payload(row)
+    if identity is not None:
+        terminal["publication_identity"] = identity
+    return {
+        "status": OperationStatus.SUCCEEDED.value,
+        "checkpoint": OperationCheckpoint.READY.value,
+        "generation_id": generation_id,
+        "result_payload": result_payload,
+        "request_payload": terminal,
+        "work_payload": None,
+        "retryable": None,
+        "error_code": None,
+        "error_message": None,
+        "owner_id": None,
+        "heartbeat_at": now,
+        "lease_expires_at": None,
+        "updated_time": now,
+    }
+
+
 def _isolation_scope(kind: str, data_source_id: str, source_id: str | None = None) -> str:
     # Old and new workers must address the same persisted fence.
     identity = json.dumps([data_source_id, source_id], separators=(",", ":"))
     return f"zleap-sag:{kind}:{hashlib.sha256(identity.encode()).hexdigest()}"
 
 
-def _requires_execution_attempt(request: Any) -> bool:
-    return (
-        request.context.isolation is not None or getattr(request, "reuse_options", None) is not None
+def _unfinished_operation() -> Any:
+    return or_(
+        SAGOperation.status.in_(["accepted", "running"]),
+        and_(SAGOperation.status == "failed", SAGOperation.retryable.is_(True)),
     )
+
+
+async def guard_event_cascade(session: Any, *scope: Any, detach: bool = False) -> None:
+    """Forbid cascades into a different input or a still-visible generation."""
+    from aimlab.sag.db import SourceEvent
+
+    owned_ids = select(SourceEvent.id).where(*scope).correlate(None)
+    external_child = await session.scalar(
+        select(SourceEvent.id)
+        .where(SourceEvent.parent_id.in_(owned_ids), SourceEvent.id.not_in(owned_ids))
+        .limit(1)
+    )
+    if external_child is not None:
+        raise OperationConflictError("an event outside the deletion scope references its parent")
+    if detach:
+        # Generation replacement deletes the complete scoped set in this
+        # transaction. Break cycles and avoid database recursion limits.
+        await session.execute(
+            update(SourceEvent)
+            .where(*scope, SourceEvent.parent_id.is_not(None))
+            .values(parent_id=None, updated_time=SourceEvent.updated_time)
+        )
 
 
 def _request_fence_scope(request: Any) -> str:
@@ -160,10 +211,17 @@ class DeleteBatch:
     event_ids: tuple[str, ...] = ()
     association_ids: tuple[str, ...] = ()
     entity_ids: tuple[str, ...] = ()
+    parent_link_ids: tuple[str, ...] = ()
 
     @property
     def empty(self) -> bool:
-        return not (self.chunk_ids or self.event_ids or self.association_ids or self.entity_ids)
+        return not (
+            self.chunk_ids
+            or self.event_ids
+            or self.association_ids
+            or self.entity_ids
+            or self.parent_link_ids
+        )
 
 
 _DELETE_BATCH_SIZE = 500
@@ -304,12 +362,11 @@ class OperationStore:
     async def _guard_delete_execution(
         self, session: Any, row: SAGOperation, request: Any, execution_attempt: int | None
     ) -> None:
-        if request.context.isolation is None:
-            await self._assert_owner_and_fence(session, row, request.context.owner_id)
-        else:
-            if execution_attempt is None:
-                raise OperationConflictError("delete execution attempt is required")
-            await self.guard_execution(session, request, execution_attempt=execution_attempt)
+        if execution_attempt is None:
+            raise OperationConflictError("delete execution attempt is required")
+        if row.attempts != execution_attempt:
+            raise ResourceBusyError("delete execution attempt changed")
+        await self.guard_execution(session, request, execution_attempt=execution_attempt)
 
     async def replay_process(self, request: ProcessSourceRequest) -> OperationExecution | None:
         """Validate an existing command without creating or changing durable state."""
@@ -474,21 +531,30 @@ class OperationStore:
                     input_fingerprint=input_fingerprint,
                 )
                 return self._public(existing)
+            standalone_allowed = True
             if request.context.isolation is not None:
                 parent = await session.get(
                     SAGFence, _isolation_scope("delete-epoch", self._data_source_id)
                 )
                 if parent is not None:
                     await self._assert_range_delete_admission(session, request, parent)
-        return await self._begin_guarded(
-            request,
-            operation_type=operation_type,
-            source_id=source_id,
-            generation_id=generation_id,
-            provision_source=provision_source,
-            runtime_fingerprint=runtime_fingerprint,
-            input_fingerprint=input_fingerprint,
-        )
+                    standalone_allowed = False
+        # First adoption must wait for standalone compensation. Once input
+        # isolation is active, standalone writes have already been disabled.
+        async with (
+            standalone_commit_guard(self._session_factory, self._data_source_id)
+            if standalone_allowed
+            else nullcontext()
+        ):
+            return await self._begin_guarded(
+                request,
+                operation_type=operation_type,
+                source_id=source_id,
+                generation_id=generation_id,
+                provision_source=provision_source,
+                runtime_fingerprint=runtime_fingerprint,
+                input_fingerprint=input_fingerprint,
+            )
 
     @_coordinate_sqlite_write
     async def _begin_guarded(
@@ -744,10 +810,27 @@ class OperationStore:
             .values(updated_time=DataSource.updated_time)
         )
 
-    async def guard_stage_write(self, session: Any) -> None:
+    async def guard_stage_write(self, session: Any, *, source_id: str | None = None) -> None:
         """Protect an unmanaged stage transaction from racing first adoption."""
         await self._lock_range_admission(session)
         await self._assert_legacy_allowed(session)
+        if source_id is not None and await self.is_managed_source(session, source_id):
+            raise OperationConflictError("this source requires process_source for managed writes")
+
+    async def is_managed_source(self, session: Any, source_id: str) -> bool:
+        manifest = await session.get(SAGSourceManifest, (self._data_source_id, source_id))
+        if manifest is not None:
+            return True
+        pending = await session.scalar(
+            select(SAGOperation.operation_id)
+            .where(
+                SAGOperation.data_source_id == self._data_source_id,
+                or_(SAGOperation.source_id == source_id, SAGOperation.source_id.is_(None)),
+                _unfinished_operation(),
+            )
+            .limit(1)
+        )
+        return pending is not None
 
     async def _prepare_input_guard(self, session: Any, request: Any) -> dict[str, int]:
         """Serialize adoption with legacy admission; retain a range deletion high-water mark."""
@@ -766,10 +849,7 @@ class OperationStore:
                     .where(
                         SAGOperation.data_source_id == self._data_source_id,
                         SAGOperation.fence_scope == self._data_source_id,
-                        or_(
-                            SAGOperation.status.in_(["accepted", "running"]),
-                            and_(SAGOperation.status == "failed", SAGOperation.retryable.is_(True)),
-                        ),
+                        _unfinished_operation(),
                     )
                     .limit(1)
                 )
@@ -789,6 +869,24 @@ class OperationStore:
             parent.fence_token += 1
             parent.operation_id = request.context.operation_id
             parent.updated_time = now
+            # Advancing the epoch also invalidates deliveries interrupted between
+            # acceptance and claim. Retire them in the same admission transaction.
+            await session.execute(
+                update(SAGOperation)
+                .where(
+                    SAGOperation.data_source_id == self._data_source_id,
+                    _unfinished_operation(),
+                )
+                .values(
+                    status=OperationStatus.FAILED.value,
+                    retryable=False,
+                    error_code="stale_fence",
+                    error_message="operation was superseded by range deletion",
+                    owner_id=None,
+                    lease_expires_at=None,
+                    updated_time=now,
+                )
+            )
         return {"delete_epoch": parent.fence_token}
 
     async def _assert_range_delete_admission(
@@ -840,7 +938,9 @@ class OperationStore:
                 raise OperationConflictError("fence token is already owned by another operation")
             return
 
-        prior = await self._get_scoped_operation(session, fence.operation_id)
+        prior = await self._get_scoped_operation(
+            session, fence.operation_id, for_update=True, lock_admission=False
+        )
         if (
             prior is not None
             and prior.status == OperationStatus.RUNNING.value
@@ -852,16 +952,30 @@ class OperationStore:
                 "previous fenced operation still owns an active execution lease"
             )
         if prior is not None and prior.status != OperationStatus.SUCCEEDED.value:
-            # A higher namespace fence permanently prevents exact continuation of
-            # the older mutation.  Persist that fact so its invisible generation
-            # becomes eligible for deterministic reconciliation.
-            prior.status = OperationStatus.FAILED.value
-            prior.error_code = "stale_fence"
-            prior.error_message = "operation was superseded by a higher namespace fence"
-            prior.retryable = False
-            prior.owner_id = None
-            prior.lease_expires_at = None
-            prior.updated_time = now
+            # A non-retryable receipt is historical. Record the successor without
+            # replacing the original failure or advancing its terminal timestamp.
+            values: dict[str, Any] = {
+                "result_payload": {
+                    **(prior.result_payload or {}),
+                    "superseded_by": context.operation_id,
+                },
+                "updated_time": SAGOperation.updated_time,
+            }
+            if prior.status != OperationStatus.FAILED.value or prior.retryable:
+                values.update(
+                    status=OperationStatus.FAILED.value,
+                    error_code="stale_fence",
+                    error_message="operation was superseded by a higher namespace fence",
+                    retryable=False,
+                    owner_id=None,
+                    lease_expires_at=None,
+                    updated_time=now,
+                )
+            await session.execute(
+                update(SAGOperation)
+                .where(SAGOperation.operation_id == prior.operation_id)
+                .values(**values)
+            )
         fence.fence_token = context.fence_token
         fence.operation_id = context.operation_id
         fence.updated_time = now
@@ -922,7 +1036,7 @@ class OperationStore:
                 SAGOperation.operation_id == context.operation_id,
                 SAGOperation.data_source_id == self._data_source_id,
                 eligible,
-                self._fence_condition(request) if context.isolation is not None else true(),
+                self._fence_condition(request),
             )
             if context.deadline_at is not None and context.deadline_at <= _aware(now):
                 # Deadlines belong to deliveries. A late duplicate cannot revoke a
@@ -973,7 +1087,7 @@ class OperationStore:
         self, request: Any, *, execution_attempt: int | None = None
     ) -> OperationResult:
         context = request.context
-        if context.isolation is not None and execution_attempt is None:
+        if execution_attempt is None:
             raise OperationConflictError("heartbeat execution attempt is required")
         async with self._session_factory() as session:
             row = await self._get_scoped_operation(
@@ -992,7 +1106,7 @@ class OperationStore:
             # Lock only this operation. Sample live time after any wait on its
             # own vector guard so a delayed heartbeat cannot shorten the lease.
             await self._assert_owner_and_fence(session, row, context.owner_id, lock_input=False)
-            if execution_attempt is not None and row.attempts != execution_attempt:
+            if row.attempts != execution_attempt:
                 raise ResourceBusyError("heartbeat execution attempt changed")
             now = await database_utcnow(session)
             heartbeat = await session.execute(
@@ -1007,9 +1121,7 @@ class OperationStore:
                     or_(
                         SAGOperation.lease_expires_at.is_(None), SAGOperation.lease_expires_at > now
                     ),
-                    SAGOperation.attempts == execution_attempt
-                    if execution_attempt is not None
-                    else true(),
+                    SAGOperation.attempts == execution_attempt,
                     self._fence_condition(request),
                 )
                 .values(
@@ -1488,9 +1600,7 @@ class OperationStore:
                     SAGOperation.owner_id == context.owner_id,
                     SAGOperation.attempts == execution_attempt,
                     SAGOperation.fence_token == context.fence_token,
-                    self._fence_condition(request)
-                    if _requires_execution_attempt(request)
-                    else true(),
+                    self._fence_condition(request),
                     SAGOperation.lease_expires_at > now,
                 )
                 .values(work_payload=work, updated_time=now)
@@ -1499,6 +1609,44 @@ class OperationStore:
                 raise ResourceBusyError("operation execution changed before chunk checkpoint")
             await session.commit()
             return progress
+
+    async def _reuse_publication(
+        self, session: Any, row: SAGOperation, identity: str, now: datetime
+    ) -> dict[str, Any] | None:
+        """Reuse a matching published receipt without rewriting its chunks or events."""
+        manifest = await session.get(SAGSourceManifest, (self._data_source_id, row.source_id))
+        if manifest is None or manifest.status != "ready" or not manifest.active_generation_id:
+            return None
+        previous = await self._get_scoped_operation(session, manifest.operation_id)
+        if (
+            previous is None
+            or previous.status != OperationStatus.SUCCEEDED.value
+            or previous.source_id != row.source_id
+            or previous.generation_id != manifest.active_generation_id
+            or previous.request_payload.get("publication_identity") != identity
+            or not previous.result_payload
+        ):
+            return None
+        result = dict(previous.result_payload)
+        result["reused_from_operation_id"] = previous.operation_id
+        ref = dict(result["chunk_ref"])
+        ref["stats"] = {**ref.get("stats", {}), "relation_reused": True}
+        result["chunk_ref"] = ref
+        if progress := result.get("extraction_progress"):
+            reused_progress = {
+                **progress,
+                "resume_token": row.operation_id,
+                "generation_attempts": 0,
+                "token_usage": None,
+            }
+            result["extraction_progress"] = reused_progress
+            event_ref = dict(result["event_ref"])
+            event_ref["stats"] = {
+                **event_ref.get("stats", {}),
+                "extraction_progress": reused_progress,
+            }
+            result["event_ref"] = event_ref
+        return _process_success(row, now, result, manifest.active_generation_id, identity)
 
     @_coordinate_sqlite_write
     async def checkpoint(
@@ -1521,57 +1669,58 @@ class OperationStore:
                 raise OperationConflictError("operation does not exist")
             await self._assert_owner_and_fence(session, row, context.owner_id)
             now = await database_utcnow(session)
-            if _requires_execution_attempt(request):
-                previous = {
-                    OperationCheckpoint.PARSED: OperationCheckpoint.ACCEPTED,
-                    OperationCheckpoint.CHUNKED: OperationCheckpoint.PARSED,
-                    OperationCheckpoint.INDEXED: OperationCheckpoint.CHUNKED,
-                    OperationCheckpoint.EXTRACT_PREPARED: OperationCheckpoint.INDEXED,
-                    OperationCheckpoint.EXTRACTED: OperationCheckpoint.EXTRACT_PREPARED,
-                }.get(checkpoint)
-                if execution_attempt is None or row.attempts != execution_attempt:
-                    raise OperationConflictError("stage execution attempt changed")
-                if previous is not None and row.checkpoint != previous.value:
-                    raise OperationConflictError("stage checkpoint changed")
-                if "reuse_state" in (row.work_payload or {}):
-                    work_payload = {
-                        **work_payload,
-                        "reuse_state": (row.work_payload or {})["reuse_state"],
-                    }
-                if artifact_updates:
-                    await self._merge_reuse_artifacts(
-                        session, request, row.generation_id, artifact_updates
-                    )
-                written = await session.execute(
-                    update(SAGOperation)
-                    .where(
-                        SAGOperation.operation_id == row.operation_id,
-                        SAGOperation.data_source_id == self._data_source_id,
-                        SAGOperation.status == OperationStatus.RUNNING.value,
-                        SAGOperation.checkpoint == row.checkpoint,
-                        SAGOperation.owner_id == context.owner_id,
-                        SAGOperation.attempts == row.attempts,
-                        SAGOperation.fence_token == context.fence_token,
-                        self._fence_condition(request),
-                        SAGOperation.lease_expires_at > now,
-                    )
-                    .values(
-                        checkpoint=checkpoint.value,
-                        work_payload=work_payload,
-                        heartbeat_at=now,
-                        lease_expires_at=now + timedelta(seconds=context.lease_seconds),
-                        updated_time=now,
-                    )
+            previous = {
+                OperationCheckpoint.PARSED: OperationCheckpoint.ACCEPTED,
+                OperationCheckpoint.CHUNKED: OperationCheckpoint.PARSED,
+                OperationCheckpoint.INDEXED: OperationCheckpoint.CHUNKED,
+                OperationCheckpoint.EXTRACT_PREPARED: OperationCheckpoint.INDEXED,
+                OperationCheckpoint.EXTRACTED: OperationCheckpoint.EXTRACT_PREPARED,
+            }.get(checkpoint)
+            if execution_attempt is None or row.attempts != execution_attempt:
+                raise OperationConflictError("stage execution attempt changed")
+            if previous is None or row.checkpoint != previous.value:
+                raise OperationConflictError("stage checkpoint changed")
+            if "reuse_state" in (row.work_payload or {}):
+                work_payload = {
+                    **work_payload,
+                    "reuse_state": (row.work_payload or {})["reuse_state"],
+                }
+            if artifact_updates:
+                await self._merge_reuse_artifacts(
+                    session, request, row.generation_id, artifact_updates
                 )
-                if written.rowcount != 1:
-                    raise ResourceBusyError("stage execution changed")
-            else:
-                row.status = OperationStatus.RUNNING.value
-                row.checkpoint = checkpoint.value
-                row.work_payload = work_payload
-                row.heartbeat_at = now
-                row.lease_expires_at = now + timedelta(seconds=context.lease_seconds)
-                row.updated_time = now
+            values = None
+            if (
+                checkpoint == OperationCheckpoint.CHUNKED
+                and request.index_options.replace_policy == "reuse_if_same"
+                and (identity := work_payload.get("publication_identity"))
+            ):
+                values = await self._reuse_publication(session, row, identity, now)
+            if values is None:
+                values = {
+                    "checkpoint": checkpoint.value,
+                    "work_payload": work_payload,
+                    "heartbeat_at": now,
+                    "lease_expires_at": now + timedelta(seconds=context.lease_seconds),
+                    "updated_time": now,
+                }
+            written = await session.execute(
+                update(SAGOperation)
+                .where(
+                    SAGOperation.operation_id == row.operation_id,
+                    SAGOperation.data_source_id == self._data_source_id,
+                    SAGOperation.status == OperationStatus.RUNNING.value,
+                    SAGOperation.checkpoint == row.checkpoint,
+                    SAGOperation.owner_id == context.owner_id,
+                    SAGOperation.attempts == row.attempts,
+                    SAGOperation.fence_token == context.fence_token,
+                    self._fence_condition(request),
+                    SAGOperation.lease_expires_at > now,
+                )
+                .values(**values)
+            )
+            if written.rowcount != 1:
+                raise ResourceBusyError("stage execution changed")
             result = self._public(row)
             await session.commit()
             return result
@@ -1604,39 +1753,48 @@ class OperationStore:
                 raise OperationConflictError("operation does not exist")
             await self._assert_owner_and_fence(session, row, context.owner_id)
             now = await database_utcnow(session)
-            if _requires_execution_attempt(request):
-                if execution_attempt is None or row.attempts != execution_attempt:
-                    raise OperationConflictError("publication execution attempt changed")
-                written = await session.execute(
-                    update(SAGOperation)
-                    .where(
-                        SAGOperation.operation_id == row.operation_id,
-                        SAGOperation.data_source_id == self._data_source_id,
-                        SAGOperation.status == OperationStatus.RUNNING.value,
-                        SAGOperation.checkpoint == OperationCheckpoint.EXTRACTED.value,
-                        SAGOperation.owner_id == context.owner_id,
-                        SAGOperation.attempts == row.attempts,
-                        SAGOperation.fence_token == context.fence_token,
-                        self._fence_condition(request),
-                        SAGOperation.lease_expires_at > now,
-                    )
-                    .values(
-                        status=OperationStatus.SUCCEEDED.value,
-                        checkpoint=OperationCheckpoint.READY.value,
-                        result_payload=result_payload,
-                        request_payload=_terminal_request_payload(row),
-                        work_payload=None,
-                        retryable=None,
-                        error_code=None,
-                        error_message=None,
-                        owner_id=None,
-                        heartbeat_at=now,
-                        lease_expires_at=None,
-                        updated_time=now,
+            if execution_attempt is None or row.attempts != execution_attempt:
+                raise OperationConflictError("publication execution attempt changed")
+            written = await session.execute(
+                update(SAGOperation)
+                .where(
+                    SAGOperation.operation_id == row.operation_id,
+                    SAGOperation.data_source_id == self._data_source_id,
+                    SAGOperation.status == OperationStatus.RUNNING.value,
+                    SAGOperation.checkpoint == OperationCheckpoint.EXTRACTED.value,
+                    SAGOperation.owner_id == context.owner_id,
+                    SAGOperation.attempts == row.attempts,
+                    SAGOperation.fence_token == context.fence_token,
+                    self._fence_condition(request),
+                    SAGOperation.lease_expires_at > now,
+                )
+                .values(
+                    **_process_success(
+                        row,
+                        now,
+                        result_payload,
+                        row.generation_id,
+                        work_payload.get("publication_identity"),
                     )
                 )
-                if written.rowcount != 1:
-                    raise ResourceBusyError("publication execution changed")
+            )
+            if written.rowcount != 1:
+                raise ResourceBusyError("publication execution changed")
+            # Older checkpoints already wrote the carrier while indexing.
+            # New operations move it and the generation pointer atomically.
+            if "carrier" in work_payload:
+                from aimlab.sag._source_carrier import CarrierUpdate
+
+                assert row.generation_id is not None
+                await CarrierUpdate(**work_payload["carrier"]).publish(
+                    session,
+                    descriptor,
+                    generation_id=row.generation_id,
+                    source_version=source_version,
+                    chunk_version=chunk_version,
+                    contract_version=work_payload["chunk_ref"]["contract_version"],
+                    chunk_count=chunk_count,
+                )
             source_manifest = await session.get(
                 SAGSourceManifest,
                 (self._data_source_id, descriptor.source_id),
@@ -1706,19 +1864,6 @@ class OperationStore:
                 data_manifest.deleted_time = None
                 data_manifest.updated_time = now
 
-            if not _requires_execution_attempt(request):
-                row.status = OperationStatus.SUCCEEDED.value
-                row.checkpoint = OperationCheckpoint.READY.value
-                row.result_payload = result_payload
-                row.request_payload = _terminal_request_payload(row)
-                row.work_payload = None
-                row.retryable = None
-                row.error_code = None
-                row.error_message = None
-                row.owner_id = None
-                row.heartbeat_at = now
-                row.lease_expires_at = None
-                row.updated_time = now
             result = self._public(row)
             await session.commit()
             return result
@@ -1737,6 +1882,7 @@ class OperationStore:
             Article,
             ChatConversation,
             DataSource,
+            SourceEvent,
         )
 
         context = request.context
@@ -1754,6 +1900,10 @@ class OperationStore:
 
             now = await database_utcnow(session)
             source_id = getattr(request, "source_id", None)
+            event_scope = [SourceEvent.data_source_id == self._data_source_id]
+            if source_id is not None:
+                event_scope.append(SourceEvent.source_id == source_id)
+            await guard_event_cascade(session, *event_scope)
             if source_id is None:
                 data_source = await session.get(DataSource, self._data_source_id)
                 existed = data_source is not None
@@ -1796,7 +1946,11 @@ class OperationStore:
                     )
                 ).first()
                 manifest = await session.get(SAGSourceManifest, (self._data_source_id, source_id))
-                existed = article is not None or conversation is not None or manifest is not None
+                existed = (
+                    article is not None
+                    or conversation is not None
+                    or (manifest is not None and manifest.status == "ready")
+                )
                 source_type = (
                     manifest.source_type
                     if manifest is not None
@@ -1899,21 +2053,29 @@ class OperationStore:
                 event_scope.append(SourceEvent.source_id == source_id)
                 chunk_scope.append(SourceChunk.source_id == source_id)
 
-            association_ids = tuple(
-                str(item)
-                for item in (
-                    await session.scalars(
-                        select(EventEntity.id)
-                        .join(SourceEvent, SourceEvent.id == EventEntity.event_id)
-                        .where(*event_scope)
-                        .order_by(EventEntity.id)
-                        .limit(batch_limit)
-                    )
-                ).all()
+            associations = (
+                await session.execute(
+                    select(EventEntity.id, EventEntity.entity_id)
+                    .join(SourceEvent, SourceEvent.id == EventEntity.event_id)
+                    .where(*event_scope)
+                    .order_by(EventEntity.id)
+                    .limit(batch_limit)
+                )
+            ).all()
+            association_ids = tuple(str(item.id) for item in associations)
+            # Never let FK cascades retire children or associations that were
+            # absent from this batch's vector and entity retirement lists.
+            parent_link_ids = tuple(
+                await session.scalars(
+                    select(SourceEvent.id)
+                    .where(*event_scope, SourceEvent.parent_id.is_not(None))
+                    .order_by(SourceEvent.id)
+                    .limit(batch_limit)
+                )
             )
-            event_ids = tuple(
-                str(item)
-                for item in (
+            event_ids = ()
+            if not parent_link_ids:
+                event_ids = tuple(
                     await session.scalars(
                         select(SourceEvent.id)
                         .where(
@@ -1925,8 +2087,7 @@ class OperationStore:
                         .order_by(SourceEvent.id)
                         .limit(batch_limit)
                     )
-                ).all()
-            )
+                )
             chunk_ids = tuple(
                 str(item)
                 for item in (
@@ -1938,9 +2099,12 @@ class OperationStore:
                     )
                 ).all()
             )
-            entity_ids = tuple(
-                str(item)
-                for item in (
+            if source_id is not None:
+                # Only associations removed by this batch can create new orphans.
+                # Both vector and SQL retirement recheck surviving references.
+                entity_ids = tuple(dict.fromkeys(str(item.entity_id) for item in associations))
+            else:
+                entity_ids = tuple(
                     await session.scalars(
                         select(Entity.id)
                         .where(
@@ -1952,13 +2116,13 @@ class OperationStore:
                         .order_by(Entity.id)
                         .limit(batch_limit)
                     )
-                ).all()
-            )
+                )
             return DeleteBatch(
                 chunk_ids=chunk_ids,
                 event_ids=event_ids,
                 association_ids=association_ids,
                 entity_ids=entity_ids,
+                parent_link_ids=parent_link_ids,
             )
 
     @_coordinate_sqlite_write
@@ -2011,7 +2175,20 @@ class OperationStore:
                 )
                 deleted_associations = max(int(result.rowcount or 0), 0)
             deleted_events = 0
+            if batch.parent_link_ids:
+                await session.execute(
+                    update(SourceEvent)
+                    .where(*event_scope, SourceEvent.id.in_(batch.parent_link_ids))
+                    .values(parent_id=None, updated_time=SourceEvent.updated_time)
+                )
             if batch.event_ids:
+                child = await session.scalar(
+                    select(SourceEvent.id)
+                    .where(SourceEvent.parent_id.in_(batch.event_ids))
+                    .limit(1)
+                )
+                if child is not None:
+                    raise OperationConflictError("event hierarchy changed during deletion")
                 result = await session.execute(
                     delete(SourceEvent).where(
                         SourceEvent.id.in_(batch.event_ids),
@@ -2394,14 +2571,14 @@ class OperationStore:
             row = await self._get_scoped_operation(session, operation_id, for_update=True)
             if row is None:
                 raise OperationConflictError("operation does not exist")
-            if row.status == OperationStatus.SUCCEEDED.value:
+            if row.status != OperationStatus.RUNNING.value:
+                # A takeover or expiry can have already retired this attempt.
                 return self._public(row)
-            if code == "cancelled" and row.status != OperationStatus.RUNNING.value:
-                # A fence takeover can have already retired this attempt.
-                return self._public(row)
-            if execution_attempt is not None and row.attempts != execution_attempt:
+            if execution_attempt is None or owner_id is None:
+                raise OperationConflictError("failure requires an owner and execution attempt")
+            if row.attempts != execution_attempt:
                 raise ResourceBusyError("operation execution attempt has changed")
-            if owner_id is not None and row.owner_id not in (None, owner_id):
+            if row.owner_id != owner_id:
                 raise ResourceBusyError("operation execution lease is owned by another worker")
             now = await database_utcnow(session)
             values = {
@@ -2429,26 +2606,44 @@ class OperationStore:
                 if row.operation_type != OperationType.PROCESS_SOURCE.value:
                     values["work_payload"] = None
                     values["cleanup_completed_at"] = now
-            if execution_attempt is not None:
-                written = await session.execute(
-                    update(SAGOperation)
-                    .where(
-                        SAGOperation.operation_id == row.operation_id,
-                        SAGOperation.data_source_id == self._data_source_id,
-                        SAGOperation.status == row.status,
-                        SAGOperation.attempts == execution_attempt,
-                        SAGOperation.owner_id == row.owner_id,
-                    )
-                    .values(**values)
+            written = await session.execute(
+                update(SAGOperation)
+                .where(
+                    SAGOperation.operation_id == row.operation_id,
+                    SAGOperation.data_source_id == self._data_source_id,
+                    SAGOperation.status == OperationStatus.RUNNING.value,
+                    SAGOperation.attempts == execution_attempt,
+                    SAGOperation.owner_id == owner_id,
                 )
-                if written.rowcount != 1:
-                    raise ResourceBusyError("failure execution attempt changed")
-            else:
-                for name, value in values.items():
-                    setattr(row, name, value)
+                .values(**values)
+            )
+            if written.rowcount != 1:
+                raise ResourceBusyError("failure execution attempt changed")
             result = self._public(row)
             await session.commit()
             return result
+
+    async def _superseded(self, session: Any, row: SAGOperation) -> bool:
+        # Earlier releases could leave a receipt accepted, running or retryable
+        # after a later fence or range deletion made replay impossible.
+        if row.status == OperationStatus.SUCCEEDED.value or (
+            row.status == OperationStatus.FAILED.value and not row.retryable
+        ):
+            return False
+        advanced = and_(
+            SAGFence.fence_scope == row.fence_scope, SAGFence.fence_token > row.fence_token
+        )
+        guard = (row.request_payload or {}).get(_INPUT_GUARD)
+        if guard is not None:
+            advanced = or_(
+                advanced,
+                and_(
+                    SAGFence.fence_scope == _isolation_scope("delete-epoch", self._data_source_id),
+                    SAGFence.fence_token > guard["delete_epoch"],
+                ),
+            )
+        token = await session.scalar(select(SAGFence.fence_token).where(advanced).limit(1))
+        return token is not None
 
     async def get(self, operation_id: str, *, expire_stale: bool = True) -> OperationResult | None:
         async with self._session_factory() as session:
@@ -2456,12 +2651,12 @@ class OperationStore:
             if row is None:
                 return None
             now = await database_utcnow(session)
-            if not (
-                expire_stale
-                and row.status == OperationStatus.RUNNING.value
+            expired = (
+                row.status == OperationStatus.RUNNING.value
                 and row.lease_expires_at is not None
                 and row.lease_expires_at <= now
-            ):
+            )
+            if not expire_stale or (not expired and not await self._superseded(session, row)):
                 return self._public(row)
         return await self._expire_stale_operation(operation_id)
 
@@ -2472,15 +2667,20 @@ class OperationStore:
             if row is None:
                 return None
             now = await database_utcnow(session)
-            if (
+            superseded = await self._superseded(session, row)
+            if superseded or (
                 row.status == OperationStatus.RUNNING.value
                 and row.lease_expires_at is not None
                 and row.lease_expires_at <= now
             ):
                 row.status = OperationStatus.FAILED.value
-                row.error_code = "execution_failed"
-                row.error_message = "execution lease expired; exact replay is required"
-                row.retryable = True
+                row.error_code = "stale_fence" if superseded else "execution_failed"
+                row.error_message = (
+                    "operation was superseded by a later fence"
+                    if superseded
+                    else "execution lease expired; exact replay is required"
+                )
+                row.retryable = not superseded
                 row.owner_id = None
                 row.lease_expires_at = None
                 row.updated_time = now
@@ -2567,6 +2767,7 @@ class OperationStore:
             retryable=row.retryable,
             failure_code=row.error_code,
             failure_message=row.error_message,
+            superseded_by=(row.result_payload or {}).get("superseded_by"),
             cleanup_pending=bool(
                 row.operation_type == OperationType.PROCESS_SOURCE.value
                 and row.status == OperationStatus.FAILED.value

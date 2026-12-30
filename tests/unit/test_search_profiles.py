@@ -211,6 +211,24 @@ def test_fast_profile_rejects_selection_llm() -> None:
         )
 
 
+def test_selection_requires_llm_ranking_and_a_supported_output() -> None:
+    with pytest.raises(SearchPlanError, match="selection.enabled"):
+        _resolver().resolve(
+            SearchOptions(
+                strategy="pruned_expand_llm",
+                ranking=RankingOptions(method="vector"),
+                selection=SelectionOptions(enabled=True, custom_prompt="Choose one."),
+            )
+        )
+    with pytest.raises(SearchPlanError, match="selection.include_selection_rationale"):
+        _resolver().resolve(
+            SearchOptions(
+                strategy="pruned_expand_llm",
+                selection=SelectionOptions(enabled=True, include_selection_rationale=True),
+            )
+        )
+
+
 def test_precise_profile_allows_explicit_selection_llm() -> None:
     plan = _resolver().resolve(
         SearchOptions(

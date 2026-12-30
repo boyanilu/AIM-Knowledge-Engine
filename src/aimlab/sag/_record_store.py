@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import and_, delete, exists, func, literal, select
+from sqlalchemy import and_, delete, exists, func, literal, or_, select
 
 from aimlab.sag.core.storage.repositories.search_scope import (
     active_generation_predicate,
@@ -83,12 +83,10 @@ class KnowledgeRecordStore:
         self._repositories = repositories
         self._data_source_id = data_source_id
 
-    async def _source_snapshot(
-        self, session: Any, source_id: str
-    ) -> tuple[bool, SAGSourceManifest | None]:
+    def _source_snapshot_query(self, source_id: str) -> Any:
         # Either manifest can be absent for unversioned records. Keep one row
         # in that case and capture both visibility decisions in one round trip.
-        statement = (
+        return (
             select(SAGSourceManifest, SAGDataSourceManifest.active)
             .select_from(select(literal(1)).subquery())
             .outerjoin(
@@ -103,12 +101,19 @@ class KnowledgeRecordStore:
                 ),
             )
         )
-        manifest, active = (await session.execute(statement)).one()
-        visible = active is not False and (
+
+    @staticmethod
+    def _visible_source(manifest: SAGSourceManifest | None, active: bool | None) -> bool:
+        return active is not False and (
             manifest is None
             or (manifest.status == "ready" and manifest.active_generation_id is not None)
         )
-        return visible, manifest
+
+    async def _source_snapshot(
+        self, session: Any, source_id: str
+    ) -> tuple[bool, SAGSourceManifest | None]:
+        manifest, active = (await session.execute(self._source_snapshot_query(source_id))).one()
+        return self._visible_source(manifest, active), manifest
 
     def _source_scope(self, model: Any, source_id: str, manifest: SAGSourceManifest | None) -> Any:
         return and_(
@@ -118,43 +123,90 @@ class KnowledgeRecordStore:
         )
 
     async def source_state(self, source_id: str) -> SourceState | None:
+        # A publication can commit between separate SELECTs even inside one
+        # read-committed transaction. Read versions, carrier and counts together.
+        def carrier_scope(model: Any) -> Any:
+            return and_(
+                same_id(model.data_source_id, self._data_source_id),
+                same_id(model.id, source_id),
+            )
+
+        def count(model: Any, *conditions: Any) -> Any:
+            return (
+                select(func.count(model.id))
+                .where(
+                    same_id(model.data_source_id, self._data_source_id),
+                    same_id(model.source_id, source_id),
+                    or_(
+                        same_id(model.generation_id, SAGSourceManifest.active_generation_id),
+                        and_(SAGSourceManifest.source_id.is_(None), model.generation_id.is_(None)),
+                    ),
+                    *conditions,
+                )
+                .correlate(SAGSourceManifest)
+                .scalar_subquery()
+            )
+
+        statement = (
+            self._source_snapshot_query(source_id)
+            .outerjoin(Article, carrier_scope(Article))
+            .outerjoin(ChatConversation, carrier_scope(ChatConversation))
+            .add_columns(
+                Article.id,
+                Article.extra_data,
+                Article.status,
+                Article.parse_status,
+                ChatConversation.id,
+                ChatConversation.extra_data,
+                ChatConversation.parse_status,
+                count(SourceChunk),
+                count(SourceEvent, SourceEvent.not_deleted()),
+            )
+        )
         async with self._session_factory() as session:
-            visible, manifest = await self._source_snapshot(session, source_id)
-            if not visible:
+            (
+                manifest,
+                active,
+                article_id,
+                article_extra,
+                article_status,
+                parse_status,
+                chat_id,
+                chat_extra,
+                chat_status,
+                chunk_count,
+                event_count,
+            ) = (await session.execute(statement)).one()
+            if not self._visible_source(manifest, active):
                 return None
-            carrier = await session.get(Article, source_id)
-            physical_type = "ARTICLE"
-            if carrier is None:
-                carrier = await session.get(ChatConversation, source_id)
-                physical_type = "CHAT"
-            if (
-                carrier is None
-                or carrier.id != source_id
-                or carrier.data_source_id != self._data_source_id
+            if article_id is not None and (
+                manifest is None or str(manifest.source_type).lower() in {"article", "text"}
             ):
+                physical_type = "ARTICLE"
+                extra, status = article_extra, article_status or parse_status
+            elif chat_id is not None:
+                physical_type = "CHAT"
+                extra, status = chat_extra, chat_status
+            else:
                 return None
-            pipeline = (carrier.extra_data or {}).get("sag_pipeline") or {}
-            chunk_count = int(
-                await session.scalar(
-                    select(func.count(SourceChunk.id)).where(
-                        self._source_scope(SourceChunk, source_id, manifest),
-                    )
+            pipeline = (extra or {}).get("sag_pipeline") or {}
+            if manifest is None and pipeline.get("generation_id"):
+                # A first managed write needs a carrier for foreign keys, but
+                # has no published version yet. Progress lives on the operation.
+                return None
+            # Recordings and chats share a carrier. Prefer the published type
+            # for managed writes, then the direct pipeline's stored metadata.
+            source_type = _public_source_type(physical_type)
+            if source_type == SourceType.CHAT:
+                media_type = (
+                    manifest.source_type if manifest is not None else pipeline.get("source_type")
                 )
-                or 0
-            )
-            event_count = int(
-                await session.scalar(
-                    select(func.count(SourceEvent.id)).where(
-                        self._source_scope(SourceEvent, source_id, manifest),
-                        SourceEvent.not_deleted(),
-                    )
-                )
-                or 0
-            )
+                if str(media_type).lower() == SourceType.RECORDING.value:
+                    source_type = SourceType.RECORDING
             return SourceState(
                 data_source_id=self._data_source_id,
                 source_id=source_id,
-                source_type=_public_source_type(physical_type),
+                source_type=source_type,
                 source_version=(
                     manifest.source_version
                     if manifest is not None
@@ -168,7 +220,9 @@ class KnowledgeRecordStore:
                 status=(
                     "ready"
                     if manifest is not None
-                    else str(getattr(carrier, "status", None) or carrier.parse_status or "")
+                    else "cleanup_pending"
+                    if pipeline.get("index_rollback_pending")
+                    else str(status or "")
                 ),
                 chunk_count=chunk_count,
                 event_count=event_count,
@@ -258,7 +312,7 @@ class KnowledgeRecordStore:
                     type=entity.type,
                     name=entity.name,
                     description=entity.description or "",
-                    weight=float(association.weight or 1.0),
+                    weight=float(1.0 if association.weight is None else association.weight),
                     metadata=dict(association.extra_data or {}),
                 )
             )
@@ -289,7 +343,16 @@ class KnowledgeRecordStore:
             visible, manifest = await self._source_snapshot(session, source_id)
             if not visible:
                 return OutlinePage(entries=(), total=0, offset=offset, limit=limit)
-            base = (self._source_scope(SourceEvent, source_id, manifest), SourceEvent.not_deleted())
+            # Count and page only displayable rows, including when falling
+            # back to lower levels. SQLite uses Python's regexp implementation.
+            nonblank = r"\S" if session.get_bind().dialect.name == "sqlite" else "[^[:space:]]"
+            base = (
+                self._source_scope(SourceEvent, source_id, manifest),
+                SourceEvent.not_deleted(),
+                SourceEvent.title.regexp_match(nonblank),
+                SourceEvent.summary.regexp_match(nonblank)
+                | SourceEvent.content.regexp_match(nonblank),
+            )
             top_count = int(
                 await session.scalar(
                     select(func.count(SourceEvent.id)).where(*base, SourceEvent.level == 0)
@@ -315,11 +378,10 @@ class KnowledgeRecordStore:
         entries = tuple(
             OutlineEntry(
                 title=row.title.strip(),
-                summary=(row.summary or row.content).strip(),
+                summary=(row.summary or "").strip() or row.content.strip(),
                 chunk_id=row.chunk_id,
             )
             for row in rows
-            if row.title.strip() and (row.summary or row.content).strip()
         )
         return OutlinePage(entries=entries, total=total, offset=offset, limit=limit)
 
@@ -432,7 +494,7 @@ class KnowledgeRecordStore:
                 GraphAssociation(
                     event_id=association.event_id,
                     entity_id=association.entity_id,
-                    weight=float(association.weight or 1.0),
+                    weight=float(1.0 if association.weight is None else association.weight),
                     description=association.description or "",
                 )
                 for association, _entity in association_rows

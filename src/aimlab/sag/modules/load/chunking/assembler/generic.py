@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import replace
+
 from aimlab.sag.exceptions import InvalidInputError
 from aimlab.sag.modules.load.chunking.base import BaseSourceChunkAssembler
 from aimlab.sag.modules.load.chunking.tokenizer import TokenizerTokenEstimator
+from aimlab.sag.modules.load.chunking.tokenizer.budget import (
+    fitting_prefix,
+    split_text,
+    text_budget,
+)
 from aimlab.sag.modules.load.chunking.types import (
     BlockType,
     ChunkDraft,
@@ -24,8 +32,11 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
         source_chunk_max_tokens: int,
         standalone_block_max_tokens: int = 600,
         heading_strict: bool = False,
+        *,
+        overlap_tokens: int = 0,
     ) -> None:
-        self.source_chunk_max_tokens = max(64, min(source_chunk_max_tokens, 1000))
+        self.source_chunk_max_tokens = max(1, source_chunk_max_tokens)
+        self.text_max_tokens = text_budget(self.source_chunk_max_tokens, overlap_tokens)
         self.standalone_block_max_tokens = max(1, standalone_block_max_tokens)
         self.token_estimator = TokenizerTokenEstimator()
         self.heading_strict = heading_strict
@@ -44,7 +55,10 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
         )
         chunks: list[ChunkDraft] = []
         current: list[SectionDraft] = []
-        current_tokens = 0
+
+        def flush() -> None:
+            chunks.extend(self._build_chunk(group) for group, _ in self._pack_sections(current))
+            current.clear()
 
         ordered_sections = sorted(sections, key=lambda item: item.order_index)
         index = 0
@@ -52,10 +66,7 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
             section = ordered_sections[index]
 
             if self._is_table_section(section):
-                if current:
-                    chunks.append(self._build_chunk(current))
-                    current = []
-                    current_tokens = 0
+                flush()
 
                 group_index = section.render_group_index
                 table_group: list[SectionDraft] = []
@@ -74,16 +85,11 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
 
             # heading_strict 模式：遇到新标题强制断开
             if self.heading_strict and current and section.heading != current[0].heading:
-                chunks.append(self._build_chunk(current))
-                current = []
-                current_tokens = 0
+                flush()
 
             # 大块（>standalone_block_max_tokens）独立成 chunk
-            if section_tokens > self.standalone_block_max_tokens:
-                if current:
-                    chunks.append(self._build_chunk(current))
-                    current = []
-                    current_tokens = 0
+            if section_tokens > min(self.standalone_block_max_tokens, self.source_chunk_max_tokens):
+                flush()
 
                 # 图片/代码/公式是原子语义块，过长也保持独立成块、不做内部拆分。
                 if section.section_type in {
@@ -102,26 +108,18 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
                     continue
 
                 # 大块内部按 source_chunk_max_tokens 切分
-                for unit in self._split_large_section(section):
+                for part in split_text(
+                    section.content, self.source_chunk_max_tokens, self.token_estimator
+                ):
+                    unit = replace(section, content=part, raw_content=part)
                     chunks.append(self._build_chunk([unit]))
                 index += 1
                 continue
 
-            # 小块贪婪聚合
-            if not current:
-                current = [section]
-                current_tokens = section_tokens
-            elif current_tokens + section_tokens <= self.source_chunk_max_tokens:
-                current.append(section)
-                current_tokens += section_tokens
-            else:
-                chunks.append(self._build_chunk(current))
-                current = [section]
-                current_tokens = section_tokens
+            current.append(section)
             index += 1
 
-        if current:
-            chunks.append(self._build_chunk(current))
+        flush()
 
         for idx, chunk in enumerate(chunks):
             chunk.rank = idx
@@ -142,6 +140,24 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
             section.section_type == BlockType.TABLE.value
             or section.metadata.get("assemble_policy") == "table_with_header"
         )
+
+    def _pack_sections(
+        self, sections: list[SectionDraft], header: SectionDraft | None = None
+    ) -> Iterator[tuple[list[SectionDraft], bool]]:
+        # Count exactly what _build_chunk renders, including internal spaces
+        # and separators. The first chunk needs no room for an overlap prefix.
+        prefix = [header] if header is not None else []
+        start = 0
+
+        def fits(count: int) -> bool:
+            budget = self.source_chunk_max_tokens if header or not start else self.text_max_tokens
+            return self._sections_tokens(prefix + sections[start : start + count]) <= budget
+
+        while start < len(sections):
+            size = fitting_prefix(len(sections) - start, fits)
+            end = start + max(1, size)
+            yield prefix + sections[start:end], not size
+            start = end
 
     def _build_table_chunks(self, sections: list[SectionDraft]) -> list[ChunkDraft]:
         if not sections:
@@ -169,25 +185,7 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
                 )
             ]
 
-        units: list[tuple[list[SectionDraft], bool]] = []
-        current_rows: list[SectionDraft] = []
-        for row in rows:
-            candidate = [header, *current_rows, row]
-            if self._sections_tokens(candidate) <= self.source_chunk_max_tokens:
-                current_rows.append(row)
-                continue
-            if current_rows:
-                units.append(([header, *current_rows], False))
-                current_rows = []
-            oversized = self._sections_tokens([header, row]) > self.source_chunk_max_tokens
-            if oversized:
-                units.append(([header, row], True))
-            else:
-                current_rows = [row]
-
-        if current_rows:
-            units.append(([header, *current_rows], False))
-
+        units = list(self._pack_sections(rows, header))
         header_repeated = len(units) > 1
         chunks: list[ChunkDraft] = []
         for unit, oversized_row in units:
@@ -208,49 +206,6 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
                 )
             )
         return chunks
-
-    def _split_large_section(self, section: SectionDraft) -> list[SectionDraft]:
-        """大 section 按 token 上限切分为多个子 section。"""
-        content = section.content.strip()
-        if not content:
-            return [section]
-
-        # 简单按段落切分
-        paragraphs = content.split("\n\n")
-        units: list[SectionDraft] = []
-        current_parts: list[str] = []
-        current_tokens = 0
-
-        for para in paragraphs:
-            para_tokens = self.token_estimator.estimate_tokens(para)
-            if not current_parts:
-                current_parts = [para]
-                current_tokens = para_tokens
-            elif current_tokens + para_tokens <= self.source_chunk_max_tokens:
-                current_parts.append(para)
-                current_tokens += para_tokens
-            else:
-                units.append(self._clone_section(section, "\n\n".join(current_parts)))
-                current_parts = [para]
-                current_tokens = para_tokens
-
-        if current_parts:
-            units.append(self._clone_section(section, "\n\n".join(current_parts)))
-
-        return units if units else [section]
-
-    @staticmethod
-    def _clone_section(original: SectionDraft, new_content: str) -> SectionDraft:
-        """克隆 section 并替换 content。"""
-        return SectionDraft(
-            order_index=original.order_index,
-            render_group_index=original.render_group_index,
-            heading=original.heading,
-            content=new_content,
-            raw_content=new_content,
-            section_type=original.section_type,
-            metadata=original.metadata.copy(),
-        )
 
     def _build_chunk(
         self,
@@ -293,6 +248,14 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
             )
             if key in sections[0].metadata
         }
+        if "cell_range" in provenance and not record_group_ids and len(sections) > 1:
+            # A repeated header is cited separately. The range for a
+            # continuation chunk starts at its first original data row.
+            start = sections[0] if sections[1].metadata.get("row_index") == 1 else sections[1]
+            first = start.metadata.get("cell_range")
+            last = sections[-1].metadata.get("cell_range")
+            if isinstance(first, dict) and isinstance(last, dict) and "row_end" in last:
+                provenance["cell_range"] = {**first, "row_end": last["row_end"]}
 
         return ChunkDraft(
             rank=0,
@@ -317,11 +280,13 @@ class PolicyBasedSourceChunkAssembler(BaseSourceChunkAssembler):
         )
 
     def _section_tokens(self, section: SectionDraft) -> int:
-        return self.token_estimator.estimate_tokens(section.content.strip())
+        return self.token_estimator.estimate_tokens(section.content.strip() or section.raw_content)
 
     def _sections_tokens(self, sections: list[SectionDraft]) -> int:
         content = "".join(section.content for section in sections).strip()
-        return self.token_estimator.estimate_tokens(content)
+        return self.token_estimator.estimate_tokens(
+            content or "".join(section.raw_content for section in sections)
+        )
 
 
 class MarkdownSourceChunkAssembler(PolicyBasedSourceChunkAssembler):

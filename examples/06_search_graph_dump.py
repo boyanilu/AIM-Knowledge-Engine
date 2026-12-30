@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -171,8 +173,8 @@ def save(result, args: argparse.Namespace) -> Path:
     ranking_stats = result.stats.get("ranking")
     actual_ranking = ranking_stats.get("method") if isinstance(ranking_stats, dict) else None
     ranking_tag = actual_ranking or args.ranking or "default"
-    name = f"{args.strategy}_{args.return_type}_{ranking_tag}_{stamp}.json"
-    path = OUTPUT_DIR / name
+    source_tag = hashlib.sha256(args.data_source_id.encode("utf-8")).hexdigest()[:12]
+    prefix = f"{args.strategy}_{args.return_type}_{ranking_tag}_{source_tag}_{stamp}_"
     payload = result.model_dump(mode="json")
     payload["_meta"] = {
         "data_source_id": args.data_source_id,
@@ -182,8 +184,13 @@ def save(result, args: argparse.Namespace) -> Path:
         "ranking_resolved": actual_ranking,
         "top_k": args.top_k,
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
+    data = json.dumps(payload, ensure_ascii=False, indent=2)
+    # Create exclusively and retry name collisions, including across processes.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=OUTPUT_DIR, prefix=prefix, suffix=".json", delete=False
+    ) as output:
+        output.write(data)
+    return OUTPUT_DIR / Path(output.name).name
 
 
 def main() -> int:

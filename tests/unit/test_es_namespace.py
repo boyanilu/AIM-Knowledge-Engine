@@ -24,6 +24,16 @@ def client(monkeypatch):
     return sdk
 
 
+def test_elasticsearch_normalizes_only_the_http_scheme(monkeypatch):
+    hosts = ["HTTPS://Es:9200/PathA", "HtTp://Es:9201/PathB", "Es:9202"]
+    expected = ["https://Es:9200/PathA", "http://Es:9201/PathB", "Es:9202"]
+    assert ElasticsearchVectorConfig(hosts=hosts).hosts == expected
+    sdk = MagicMock()
+    monkeypatch.setattr(es, "AsyncElasticsearch", sdk)
+    es.ElasticsearchClient(es.ESConfig(hosts=hosts, scheme="https"))
+    assert sdk.call_args.kwargs["hosts"] == [*expected[:2], "https://Es:9202"]
+
+
 @pytest.mark.parametrize("namespace", ["", "bad,*", "a/b", "-bad", "A", "a" * 65])
 def test_namespace_must_be_a_single_generation(namespace):
     with pytest.raises(ValidationError):

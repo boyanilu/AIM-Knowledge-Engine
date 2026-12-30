@@ -1335,10 +1335,12 @@ async def test_default_range_delete_orders_before_expired_lease_admission(
     )
     store = engine._operations()
     await store.begin_delete_data_source(deletion)
-    assert await store.claim(deletion) is not None
-    await store.prepare_delete(deletion)
-    assert (await store.next_delete_batch(deletion)).empty
-    await store.mark_delete_vectors_complete(deletion)
+    claim = await store.claim(deletion)
+    assert claim is not None
+    kwargs = {"execution_attempt": claim.state.attempts}
+    await store.prepare_delete(deletion, **kwargs)
+    assert (await store.next_delete_batch(deletion, **kwargs)).empty
+    await store.mark_delete_vectors_complete(deletion, **kwargs)
 
     elapsed = timedelta()
     original_clock = operation_store_module.database_utcnow
@@ -1366,7 +1368,7 @@ async def test_default_range_delete_orders_before_expired_lease_admission(
     monkeypatch.setattr(operation_store_module, "database_utcnow", advanced_clock)
     monkeypatch.setattr(store, "_guard_delete_execution", guard_then_wait)
     monkeypatch.setattr(store, "_accept_fence", observe_admission)
-    deleting = asyncio.create_task(store.delete_relations(deletion))
+    deleting = asyncio.create_task(store.delete_relations(deletion, **kwargs))
     admitting = None
     try:
         await asyncio.wait_for(guarded.wait(), timeout=5)
@@ -1388,7 +1390,7 @@ async def test_default_range_delete_orders_before_expired_lease_admission(
         assert deleted.checkpoint == "relations_deleted"
         # 删除提交时已续租，新请求随后检查到有效租约，应正常拒绝而非死锁。
         assert isinstance(rejected, ResourceBusyError), rejected
-        assert (await store.complete_delete(deletion)).status == "succeeded"
+        assert (await store.complete_delete(deletion, **kwargs)).status == "succeeded"
     finally:
         release.set()
         tasks = [deleting, *([admitting] if admitting is not None else [])]

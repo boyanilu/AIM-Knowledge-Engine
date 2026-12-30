@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from aimlab.sag._table_location import table_location
 from aimlab.sag.core.adapters import Filter, VectorStore
 from aimlab.sag.core.storage.index_schemas import StorageMode
 from aimlab.sag.core.storage.repositories.base import BaseRepository
@@ -19,6 +20,52 @@ def _combine(filters: list[Filter]) -> Filter | None:
     if not filters:
         return None
     return filters[0] if len(filters) == 1 else Filter.all(*filters)
+
+
+async def hydrate_table_locations(
+    rows: list[dict[str, Any]], session_factory: Any
+) -> list[dict[str, Any]]:
+    """Join table locations from the durable records without changing legacy vector schemas."""
+
+    if session_factory is None:
+        return rows
+    candidates = [
+        row
+        for row in rows
+        if row.get("chunk_type") == "TABLE"
+        and row.get("chunk_id")
+        and row.get("data_source_id")
+        and row.get("source_id")
+    ]
+    if not candidates:
+        return rows
+
+    from sqlalchemy import select
+
+    from aimlab.sag.db import SourceChunk
+
+    ids = list(dict.fromkeys(row["chunk_id"] for row in candidates))
+    locations = {}
+    async with session_factory() as session:
+        for start in range(0, len(ids), 500):
+            records = await session.execute(
+                select(
+                    SourceChunk.id,
+                    SourceChunk.data_source_id,
+                    SourceChunk.source_id,
+                    SourceChunk.generation_id,
+                    SourceChunk.extra_data,
+                ).where(SourceChunk.id.in_(ids[start : start + 500]))
+            )
+            for chunk_id, partition, source, generation, metadata in records:
+                if stored := table_location(metadata):
+                    locations[chunk_id, partition, source, generation] = stored
+    for row in candidates:
+        key = (row["chunk_id"], row["data_source_id"], row["source_id"], row.get("generation_id"))
+        if location := locations.get(key):
+            extra = row.get("extra_data")
+            row["extra_data"] = {**(extra if isinstance(extra, dict) else {}), **location}
+    return rows
 
 
 class SourceChunkRepository(BaseRepository):
@@ -121,12 +168,13 @@ class SourceChunkRepository(BaseRepository):
     ) -> list[dict[str, Any]]:
         filters = [Filter.eq("source_id", source_id)]
         append_scope_filters(filters, source_types=False, time_range=False)
-        return await self._query(
+        rows = await self._query(
             self.INDEX_NAME,
             filters=_combine(filters),
             limit=100,
             sort=(("rank", "asc"),) if sort_by_rank else (),
         )
+        return await hydrate_table_locations(rows, self.session_factory)
 
     async def search_similar_by_content(
         self,
@@ -156,13 +204,14 @@ class SourceChunkRepository(BaseRepository):
         elif chunk_ids:
             filters.append(Filter.one_of("chunk_id", chunk_ids))
         append_scope_filters(filters, source_types=False, time_range=False)
-        return await self._query(
+        rows = await self._query(
             self.INDEX_NAME,
             vector=query_vector,
             vector_field="content_vector",
             filters=_combine(filters),
             limit=k,
         )
+        return await hydrate_table_locations(rows, self.session_factory)
 
     async def search_by_text(
         self,
@@ -185,13 +234,14 @@ class SourceChunkRepository(BaseRepository):
                 return []
             filters.append(Filter.one_of("chunk_id", scoped_chunk_ids))
         append_scope_filters(filters, source_types=False, time_range=False)
-        return await self._query(
+        rows = await self._query(
             self.INDEX_NAME,
             text=query,
             text_fields=("heading^2", "content"),
             filters=_combine(filters),
             limit=size,
         )
+        return await hydrate_table_locations(rows, self.session_factory)
 
     async def get_chunks_by_ids(
         self, chunk_ids: list[str], include_vectors: bool = True
@@ -199,17 +249,18 @@ class SourceChunkRepository(BaseRepository):
         if not chunk_ids:
             return []
         if not has_search_scope_filters():
-            return await self._get_many(
+            rows = await self._get_many(
                 self.INDEX_NAME,
                 chunk_ids,
                 include_vectors=include_vectors,
             )
-
-        filters = [Filter.one_of("chunk_id", chunk_ids)]
-        append_scope_filters(filters, source_types=False, time_range=False)
-        return await self._query(
-            self.INDEX_NAME,
-            filters=_combine(filters),
-            limit=len(chunk_ids),
-            include_vectors=include_vectors,
-        )
+        else:
+            filters = [Filter.one_of("chunk_id", chunk_ids)]
+            append_scope_filters(filters, source_types=False, time_range=False)
+            rows = await self._query(
+                self.INDEX_NAME,
+                filters=_combine(filters),
+                limit=len(chunk_ids),
+                include_vectors=include_vectors,
+            )
+        return await hydrate_table_locations(rows, self.session_factory)

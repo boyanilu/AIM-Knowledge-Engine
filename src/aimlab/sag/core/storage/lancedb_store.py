@@ -726,19 +726,21 @@ class LanceDBStore:
             lexical, residual = self._split_lexical(query)
             where = self._translate_filter(current, residual)
             fetch = int(size) + int(from_)
+            keep = (
+                [n for n, _ in self._schema_fields(current)]
+                if include_vector
+                else self._non_vector_columns(current)
+            )
 
             if lexical:
                 text_query, fields = lexical
-                hits = await self._fts_search(current, index, text_query, fields, where, fetch)
+                hits = await self._fts_search(
+                    current, index, text_query, fields, where, fetch, keep
+                )
             else:
                 q = current.query()
                 if where:
                     q = q.where(where)
-                keep = (
-                    [n for n, _ in self._schema_fields(current)]
-                    if include_vector
-                    else self._non_vector_columns(current)
-                )
                 q = q.select(keep)
                 if sort:
                     q = q.order_by(
@@ -842,13 +844,13 @@ class LanceDBStore:
         fields: list[tuple[str, float]],
         where: str,
         limit: int,
+        keep: list[str],
     ) -> list[tuple[dict[str, Any], float]]:
         """逐字段 BM25 检索,按 id 合并取 max(权重×分数),降序返回。"""
         table = _ident(index)
         decl = INDEX_SCHEMAS.get(index)
         text_cols = set(decl.text_fields + decl.text_keyword_fields) if decl else set()
         schema_cols = {n for n, _ in self._schema_fields(tbl)}
-        keep = [n for n in schema_cols if n not in self._vector_columns(tbl)]
 
         merged: dict[str, tuple[dict[str, Any], float]] = {}
         for field_name, boost in fields:

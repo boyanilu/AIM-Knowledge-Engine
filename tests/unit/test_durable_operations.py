@@ -192,7 +192,7 @@ async def test_stale_heartbeat_cannot_mutate_terminal_operation(
             await terminal_committed.wait()
 
         monkeypatch.setattr(store, "_assert_owner_and_fence", pause_after_stale_read)
-        heartbeat = asyncio.create_task(store.heartbeat(request))
+        heartbeat = asyncio.create_task(store.heartbeat(request, execution_attempt=1))
         await stale_read.wait()
 
         async with engine._session_factory() as session:
@@ -344,6 +344,7 @@ async def test_new_fence_after_terminal_failure_rejects_old_replay(tmp_path) -> 
             message="retry elsewhere",
             retryable=True,
             owner_id=first.context.owner_id,
+            execution_attempt=claimed.state.attempts,
         )
 
         second = _request(operation_id="operation-2", digest="b" * 64, token=2)
@@ -360,7 +361,17 @@ async def test_chunk_checkpoint_merges_parallel_writes_and_checks_execution(tmp_
         request = _request()
         await store.begin_process(request)
         execution = await store.claim(request)
-        await store.checkpoint(request, OperationCheckpoint.INDEXED, {"retained": "value"})
+        for checkpoint in (
+            OperationCheckpoint.PARSED,
+            OperationCheckpoint.CHUNKED,
+            OperationCheckpoint.INDEXED,
+        ):
+            await store.checkpoint(
+                request,
+                checkpoint,
+                {"retained": "value"},
+                execution_attempt=execution.state.attempts,
+            )
         chunk_ids = tuple(f"c{i}" for i in range(12))
 
         async def save(chunk_id=None, outcome=None, **changes):
@@ -393,7 +404,12 @@ async def test_chunk_checkpoint_merges_parallel_writes_and_checks_execution(tmp_
         with pytest.raises(OperationConflictError, match="identity"):
             await save("outside-task", good)
         await store.fail(
-            request.context.operation_id, code="cancelled", message="cancelled", retryable=True
+            request.context.operation_id,
+            code="cancelled",
+            message="cancelled",
+            retryable=True,
+            owner_id=request.context.owner_id,
+            execution_attempt=execution.state.attempts,
         )
         with pytest.raises(ResourceBusyError):
             await save("c0", good)
@@ -543,7 +559,8 @@ async def test_reuse_checkpoint_checks_live_fence_after_stale_read(tmp_path, mon
             assert "reuse_state" not in row.work_payload
 
 
-async def test_same_owner_previous_attempt_cannot_advance_or_fail_current_attempt(tmp_path):
+@pytest.mark.parametrize("reuse", [True, False])
+async def test_same_owner_previous_attempt_cannot_advance_or_fail_current_attempt(tmp_path, reuse):
     from aimlab.sag.operations import SourceReuseOptions
 
     request = _request().model_copy(
@@ -562,6 +579,8 @@ async def test_same_owner_previous_attempt_cannot_advance_or_fail_current_attemp
             ),
         }
     )
+    if not reuse:
+        request = _request()
     async with DataEngine(_config(tmp_path), data_source_id=DS_ID) as engine:
         await engine._ensure_source()
         store = engine._operations()
@@ -571,9 +590,14 @@ async def test_same_owner_previous_attempt_cannot_advance_or_fail_current_attemp
             await session.execute(
                 update(SAGOperation)
                 .where(SAGOperation.operation_id == request.context.operation_id)
-                .values(attempts=2)
+                .values(lease_expires_at=await database_utcnow(session) - timedelta(seconds=1))
             )
             await session.commit()
+        assert (await store.claim(request)).state.attempts == 2
+        await store.checkpoint(request, OperationCheckpoint.PARSED, {}, execution_attempt=2)
+        await store.checkpoint(
+            request, OperationCheckpoint.CHUNKED, {"new": "attempt"}, execution_attempt=2
+        )
         with pytest.raises(ResourceBusyError):
             await engine._advance_process_operation(request, execution_attempt=1)
         with pytest.raises(OperationConflictError):
@@ -584,6 +608,16 @@ async def test_same_owner_previous_attempt_cannot_advance_or_fail_current_attemp
             await store.checkpoint(request, OperationCheckpoint.PARSED, {"old": "attempt"})
         with pytest.raises(ResourceBusyError):
             await store.heartbeat(request, execution_attempt=1)
+        with pytest.raises(OperationConflictError):
+            await store.heartbeat(request)
+        with pytest.raises(OperationConflictError):
+            await store.fail(
+                request.context.operation_id,
+                code="old",
+                message="old attempt",
+                retryable=True,
+                owner_id=request.context.owner_id,
+            )
         with pytest.raises(ResourceBusyError):
             await store.fail(
                 request.context.operation_id,
@@ -595,6 +629,11 @@ async def test_same_owner_previous_attempt_cannot_advance_or_fail_current_attemp
             )
         current = await store.get(request.context.operation_id)
         assert current.status == "running" and current.attempts == 2
+
+    async with DataEngine(_config(tmp_path), data_source_id=DS_ID) as engine:
+        saved = await engine._operations().execution(request.context.operation_id)
+        assert saved.state.checkpoint == "chunked"
+        assert saved.work_payload == {"new": "attempt"}
 
 
 async def test_reuse_snapshot_current_foreign_artifact_is_explicit_corruption(tmp_path):

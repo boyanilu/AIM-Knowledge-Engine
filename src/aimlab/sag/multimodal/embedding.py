@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import math
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -13,6 +12,7 @@ from aimlab.sag.config import EmbeddingConfig
 from aimlab.sag.core.adapters.models import ModelReuseIdentity, PreparedEmbeddingInput
 from aimlab.sag.core.ai.embedding import truncate_for_embedding
 from aimlab.sag.core.ai.request_errors import translate_ai_provider_error
+from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
 from aimlab.sag.exceptions import AIError, AIInvalidRequestError, AITransientError, ConfigError
 from aimlab.sag.utils import get_logger
 
@@ -169,12 +169,16 @@ class DashScopeEmbeddingAdapter:
             if "text" in item:
                 item["text"] = truncate_for_embedding(item["text"], self.config.max_tokens)
         limit = _QWEN_BATCH_LIMIT if is_qwen_vl_embedding(self.config.model) else len(inputs)
-        vectors = []
+        vectors: list[list[float]] = []
         for start in range(0, len(inputs), limit):
-            vectors.extend(await self._request(inputs[start : start + limit]))
+            # A logical batch can span several SDK requests. Keep its inferred width.
+            width = len(vectors[0]) if vectors else self.config.schema_dimensions
+            vectors.extend(await self._request(inputs[start : start + limit], dimensions=width))
         return vectors
 
-    async def _request(self, items: list[dict[str, str]]) -> list[list[float]]:
+    async def _request(
+        self, items: list[dict[str, str]], *, dimensions: int | None
+    ) -> list[list[float]]:
         try:
             from dashscope import AsyncClient
             from dashscope.errors import APIConnectionError, APITimeoutError, DashScopeError
@@ -224,16 +228,17 @@ class DashScopeEmbeddingAdapter:
                 "DashScope returned an invalid result count or indices",
                 details={"failure_kind": "invalid_embedding_response"},
             )
-        dimensions = self.config.schema_dimensions
         for row in rows:
             if not row.embedding or (dimensions is not None and len(row.embedding) != dimensions):
                 raise AIError(
                     "DashScope returned an invalid vector dimension",
                     details={"failure_kind": "invalid_embedding_dimensions"},
                 )
-            if not all(map(math.isfinite, row.embedding)):
+            if dimensions is None:
+                dimensions = len(row.embedding)
+            if not valid_cosine_vector(row.embedding, dimensions):
                 raise AIError(
-                    "DashScope returned a non-finite embedding",
+                    "DashScope returned an invalid cosine embedding",
                     details={"failure_kind": "invalid_embedding_response"},
                 )
         return [row.embedding for row in rows]

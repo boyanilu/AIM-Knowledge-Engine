@@ -223,6 +223,11 @@ def test_pre_fingerprint_rows_are_searchable_but_not_reusable(tmp_path, new_gene
     key = (_DIR, "a.png")
     keep = {key: "hash'1"}
     index.merge(_ACTIVE, 3, [active, _row(_ACTIVE, "stale.png")])
+    moved = {**active, "image_url": "/new" + active["image_url"]}
+    index.merge(_ACTIVE, 3, [moved])
+    index.merge(_ACTIVE, 3, [moved])
+    assert not index.verify(_ACTIVE, 3, keep, expected_urls={key: moved["image_url"]}, batch=True)
+    assert len(list(index.rows(ImageScope(publication=_ACTIVE)))) == 2
     fresh = _row(_ACTIVE, "fresh.png")
     index.merge(_ACTIVE, 3, [fresh], replace=True, keep=keep)
     # A failed insert after DELETE must leave the original publication intact.

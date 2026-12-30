@@ -6,6 +6,13 @@ import asyncio
 from typing import Any
 
 
+def embedding_formatter_version() -> str:
+    """Identify the actual tokenizer and budget rule used by truncate_for_embedding."""
+    from aimlab.sag.core.ai.embedding import embedding_formatter_version as formatter
+
+    return formatter()
+
+
 def truncate_for_embedding(text: str, max_tokens: int) -> str:
     """Apply the engine's input budget to text sent by a custom embedding adapter."""
     from aimlab.sag.core.ai.embedding import truncate_for_embedding as truncate

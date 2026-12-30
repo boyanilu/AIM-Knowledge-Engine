@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
 import time
 from typing import Any
 
+from aimlab.sag._async_tasks import gather_or_cancel
 from aimlab.sag.modules.search._util import _naive_utc, _physical_source_types, _record_id
 from aimlab.sag.modules.search.assembly import SearchResultBuilder
 from aimlab.sag.modules.search.base import (
@@ -216,7 +216,7 @@ class AtomicSearchExecutor(BaseGraphSearchExecutor):
                 entity_lexical_fallback=False,
                 entity_vector_top_k_per_entity=plan.recall.entity.top_k,
             )
-            direct_rows, recalled_entities = await asyncio.gather(direct_task, entity_task)
+            direct_rows, recalled_entities = await gather_or_cancel(direct_task, entity_task)
             # 将直连召回结果过滤、打分并登记到检索图。
             self._record_direct_route(direct_rows, request, plan, state)
             # 实体→事项路由：走关系表全量直取，不按向量阈值过滤（apply_entity_event_threshold=False）。

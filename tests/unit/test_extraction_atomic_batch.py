@@ -40,6 +40,7 @@ from aimlab.sag.pipeline import (
     ItemFailure,
     RelatedEventContextOptions,
 )
+from aimlab.sag.pipeline.options import ExtractionLimits
 from aimlab.sag.utils import estimate_tokens
 
 
@@ -344,6 +345,79 @@ async def test_anonymous_request_rejection_splits_one_chunk_without_losing_prove
     assert result.stats.generation_attempts == 3
     assert [item[0] for item in seen] == ["section-1", "section-1", "section-1"]
     assert "".join(item[1] for item in seen[1:]) == content
+
+
+async def test_short_chunk_skips_available_historical_match_before_binding(monkeypatch):
+    from aimlab.sag.modules.extract.artifacts import (
+        CanonicalExtractionOutput,
+        ExtractionPassArtifact,
+    )
+
+    extractor = _extractor()
+    config = _config(chunk_ids=("c1",))
+    chunk = SimpleNamespace(
+        id="c1",
+        source_type="ARTICLE",
+        source_id="source",
+        chunk_length=4,
+        content="验收合格",
+        extra_data={},
+    )
+    item = SimpleNamespace(id="new", content=chunk.content)
+    output = CanonicalExtractionOutput.from_validated(
+        {"data": {"items": [{"title": "历史结果", "content": item.content, "references": [1]}]}}
+    )
+    artifact = SimpleNamespace(passes=[ExtractionPassArtifact(output=output, ordinals=(1,))])
+    context = {"inputs": {"c1": ([item], {}, [], "full", "stable", artifact)}}
+    read = AsyncMock()
+    monkeypatch.setattr(extractor, "_load_chunk_content", read)
+    skipped = {}
+    await extractor._prepare_reuse_matches([chunk], config, skipped)
+    assert skipped["inputs"] == {}
+    assert not (await extractor.extract_from_chunk(chunk, config)).events
+    assert not (await extractor._extract_with_reuse(chunk, config, context)).events
+    read.assert_not_awaited()
+    chunk.extra_data["chunk_type"] = "IMAGE"
+    assert len((await extractor._extract_with_reuse(chunk, config, context)).events) == 1
+
+
+@pytest.mark.parametrize("per_half", [10, 11])
+async def test_recovery_halves_share_the_original_chunk_event_limit(monkeypatch, per_half):
+    extractor = _extractor()
+    calls = 0
+
+    async def extract_once(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise LLMInvalidRequestError("anonymous 400")
+        assert len(kwargs["content_items"][0].content) == 440
+        return ChunkExtractionSuccess(
+            events=tuple(object() for _ in range(per_half)),
+            stats=ExtractionGenerationStats(generation_attempts=1),
+        )
+
+    monkeypatch.setattr(extractor, "_extract_chunk_items_once", extract_once)
+    work = extractor._extract_chunk_items_with_recovery(
+        chunk=SimpleNamespace(id="c1", heading="h"),
+        config=_config(
+            chunk_ids=("c1",),
+            limits=ExtractionLimits(max_events_per_chunk=20),
+            request_rejection_retries=0,
+            request_recovery_min_chars=400,
+        ),
+        content_items=[SimpleNamespace(id="s1", content="x" * 880)],
+        raw_metadata={},
+        entity_types=[],
+    )
+    if per_half == 10:
+        assert len((await work).events) == 20
+    else:
+        with pytest.raises(ExtractionRetryExhausted) as exc:
+            await work
+        assert exc.value.code == "max_events_exceeded"
+        assert exc.value.issues[0].actual == 22
+        assert exc.value.attempts == 3
 
 
 async def test_known_content_policy_rejection_is_never_retried_or_split(monkeypatch) -> None:

@@ -234,6 +234,40 @@ async def test_neutral_vector_store_contract_on_lancedb(tmp_path) -> None:
         await store.close()
 
 
+async def test_lancedb_projects_named_vectors_only_when_requested(tmp_path) -> None:
+    from aimlab.sag.config import LanceDBVectorConfig
+    from aimlab.sag.core.adapters import VectorQuery, VectorRecord
+
+    store = defaults.LanceDBVectorStore(
+        LanceDBVectorConfig(path=str(tmp_path / "vectors")), embedding_dimensions=16
+    )
+    vectors = {
+        "heading_vector": [1.0] + [0.0] * 15,
+        "content_vector": [0.0, 1.0] + [0.0] * 14,
+    }
+    payload = {"data_source_id": "s", "source_id": "doc", "heading": "Demo", "content": "turbine"}
+    try:
+        await store.upsert("source_chunks", [VectorRecord("c", payload, vectors)])
+        [record] = await store.get_many("source_chunks", ["c"])
+        assert record.vectors == vectors
+        for options in (
+            {},
+            {"distinct_field": "source_id"},
+            {"text": "turbine", "text_fields": ("content",)},
+            {"vector": vectors["content_vector"], "vector_field": "content_vector"},
+        ):
+            [plain] = await store.query("source_chunks", VectorQuery(**options))
+            [full] = await store.query(
+                "source_chunks", VectorQuery(include_vectors=True, **options)
+            )
+            assert plain.id == full.id == "c"
+            assert plain.payload == full.payload == record.payload
+            assert plain.vectors == {}
+            assert full.vectors == vectors, options
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize("provider", ["es", "lancedb", "pgvector", "oceanbase"])
 async def test_all_vector_providers_expose_the_same_neutral_contract(provider: str) -> None:
     """All provider adapters expose one DTO contract without a public raw escape hatch."""

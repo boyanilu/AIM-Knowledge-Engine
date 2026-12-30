@@ -7,7 +7,6 @@ continued existence is the durable migration marker, even after the last deletio
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from array import array
@@ -21,6 +20,7 @@ from aimlab.sag.config import PostgresConnectionConfig
 from aimlab.sag.core.storage.pgvector_store import _HNSW_MAX_DIMENSIONS, _vec_literal
 from aimlab.sag.exceptions import DatabaseError
 
+from ._remote import identity_key
 from .types import (
     IMAGE_BATCH_SIZE,
     AssetKey,
@@ -37,8 +37,6 @@ from .types import (
 from .types import (
     IMAGE_FIELDS as _FIELDS,
 )
-
-_IDENTITY = ("source_id", "document_id", "assets_dir", "image_path", "image_url")
 
 
 def _asset_predicate(keys: tuple[AssetKey, ...], args: list[Any]) -> str:
@@ -83,12 +81,9 @@ def _where(clauses: list[str]) -> str:
 
 
 def _values(row: Row, width: int) -> tuple[Any, ...]:
-    # Long percent-encoded URLs can exceed a PostgreSQL btree index tuple.
-    # Preserve all five logical keys; the historical display ID is not unique.
-    identity = [row.get(k) for k in _IDENTITY]
-    if not all(identity) or not valid_image_vector(row.get("vector"), width):
+    if not valid_image_vector(row.get("vector"), width):
         raise ImageIndexInputError("图片向量或资产标识无效")
-    key = hashlib.sha256(json.dumps(identity).encode()).digest()
+    key = bytes.fromhex(identity_key(row))
     return (key, *(row.get(field) for field in _FIELDS), _vec_literal(row["vector"]))
 
 
@@ -99,7 +94,8 @@ def _insert(cursor: Any, rows: list[Row], width: int, *, importing: bool = False
         ""
         if importing
         else (
-            " ON CONFLICT (asset_key) DO UPDATE SET id=excluded.id, caption=excluded.caption, "
+            " ON CONFLICT (asset_key) DO UPDATE SET id=excluded.id, image_url=excluded.image_url, "
+            "caption=excluded.caption, "
             "heading=excluded.heading, input_fingerprint=excluded.input_fingerprint, vector=excluded.vector"
         )
     )
@@ -341,8 +337,7 @@ class PgImageStore:
         replace: bool,
         keep_urls: tuple[str, ...],
     ) -> None:
-        if not scope.publication:
-            raise ImageIndexInputError("Expected exactly one image publication")
+        scope = scope.merge_scope(rows, full=replace)
         with self._transaction() as cursor:
             width = _dimension(cursor)
             if width is None:
@@ -355,7 +350,8 @@ class PgImageStore:
                     width = dimensions
             if width != dimensions:
                 raise ImageIndexDimensionMismatch("图片索引维度不匹配", width, dimensions)
-            if replace:
+            # Also retire legacy URL-based keys for the exact assets in this patch.
+            if replace or rows:
                 clauses, args = _filters(scope)
                 if keep_urls:
                     clauses.append("image_url <> ALL(%s::text[])")

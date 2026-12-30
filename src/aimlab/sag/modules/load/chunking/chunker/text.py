@@ -6,6 +6,7 @@ import re
 
 from aimlab.sag.modules.load.chunking.chunker.base import BaseBlockChunker
 from aimlab.sag.modules.load.chunking.tokenizer import TokenizerTokenEstimator
+from aimlab.sag.modules.load.chunking.tokenizer.budget import fitting_prefix
 from aimlab.sag.modules.load.chunking.types import BlockType, SectionDraft, StructuredBlock
 
 
@@ -152,8 +153,7 @@ class MarkdownTextChunker(BaseBlockChunker):
         current_pos = 0
         protected_spans = self._find_protected_spans(text)
         while current_pos < len(text):
-            remaining = text[current_pos:]
-            cut = self._find_prefix_len_by_tokens(remaining, self.section_max_tokens)
+            cut = self._find_prefix_len_by_tokens(text, self.section_max_tokens, current_pos)
             if cut <= 0:
                 cut = 1
             # 切点落在受保护片段内时，回退到片段末尾，保证不切开链接/公式/代码。
@@ -162,25 +162,17 @@ class MarkdownTextChunker(BaseBlockChunker):
                 current_pos=current_pos,
                 protected_spans=protected_spans,
             )
-            chunks.append(remaining[:cut])
+            chunks.append(text[current_pos : current_pos + cut])
             current_pos += cut
         return chunks
 
-    def _find_prefix_len_by_tokens(self, text: str, max_tokens: int) -> int:
-        if not text:
-            return 0
-        low, high = 0, len(text)
-        best = 0
-        while low <= high:
-            mid = (low + high) // 2
-            prefix = text[:mid]
-            tokens = self.token_estimator.estimate_tokens(prefix)
-            if tokens <= max_tokens:
-                best = mid
-                low = mid + 1
-            else:
-                high = mid - 1
-        return best
+    def _find_prefix_len_by_tokens(self, text: str, max_tokens: int, start: int = 0) -> int:
+        return fitting_prefix(
+            len(text) - start,
+            lambda size: (
+                self.token_estimator.estimate_tokens(text[start : start + size]) <= max_tokens
+            ),
+        )
 
     @classmethod
     def _find_protected_spans(cls, text: str) -> list[tuple[int, int]]:

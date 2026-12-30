@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import TYPE_CHECKING
 
+from aimlab.sag._async_tasks import gather_or_cancel
 from aimlab.sag.core.adapters import Filter, VectorHit, VectorQuery
 from aimlab.sag.exceptions import InvalidInputError
 from aimlab.sag.pipeline.errors import SearchStageError
@@ -130,18 +130,24 @@ async def _recall_vectors(
         return tuple(hits)
 
     if events:
-        # Drain the other channel before releasing the search slot on errors or cancellation.
-        content_task = asyncio.create_task(channel("content_vector"))
-        title_task = asyncio.create_task(channel("title_vector"))
-        try:
-            content, title = await asyncio.gather(content_task, title_task)
-        except BaseException:
-            content_task.cancel()
-            title_task.cancel()
-            await asyncio.gather(content_task, title_task, return_exceptions=True)
-            raise
+        content, title = await gather_or_cancel(channel("content_vector"), channel("title_vector"))
     else:
         content, title = await channel("content_vector"), ()
+        if any(hit.payload.get("chunk_type") == "TABLE" for hit in content):
+            from aimlab.sag.core.storage.repositories.source_chunk_repository import (
+                hydrate_table_locations,
+            )
+
+            rows = await hydrate_table_locations(
+                [{**hit.payload, "chunk_id": hit.id} for hit in content],
+                resources.relational.session_factory(),
+            )
+            content = tuple(
+                replace(hit, payload={**hit.payload, "extra_data": row["extra_data"]})
+                if "extra_data" in row
+                else hit
+                for hit, row in zip(content, rows, strict=True)
+            )
     return VectorRecallResult(
         content=content,
         title=title,

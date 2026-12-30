@@ -360,6 +360,7 @@ class OperationResult(ContractModel):
     retryable: bool | None = None
     failure_code: str | None = None
     failure_message: str | None = None
+    superseded_by: str | None = None
     cleanup_pending: bool = False
     cleanup_error: str | None = None
     result: dict[str, JsonValue] | None = None

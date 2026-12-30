@@ -7,7 +7,7 @@ The caller owns the session and can compose several queries in one transaction.
 All records returned by these readers are detached values.
 """
 
-from .content import Chunk, ContentQueries, Heading, TextHit
+from .content import Chunk, ContentQueries, Heading, LocatedTextHit, SectionHeading, TextHit
 from .events import (
     EntityDetail,
     EntityLink,
@@ -34,8 +34,10 @@ __all__ = [
     "GraphEvent",
     "GraphQueries",
     "Heading",
+    "LocatedTextHit",
     "Overview",
     "RankedEntity",
+    "SectionHeading",
     "TextHit",
     "TimeBucket",
     "TimelineEvent",

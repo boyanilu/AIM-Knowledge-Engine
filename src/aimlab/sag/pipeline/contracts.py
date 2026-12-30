@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import (
     AliasChoices,
@@ -553,9 +553,6 @@ class EventDetail(ContractModel):
     updated_time: datetime
 
 
-_MAX_SEARCH_QUERY_CHARACTERS = 4_000
-_MAX_SEARCH_DATA_SOURCES = 100
-_MAX_SEARCH_SOURCES = 1_000
 _MAX_SEARCH_CREATORS = 1_000
 _MAX_DATA_SOURCE_ID_CHARACTERS = 36
 _MAX_SOURCE_ID_CHARACTERS = 100
@@ -563,6 +560,8 @@ _MAX_CREATOR_ID_CHARACTERS = 100
 
 
 class SearchScope(SearchContractModel):
+    MAX_DATA_SOURCES: ClassVar[int] = 100
+
     data_source_ids: tuple[str, ...]
     source_ids: tuple[str, ...] = ()
     creator_ids: tuple[str, ...] = ()
@@ -590,8 +589,8 @@ class SearchScope(SearchContractModel):
     @field_validator("data_source_ids")
     @classmethod
     def _bound_data_sources(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if len(value) > _MAX_SEARCH_DATA_SOURCES:
-            raise SagValidationError(f"data_source_ids 不能超过 {_MAX_SEARCH_DATA_SOURCES} 项")
+        if len(value) > cls.MAX_DATA_SOURCES:
+            raise SagValidationError(f"data_source_ids 不能超过 {cls.MAX_DATA_SOURCES} 项")
         if any(len(item) > _MAX_DATA_SOURCE_ID_CHARACTERS for item in value):
             raise SagValidationError(
                 f"data_source_id 不能超过 {_MAX_DATA_SOURCE_ID_CHARACTERS} 个字符"
@@ -601,8 +600,6 @@ class SearchScope(SearchContractModel):
     @field_validator("source_ids")
     @classmethod
     def _bound_sources(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if len(value) > _MAX_SEARCH_SOURCES:
-            raise SagValidationError(f"source_ids 不能超过 {_MAX_SEARCH_SOURCES} 项")
         if any(len(item) > _MAX_SOURCE_ID_CHARACTERS for item in value):
             raise SagValidationError(f"source_id 不能超过 {_MAX_SOURCE_ID_CHARACTERS} 个字符")
         return value
@@ -746,6 +743,8 @@ class SearchResult(SearchContractModel):
 
 # SearchOptions is imported lazily through a forward reference to keep contracts/options acyclic.
 class SearchRequest(SearchContractModel):
+    MAX_QUERY_CHARACTERS: ClassVar[int] = 4_000
+
     query: str
     scope: SearchScope
     options: SearchOptions
@@ -756,8 +755,8 @@ class SearchRequest(SearchContractModel):
         value = value.strip()
         if not value:
             raise SagValidationError("query 不能为空")
-        if len(value) > _MAX_SEARCH_QUERY_CHARACTERS:
-            raise SagValidationError(f"query 不能超过 {_MAX_SEARCH_QUERY_CHARACTERS} 个字符")
+        if len(value) > cls.MAX_QUERY_CHARACTERS:
+            raise SagValidationError(f"query 不能超过 {cls.MAX_QUERY_CHARACTERS} 个字符")
         return value
 
 

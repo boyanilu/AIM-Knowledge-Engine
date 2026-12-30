@@ -352,6 +352,7 @@ async def _pause(store, request) -> None:
         message="paused",
         retryable=True,
         owner_id=request.context.owner_id,
+        execution_attempt=execution.state.attempts,
     )
 
 
@@ -1363,7 +1364,8 @@ async def test_claim_cannot_cross_range_deletion_between_read_and_write(tmp_path
         assert await store.claim(request) is None
         current = await store.execution(request.context.operation_id)
         assert current is not None
-        assert current.state.status == "accepted"
+        assert current.state.status == "failed" and current.state.attempts == 0
+        assert current.state.failure_code == "stale_fence" and current.state.retryable is False
 
 
 async def test_input_checkpoint_rejects_old_execution_with_same_owner(tmp_path) -> None:

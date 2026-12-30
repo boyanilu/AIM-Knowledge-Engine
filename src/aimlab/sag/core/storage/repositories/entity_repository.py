@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
+from aimlab.sag._async_tasks import gather_or_cancel
 from aimlab.sag.core.adapters import Filter, VectorStore
 from aimlab.sag.core.storage.index_schemas import (
     StorageMode,
@@ -129,7 +129,7 @@ class EntityVectorRepository(BaseRepository):
 
         if not query_vectors or k <= 0:
             return []
-        batches = await asyncio.gather(
+        batches = await gather_or_cancel(
             *(
                 self.search_similar(
                     vector,

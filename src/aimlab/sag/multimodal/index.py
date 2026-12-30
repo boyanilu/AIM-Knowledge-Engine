@@ -234,7 +234,12 @@ class ImageIndex:
         replace: bool = False,
         keep: dict[AssetKey, str] | None = None,
     ) -> None:
-        """Patch or replace only this publication. Validate the whole batch before writing."""
+        """Update assets by (assets_dir, image_path) within a publication.
+
+        The URL prefix, fingerprint and vector may change on retry. A patch keeps
+        every asset outside the submitted pairs. A replacement keeps only the
+        submitted pairs and any explicitly retained assets.
+        """
         if not rows and not replace:
             return
         source, document, revision = publication

@@ -19,7 +19,10 @@ from aimlab.sag.exceptions import (
     CursorInvalidError,
     SearchSessionTooLargeError,
 )
+from aimlab.sag.modules.search.path_analyzer import PathAnalyzer
+from aimlab.sag.modules.search.tracker import RouteTraceSnapshot
 from aimlab.sag.pipeline import SearchRequest, SearchResult
+from aimlab.sag.pipeline.contracts import SearchGraph
 from aimlab.sag.queries import SearchPage
 
 _MAX_RESULT_BYTES = 16 * 1024 * 1024
@@ -81,8 +84,10 @@ class SearchSessionStore:
                 updated_time=now,
             )
             session.add(row)
+            # Host-provided sessions can expire every mapped attribute on commit.
+            page = self._page(row, result, 0)
             await session.commit()
-        return self._page(row, result, 0)
+        return page
 
     async def resume(self, cursor: str, cursor_request: SearchRequest) -> SearchPage:
         session_id, offset, signature = self._parse_cursor(cursor)
@@ -128,16 +133,40 @@ class SearchSessionStore:
             if offset < 0 or offset >= max(row.total, 1):
                 raise CursorInvalidError("search cursor offset is invalid")
             result = SearchResult.model_validate(row.result_payload)
-        return self._page(row, result, offset)
+            return self._page(row, result, offset)
 
     @classmethod
     def _page(cls, row: SAGSearchSession, result: SearchResult, offset: int) -> SearchPage:
         stop = min(offset + row.page_size, row.total)
-        updates: dict[str, Any]
-        if row.result_kind == "events":
-            updates = {"events": result.events[offset:stop], "chunks": ()}
-        else:
-            updates = {"events": (), "chunks": result.chunks[offset:stop]}
+        events = result.events[offset:stop] if row.result_kind == "events" else ()
+        chunks = result.chunks[offset:stop] if row.result_kind == "chunks" else ()
+        stats: dict[str, Any] = dict(result.stats)
+        stats["result"] = {"event_count": len(events), "chunk_count": len(chunks)}
+        updates: dict[str, Any] = {"events": events, "chunks": chunks, "stats": stats}
+        if result.graph is not None and row.total > row.page_size:
+            targets = [hit.id for hit in events or chunks]
+            trace = RouteTraceSnapshot.for_page(
+                SearchGraph.model_validate(result.graph), set(targets)
+            )
+            graph = trace.build_answer_graph(targets)
+            updates["graph"] = graph
+            stats["graph"] = {
+                **stats.get("graph", {}),
+                "node_count": len(graph.nodes),
+                "clue_count": len(graph.clues),
+            }
+            if result.paths is not None:
+                # Reuse the stored trace and limits for deterministic, page-local
+                # paths and counters. No model or repository query is repeated.
+                limits: dict[str, Any] = result.paths.stats
+                paths = PathAnalyzer().analyze(
+                    trace=trace,
+                    target_event_ids=targets,
+                    max_depth=limits.get("max_depth", PathAnalyzer.HARD_MAX_DEPTH),
+                    max_paths_per_event=limits.get("max_paths_per_event", 20),
+                )
+                updates["paths"] = paths
+                stats["path_analysis"] = paths.stats
         page_result = result.model_copy(update=updates)
         next_cursor = (
             cls._cursor(row.cursor_key, row.session_id, stop) if stop < row.total else None

@@ -28,6 +28,7 @@ def test_vector_values_reject_bool_nonfinite_and_wrong_dimension():
     assert valid_vector([True, 2.0], 2) is None
     assert valid_vector([float("nan"), 2.0], 2) is None
     assert valid_vector([1.0], 2) is None
+    assert valid_vector([0.0, 0.0], None) is None
 
 
 class _Embedding:
@@ -45,8 +46,9 @@ class _Embedding:
         return [[3.0, 4.0] for _ in texts]
 
 
-def _resolver(records, *, state=None, storage_error=None):
+def _resolver(records, *, state=None, storage_error=None, dimensions=None):
     embedding = _Embedding()
+    embedding.schema_dimensions = dimensions
     key = vector_key(embedding, "same", "normal")
     binding = VectorBinding(
         collection="chunks",
@@ -67,6 +69,9 @@ def _resolver(records, *, state=None, storage_error=None):
     )
     state = state or {
         "version": 1,
+        "logical_source_id": artifact.logical_source_id,
+        "baseline_source_id": artifact.source_id,
+        "baseline_generation_id": artifact.generation_id,
         "artifacts": {"old": artifact.model_dump(mode="json")},
         "vectors": {},
         "vector_budget_misses": [],
@@ -128,6 +133,9 @@ async def test_vector_scope_mismatch_fails():
     [
         [],
         [_old_record(vectors={"content_vector": [float("inf"), 2.0]})],
+        [_old_record(vectors={"content_vector": [0.0, 0.0]})],
+        [_old_record(vectors={"content_vector": [1e-40, 0.0]})],
+        [_old_record(vectors={"content_vector": [1e30, 0.0]})],
         [_old_record(vectors={"content_vector": [1.0]})],
     ],
 )
@@ -137,6 +145,47 @@ async def test_vector_misses_recompute_and_checkpoint_before_return(records):
     assert result[("new", "content_vector")] == [3.0, 4.0]
     assert embedding.calls == ["same"]
     assert state["vectors"]["chunks:new:content_vector"]["values"] == [3.0, 4.0]
+    assert state["vectors"]["chunks:new:content_vector"]["miss_reason"] == (
+        "vector_invalid" if records else "vector_missing"
+    )
+
+
+async def test_unchanged_provider_key_still_checks_the_current_schema_width():
+    resolver, embedding, _, state = _resolver([_old_record()], dimensions=3)
+
+    async def new_width(texts):
+        return [[1.0, 2.0, 3.0] for _ in texts]
+
+    embedding.batch_generate = new_width
+    result = await resolver.resolve("chunks", [("new", "content_vector", "same", "chunk")])
+    assert result[("new", "content_vector")] == [1.0, 2.0, 3.0]
+    assert state["vectors"]["chunks:new:content_vector"]["miss_reason"] == "vector_invalid"
+
+
+async def test_invalid_provider_output_never_enters_a_durable_snapshot():
+    resolver, embedding, _, state = _resolver([])
+
+    async def invalid_result(texts):
+        return [[0.0, 0.0] for _ in texts]
+
+    embedding.batch_generate = invalid_result
+    with pytest.raises(StateError, match="invalid numeric vector"):
+        await resolver.resolve("chunks", [("new", "content_vector", "same", "chunk")])
+    assert state["vectors"]["chunks:new:content_vector"]["values"] is None
+
+
+async def test_zero_current_snapshot_is_corruption_and_never_replayed():
+    from aimlab.sag._reuse_artifacts import validate_reuse_state
+    from aimlab.sag.exceptions import ValidationError
+
+    resolver, _, _, state = _resolver([_old_record()])
+    fields = [("new", "content_vector", "same", "chunk")]
+    await resolver.resolve("chunks", fields)
+    state["vectors"]["chunks:new:content_vector"]["values"] = [0.0, 0.0]
+    with pytest.raises(ValidationError, match="invalid vector snapshot values"):
+        validate_reuse_state(state)
+    with pytest.raises(StateError, match="snapshot is corrupt"):
+        await resolver.resolve("chunks", fields)
 
 
 async def test_storage_exception_is_not_converted_to_reuse_miss():

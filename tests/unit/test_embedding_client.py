@@ -186,6 +186,12 @@ async def test_document_processor_preserves_normalized_retry_contract() -> None:
         (_response((0, [1.0, 2.0])), "返回数量错误"),
         (_response((0, [1.0, 2.0]), (0, [3.0, 4.0])), "结果索引"),
         (_response((0, [1.0]), (1, [2.0])), "返回维度错误"),
+        (_response((0, [1.0, 2.0]), (1, [])), "空向量"),
+        (_response((0, [1.0, 2.0]), (1, [0.0, 0.0])), "无效的余弦向量"),
+        (_response((0, [1.0, 2.0]), (1, [float("nan"), 2.0])), "无效的余弦向量"),
+        (_response((0, [1.0, 2.0]), (1, [True, 1.0])), "无效的余弦向量"),
+        (_response((0, [1.0, 2.0]), (1, [1e-40, 0.0])), "无效的余弦向量"),
+        (_response((0, [1.0, 2.0]), (1, [1e30, 0.0])), "无效的余弦向量"),
     ],
 )
 async def test_embedding_client_rejects_malformed_provider_batches(
@@ -203,6 +209,36 @@ async def test_embedding_client_rejects_malformed_provider_batches(
 
     with pytest.raises(AIError, match=message):
         await client.batch_generate(["first", "second"])
+
+
+async def test_unknown_embedding_width_must_be_consistent_inside_one_batch() -> None:
+    FakeOpenAI.responses = [_response((0, [1.0]), (1, [1.0, 0.0]))]
+    client = EmbeddingClient(model="embedding-model", api_key="secret")
+    with pytest.raises(AIError, match="返回维度错误"):
+        await client.batch_generate(["first", "second"])
+
+
+async def test_host_adapter_validates_single_batch_and_multimodal_vectors() -> None:
+    from unittest.mock import AsyncMock
+
+    from aimlab.sag.config import RuntimeLimits
+    from aimlab.sag.core.adapters.limited import LimitedEmbeddingAdapter
+    from aimlab.sag.runtime import RuntimeGovernor
+
+    inner = SimpleNamespace(
+        generate=AsyncMock(return_value=[1.0]),
+        batch_generate=AsyncMock(return_value=[[1.0, 0.0], [0.0, 0.0]]),
+        generate_multimodal=AsyncMock(return_value=[0.0, float("inf")]),
+    )
+    adapter = LimitedEmbeddingAdapter(inner, RuntimeGovernor(RuntimeLimits()), schema_dimensions=2)
+    with pytest.raises(AIError):
+        await adapter.generate("first")
+    with pytest.raises(AIError):
+        await adapter.batch_generate(["first", "second"])
+    with pytest.raises(AIError):
+        await adapter.generate_multimodal({"text": "first"})
+    inner.generate.return_value = [1.0, 0.0]
+    assert await adapter.generate("first") == [1.0, 0.0]
 
 
 async def test_embedding_unknown_error_keeps_raw_text_for_diagnosis(
@@ -367,6 +403,69 @@ async def test_prepared_embedding_input_is_the_input_sent_by_single_and_batch(mo
         assert await client.generate("a" * 40) == [1.0, 2.0]
         assert await client.batch_generate(["a" * 40]) == [[3.0, 4.0]]
         assert [call["input"] for call in client.client.embeddings.calls] == ["a" * 9, ["a" * 9]]
+    finally:
+        await client.close()
+
+
+async def test_native_chunk_inputs_match_the_wire_text_and_formatter_identity(monkeypatch):
+    from aimlab.sag.core.adapters import embedding_formatter_version, truncate_for_embedding
+    from aimlab.sag.core.ai import embedding
+    from aimlab.sag.pipeline import NATIVE_EMBEDDING_INPUT_VERSION, chunk_embedding_inputs
+
+    monkeypatch.setattr(embedding, "_token_encoding", lambda: None)
+    assert NATIVE_EMBEDDING_INPUT_VERSION == "sag.native.v1"
+    inputs = chunk_embedding_inputs("Intro", "Body")
+    FakeOpenAI.responses = [_response((0, [5.0, 1.0]), (1, [4.0, 1.0]))]
+    client = EmbeddingClient(model="model", api_key="k", max_tokens=512)
+    try:
+        prepared = [client.prepare_input(value) for value in inputs]
+        assert all(
+            item.model_identity.formatter_version == embedding_formatter_version()
+            for item in prepared
+        )
+        wire = [item.wire_text for item in prepared]
+        assert wire == [truncate_for_embedding(value, 512) for value in inputs] == ["Intro", "Body"]
+        assert await client.batch_generate(list(inputs)) == [[5.0, 1.0], [4.0, 1.0]]
+        assert client.client.embeddings.calls[0]["input"] == wire
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("offline", [False, True])
+async def test_wire_input_is_a_complete_utf8_prefix_within_token_budget(monkeypatch, offline):
+    import tiktoken
+
+    from aimlab.sag.core.adapters import embedding_formatter_version, truncate_for_embedding
+    from aimlab.sag.core.ai import embedding
+
+    # A tiny local vocabulary where 中 merges into one token and 铆 takes three.
+    ranks = {bytes([i]): i for i in range(256)}
+    ranks["中".encode()[:2]] = 256
+    ranks["中".encode()] = 257
+    tokenizer = tiktoken.Encoding(
+        name="test-bpe",
+        pat_str=r"(?s).+",
+        mergeable_ranks=ranks,
+        special_tokens={},
+    )
+    monkeypatch.setattr(embedding, "_token_encoding", lambda: None if offline else tokenizer)
+    body = "铆钉厚度"
+    FakeOpenAI.responses = [_response((0, [1.0])), _response((0, [1.0]))]
+    client = EmbeddingClient(model="model", api_key="k", max_tokens=8)
+    try:
+        # Four characters, twelve tokens. The seventh token splits the third character.
+        prepared = client.prepare_input(body)
+        assert prepared.wire_text == truncate_for_embedding(body, 8) == "铆钉"
+        assert len(tokenizer.encode(prepared.wire_text)) <= 7
+        assert prepared.model_identity.formatter_version == embedding_formatter_version()
+        assert ("utf8-bytes" if offline else tokenizer.name) in embedding_formatter_version()
+        await client.generate(body)
+        await client.batch_generate([body])
+        assert [call["input"] for call in client.client.embeddings.calls] == ["铆钉", ["铆钉"]]
+        assert truncate_for_embedding("铆🙂", 8) == "铆🙂"
+        assert truncate_for_embedding("🚀🚀", 8) == "🚀"
+        assert truncate_for_embedding("中" * 8, 8) == "中" * (2 if offline else 7)
+        assert truncate_for_embedding(body, 0) == body
     finally:
         await client.close()
 

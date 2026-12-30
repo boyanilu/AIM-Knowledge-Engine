@@ -923,7 +923,7 @@ class DataEngine:
         # 插入缺失),保证与目标 entity_types 完全一致,且不破坏已有 entity 的外键引用。
         # 注意:不能用 DELETE 清空——Entity.entity_type_id 外键是 ondelete=RESTRICT。
         if self._config.entity_types_mode == "replace":
-            if self._config.entity_types:
+            if self._config.entity_types is not None:
                 specs = [
                     (e.type, e.name or e.type.capitalize(), e.description)
                     for e in self._config.entity_types
@@ -1414,7 +1414,6 @@ class DataEngine:
                 if resumed:
                     assert query.cursor is not None
                     page = await store.resume(query.cursor, request)
-                    self._validate_search_result_scope(request, page.result)
                 else:
                     visibility = await self._resolve_active_generations(
                         request.scope.data_source_ids,
@@ -1434,6 +1433,7 @@ class DataEngine:
                         ttl_seconds=query.ttl_seconds,
                         visibility=visibility,
                     )
+                self._validate_search_result_scope(request, page.result)
         except Exception as exc:
             await self._emit_search_event(
                 request.options,
@@ -1726,7 +1726,6 @@ class DataEngine:
         observer: StageObserver | None = None,
         cancellation: CancellationToken | None = None,
     ) -> OperationResult:
-        from aimlab.sag._operation_store import _requires_execution_attempt
         from aimlab.sag.exceptions import OperationConflictError
 
         if cancellation is not None and cancellation.is_cancelled:
@@ -1785,6 +1784,7 @@ class DataEngine:
                     if "chunk_ref" in replay.work_payload:
                         from pydantic import TypeAdapter
 
+                        from aimlab.sag._source_carrier import CarrierUpdate
                         from aimlab.sag.pipeline import ChunkSetRef
 
                         await self._extract_adapter._validate_resume(
@@ -1794,6 +1794,11 @@ class DataEngine:
                             request.extraction_options,
                             runtime_fingerprint=runtime_fingerprint,
                             progress=replay.work_payload.get("extraction_progress"),
+                            pending_carrier=(
+                                CarrierUpdate(**replay.work_payload["carrier"])
+                                if "carrier" in replay.work_payload
+                                else None
+                            ),
                             reference_time=store.extraction_reference_time(replay),
                             **(
                                 {
@@ -1845,8 +1850,7 @@ class DataEngine:
             advance_kwargs["image_inputs"] = image_inputs
         if cancellation is not None:
             advance_kwargs["cancellation"] = cancellation
-        if _requires_execution_attempt(request):
-            advance_kwargs["execution_attempt"] = execution.state.attempts
+        advance_kwargs["execution_attempt"] = execution.state.attempts
 
         async def advance():
             return await self._advance_process_operation(
@@ -2166,6 +2170,7 @@ class DataEngine:
         """Delete one invisible generation, vectors first and relations second."""
         from sqlalchemy import delete, select
 
+        from aimlab.sag._operation_store import guard_event_cascade
         from aimlab.sag.db import (
             ArticleSection,
             ChatMessage,
@@ -2198,17 +2203,14 @@ class DataEngine:
                     )
                 ).all()
             )
-            event_ids = tuple(
-                (
-                    await session.scalars(
-                        select(SourceEvent.id).where(
-                            SourceEvent.data_source_id == target_data_source_id,
-                            SourceEvent.source_id == source_id,
-                            SourceEvent.generation_id == generation_id,
-                        )
-                    )
-                ).all()
+            event_scope = (
+                SourceEvent.data_source_id == target_data_source_id,
+                SourceEvent.source_id == source_id,
+                SourceEvent.generation_id == generation_id,
             )
+            event_ids = tuple(await session.scalars(select(SourceEvent.id).where(*event_scope)))
+            if event_ids:
+                await guard_event_cascade(session, *event_scope)
             association_rows = (
                 list(
                     (
@@ -2269,6 +2271,7 @@ class DataEngine:
                         await session.commit()
                         return True
                 if event_ids:
+                    await guard_event_cascade(session, *event_scope, detach=True)
                     await session.execute(
                         delete(EventEntity).where(EventEntity.event_id.in_(event_ids))
                     )
@@ -2334,6 +2337,7 @@ class DataEngine:
                     work_payload=None,
                     cleanup_completed_at=now,
                     cleanup_error=None,
+                    updated_time=SAGOperation.updated_time,
                 )
             )
             await session.commit()
@@ -2374,7 +2378,7 @@ class DataEngine:
                     SAGOperation.retryable.is_(False),
                     SAGOperation.cleanup_completed_at.is_(None),
                 )
-                .values(cleanup_error=message[:4000])
+                .values(cleanup_error=message[:4000], updated_time=SAGOperation.updated_time)
             )
             await session.commit()
 
@@ -2397,9 +2401,11 @@ class DataEngine:
         cancellation: CancellationToken | None = None,
         image_inputs: ValidatedImageInputs | None = None,
     ) -> OperationResult:
+        from dataclasses import asdict
+
         from pydantic import TypeAdapter
 
-        from aimlab.sag._operation_store import _requires_execution_attempt
+        from aimlab.sag._source_carrier import CarrierUpdate
         from aimlab.sag.operations import OperationCheckpoint
         from aimlab.sag.pipeline import (
             ChunkSet,
@@ -2416,7 +2422,7 @@ class DataEngine:
         execution = await store.execution(request.context.operation_id)
         if execution is None:
             raise StateError("durable operation is missing")
-        if _requires_execution_attempt(request) and (
+        if (
             execution.state.attempts != execution_attempt
             or execution.owner_id != request.context.owner_id
             or execution.state.status != "running"
@@ -2427,11 +2433,7 @@ class DataEngine:
         checkpoint = OperationCheckpoint(str(execution.state.checkpoint))
         work = dict(execution.work_payload)
         stage_started_at = perf_counter()
-        stage_kwargs: dict[str, Any] = (
-            {"execution_attempt": execution.state.attempts}
-            if _requires_execution_attempt(request)
-            else {}
-        )
+        stage_kwargs: dict[str, Any] = {"execution_attempt": execution.state.attempts}
 
         async def guard_relation_commit(session: Any) -> None:
             await store.guard_execution(
@@ -2439,8 +2441,6 @@ class DataEngine:
             )
 
         def bind_vector_writes() -> AbstractContextManager[None]:
-            if request.context.isolation is None:
-                return nullcontext()
             from aimlab.sag.core.adapters.limited import LimitedVectorStore
 
             assert self._resources is not None
@@ -2452,11 +2452,7 @@ class DataEngine:
                 )
             )
 
-        commit_kwargs = (
-            {"operation_guard": guard_relation_commit}
-            if request.context.isolation is not None
-            else {}
-        )
+        commit_kwargs = {"operation_guard": guard_relation_commit}
         from aimlab.sag.core.ai.usage import capture_embedding_timing
 
         if request.reuse_options is not None and "reuse_state" in work:
@@ -2514,6 +2510,15 @@ class DataEngine:
             )
             work.pop("parsed", None)
             work["chunks"] = chunks.model_dump(mode="json")
+            identity = self._publication_identity(
+                request,
+                chunks,
+                runtime=execution.request_payload.get("_input_guard", {}).get(
+                    "runtime_fingerprint"
+                ),
+            )
+            if identity is not None:
+                work["publication_identity"] = identity
             record_stage_time("chunk_seconds")
             return await store.checkpoint(
                 request,
@@ -2606,6 +2611,7 @@ class DataEngine:
             )
             work.pop("chunks", None)
             work["chunk_ref"] = chunk_ref.model_dump(mode="json")
+            work["carrier"] = asdict(CarrierUpdate.from_chunks(descriptor, chunks))
             if reuse_vectors is not None:
                 work["reuse_counters"] = {
                     "source_chunk_vector_fields_reused": reuse_vectors.counts["reused"],
@@ -2709,6 +2715,7 @@ class DataEngine:
                 if request.context.isolation is not None
                 else None
             )
+            pending_carrier = CarrierUpdate(**work["carrier"]) if "carrier" in work else None
             try:
                 prepared = await prepare(
                     chunk_ref,
@@ -2716,6 +2723,7 @@ class DataEngine:
                     on_progress=report_extraction_progress,
                     checkpoint=save_chunk_checkpoint,
                     runtime_fingerprint=runtime_fingerprint,
+                    pending_carrier=pending_carrier,
                     **commit_kwargs,
                     **(
                         {"reference_time": reference_time}
@@ -2771,6 +2779,8 @@ class DataEngine:
             latest = await store.execution(request.context.operation_id)
             assert latest is not None
             work = dict(latest.work_payload)
+            if pending_carrier is not None:
+                work["carrier"] = asdict(pending_carrier)
             from aimlab.sag._extraction_progress import extraction_progress_summary
 
             if "extraction_progress" in work:
@@ -2825,6 +2835,7 @@ class DataEngine:
             ):
                 event_ref = await commit(
                     work["prepared_extraction"],
+                    input_isolated=request.context.isolation is not None,
                     **({"reuse_vectors": reuse_vectors} if reuse_vectors is not None else {}),
                     **commit_kwargs,
                 )
@@ -3086,7 +3097,14 @@ class DataEngine:
             StorageSchemaMismatchError,
             VectorSyncError,
         )
+        from aimlab.sag.pipeline.errors import PipelineError
 
+        if isinstance(exc, PipelineError) and exc.code in {
+            "source_already_exists",
+            "chunk_version_conflict",
+            "source_type_conflict",
+        }:
+            return False, exc.code
         if isinstance(exc, StaleFenceError):
             return False, "stale_fence"
         if isinstance(exc, OperationConflictError):
@@ -3269,11 +3287,7 @@ class DataEngine:
                 duration_seconds=perf_counter() - call_started_at,
             )
             return current
-        delete_kwargs = (
-            {"execution_attempt": claimed.state.attempts}
-            if request.context.isolation is not None
-            else {}
-        )
+        delete_kwargs = {"execution_attempt": claimed.state.attempts}
 
         async def delete_entity_vectors(ids: tuple[str, ...]) -> None:
             if isinstance(request, DeleteSourceRequest):
@@ -3605,6 +3619,36 @@ class DataEngine:
         from aimlab.sag._input_preparation import prepare_input
 
         return await prepare_input(request, image_enricher=self._image_enricher)
+
+    def _publication_identity(
+        self, request: ProcessSourceRequest, chunks: ChunkSet, *, runtime: str | None
+    ) -> str | None:
+        """Identify a complete reusable result independent of the delivery and write policy."""
+        from aimlab.sag._source_reuse import fingerprint
+        from aimlab.sag.pipeline import UnsupportedStageOptionError
+
+        if request.reuse_options is not None:
+            # Baseline reuse has its own accounting and artifact contract.
+            return None
+        try:
+            runtime = runtime or self._input_runtime_fingerprint()
+        except UnsupportedStageOptionError:
+            # Legacy adapters without stable model identities can still process inputs.
+            return None
+        return fingerprint(
+            {
+                "runtime": runtime,
+                "source": chunks.source_version,
+                "chunks": chunks.chunk_version,
+                "descriptor": (
+                    request.source.descriptor.model_dump(mode="json")
+                    if request.source.descriptor is not None
+                    else None
+                ),
+                "index": request.index_options.model_dump(mode="json", exclude={"replace_policy"}),
+                "extract": request.extraction_options.model_dump(mode="json"),
+            }
+        )
 
     def _input_runtime_fingerprint(self) -> str:
         """Fingerprint result-affecting settings without credentials or retry limits."""

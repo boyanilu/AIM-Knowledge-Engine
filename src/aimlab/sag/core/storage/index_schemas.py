@@ -210,7 +210,10 @@ def prepare_vector_for_index(
             f"{index} embedding dims too short: got={len(vector)} "
             f"need>={LITE_EVENT_ENTITY_VECTOR_DIMENSIONS}"
         )
-    return [float(value) for value in vector[:LITE_EVENT_ENTITY_VECTOR_DIMENSIONS]]
+    projected = vector[:LITE_EVENT_ENTITY_VECTOR_DIMENSIONS]
+    if not valid_cosine_vector(projected, LITE_EVENT_ENTITY_VECTOR_DIMENSIONS):
+        raise InvalidInputError(f"{index} has an invalid cosine vector after lite truncation")
+    return [float(value) for value in projected]
 
 
 def sql_schema_sample(

@@ -279,7 +279,10 @@ class _VectorStoreOperations:
         source_kwargs: dict[str, object] = {}
         if self.provider == "es" and not request.include_vectors:
             source_kwargs["source_excludes"] = ["vector", "*_vector"]
-        if self.provider in {"pgvector", "paradedb", "oceanbase"} and request.include_vectors:
+        if (
+            self.provider in {"lancedb", "pgvector", "paradedb", "oceanbase"}
+            and request.include_vectors
+        ):
             source_kwargs["include_vector"] = True
         raw_hits: list[dict[str, Any]]
         if request.vector is not None:

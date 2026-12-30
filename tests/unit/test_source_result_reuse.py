@@ -146,6 +146,111 @@ async def test_untitled_chunk_shares_its_body_vector_without_extra_embedding(reu
     assert record.vectors["heading_vector"] == record.vectors["content_vector"]
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+async def test_zero_embedding_never_publishes_a_ready_source(reuse_engine, monkeypatch, reuse):
+    from aimlab.sag.core.ai.embedding import EmbeddingClient
+
+    engine, _, embed_calls = reuse_engine
+    original = EmbeddingClient._create_embeddings
+
+    async def zero_embeddings(self, input_data, **kwargs):
+        response = await original(self, input_data, **kwargs)
+        for item in response.data:
+            item.embedding = [0.0] * 32
+        return response
+
+    monkeypatch.setattr(EmbeddingClient, "_create_embeddings", zero_embeddings)
+    request = _request(1, "alpha", reuse=reuse)
+    result = await engine.process_source(request)
+    assert embed_calls and result.status == "failed"
+    async with engine._session_factory() as session:
+        manifest = await session.get(SAGSourceManifest, (DS, request.source.descriptor.source_id))
+        assert manifest is None or manifest.active_generation_id is None
+
+
+async def test_bad_historical_body_is_recomputed_and_searchable(reuse_engine):
+    from dataclasses import replace
+
+    from aimlab.sag.pipeline import SearchOptions, SearchRequest, SearchScope
+    from aimlab.sag.storage import valid_cosine_vector
+
+    engine, _, embed_calls = reuse_engine
+    first = await engine.process_source(_request(1, "alpha"))
+    assert first.status == "succeeded"
+    store = engine.resources.vector
+    (old, *_) = await store.get_many("source_chunks", first.result["chunk_ref"]["chunk_ids"])
+    # Simulate a row written by a previous release. Preserve its identity and provenance.
+    damaged = replace(old, vectors={**old.vectors, "content_vector": [0.0] * 32})
+    assert (await store.upsert("source_chunks", [damaged])).succeeded_ids == (old.id,)
+    embed_calls.clear()
+    second = await engine.process_source(_request(2, "alpha", first.source_id))
+    assert second.status == "succeeded", second.failure_message
+    summary = second.result["processing_summary"]
+    assert summary["source_chunk_vector_fields_generated"] == 1
+    assert summary["source_chunk_vector_fields_reused"] >= 1
+    assert embed_calls == [old.payload["content"]]
+    rows = await store.get_many("source_chunks", second.result["chunk_ref"]["chunk_ids"])
+    assert rows and all(valid_cosine_vector(row.vectors["content_vector"], 32) for row in rows)
+    repaired = next(row for row in rows if row.payload["content"] == old.payload["content"])
+    assert repaired.vectors["content_vector"] == old.vectors["content_vector"]
+    found = await engine.search(
+        SearchRequest(
+            query=old.payload["content"],
+            scope=SearchScope(data_source_ids=(DS,), source_ids=(second.source_id,)),
+            options=SearchOptions(strategy="vector", return_type="chunk"),
+        )
+    )
+    assert any(hit.id == repaired.id for hit in found.chunks)
+
+
+async def test_reuse_obeys_current_overlap_chunk_length_like_cold_extraction(reuse_engine):
+    engine, llm_calls, _ = reuse_engine
+    body = "alpha " * 61 + "end。\n\n验收合格"
+    baseline = None
+    for revision, overlap in enumerate((12, 0, 0), 1):
+        request = _request(revision, body, previous=baseline if revision == 2 else None)
+        request = request.model_copy(
+            update={
+                "source": request.source.model_copy(update={"content": body}),
+                "chunk_options": ChunkOptions(
+                    strategy="overlap", max_tokens=32, overlap_tokens=overlap
+                ),
+            }
+        )
+        source_id = request.source.descriptor.source_id
+        if revision == 1:
+            baseline = source_id
+        llm_calls.clear()
+        result = await engine.process_source(request)
+        assert result.status == "succeeded", result.failure_message
+        async with engine._session_factory() as session:
+            chunks = (
+                await session.scalars(
+                    select(SourceChunk)
+                    .where(SourceChunk.source_id == source_id)
+                    .order_by(SourceChunk.rank)
+                )
+            ).all()
+            event_chunks = (
+                await session.scalars(
+                    select(SourceEvent.chunk_id).where(SourceEvent.source_id == source_id)
+                )
+            ).all()
+        assert len(chunks) >= 2
+        assert all(chunk.chunk_length >= 20 for chunk in chunks[:-1])
+        if revision == 1:
+            assert chunks[-1].chunk_length >= 20
+            assert set(event_chunks) == {chunk.id for chunk in chunks}
+        else:
+            assert chunks[-1].chunk_length == 4
+            assert set(event_chunks) == {chunk.id for chunk in chunks[:-1]}
+            reused = result.result["processing_summary"]["extraction_reused"]
+            # Other chunk inputs may also change as the overlap budget changes.
+            if revision == 3:
+                assert reused == 0
+            assert len(llm_calls) + reused == len(chunks) - 1
+
+
 async def test_three_versions_reuse_computation_and_rebind_all_ids(reuse_engine):
     engine, llm_calls, embed_calls = reuse_engine
     assert engine.capabilities().source_result_reuse

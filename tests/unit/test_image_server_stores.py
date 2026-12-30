@@ -130,6 +130,58 @@ def _image_row(path):
     }
 
 
+def test_elasticsearch_patch_retires_only_previous_ids_of_the_submitted_asset(monkeypatch):
+    from elasticsearch import helpers
+
+    from aimlab.sag.multimodal._remote import digest
+
+    store = ESImageStore(ElasticsearchVectorConfig())
+    client = Mock()
+    monkeypatch.setattr(store, "_client", lambda: nullcontext(client))
+    client.indices.get_mapping.return_value = {store.index: {"mappings": _mapping(2)}}
+    client.delete_by_query.return_value = {"total": 0, "deleted": 0}
+    writes = []
+    monkeypatch.setattr(helpers, "bulk", lambda client, actions, **kw: writes.extend(actions))
+    index = ImageIndex(store)
+    original = _image_row("a.png")
+    updated = {**original, "image_url": "/new" + original["image_url"]}
+    for row in (original, updated):
+        index.merge(("source", "doc", "v2"), 2, [row])
+    assert writes[0]["_id"] == writes[1]["_id"]
+    assert writes[1]["_source"]["image_url"] == updated["image_url"]
+    query = client.delete_by_query.call_args.kwargs["query"]["bool"]
+    assert query["filter"] == [
+        {"terms": {"publication_key": [digest("source", "publication=v2")]}},
+        {"terms": {"document_key": [digest("doc")]}},
+        {"terms": {"asset_key": [digest("book.assets", "a.png")]}},
+    ]
+    assert query["must_not"] == [{"terms": {"identity_key": [writes[1]["_id"]]}}]
+
+
+def test_oceanbase_image_patch_removes_only_the_exact_asset(monkeypatch):
+    from aimlab.sag.multimodal import oceanbase
+    from aimlab.sag.multimodal._remote import digest
+
+    store = oceanbase.OceanBaseImageStore(
+        OceanBaseConnectionConfig(user="test", password="", database="test")
+    )
+    cursor = Mock()
+    monkeypatch.setattr(store, "_transaction", lambda: nullcontext(cursor))
+    monkeypatch.setattr(oceanbase, "_dimension", lambda cursor: 2)
+    insert = Mock()
+    monkeypatch.setattr(oceanbase, "_insert", insert)
+    row = _image_row("a.png")
+    ImageIndex(store).merge(("source", "doc", "v2"), 2, [row])
+    statement, params = cursor.execute.call_args.args
+    assert "DELETE FROM document_images" in statement
+    assert params == [
+        digest("source", "publication=v2"),
+        digest("doc"),
+        digest("book.assets", "a.png"),
+    ]
+    insert.assert_called_once_with(cursor, [row])
+
+
 @pytest.mark.parametrize(
     ("statuses", "retryable"),
     [((201, 400), False), ((429, 400), False), ((429, 503), True)],
