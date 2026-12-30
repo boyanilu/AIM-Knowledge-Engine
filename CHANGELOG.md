@@ -12,8 +12,9 @@
   chunks and keeps unselected evidence intact.
 - **Search and readers** support document filters beyond 1,000 IDs. Scoped
   retrieval preserves eligible text without event matches, uses the configured
-  ranking budgets and stops outstanding work on cancellation. Published reads
-  keep pagination, exact matching and table locations consistent.
+  ranking budgets with LiteLLM and stops outstanding work on cancellation.
+  Rank-only LLM results now retain the original similarity for filtering.
+  Published reads keep pagination, exact matching and table locations consistent.
 - **Embeddings and storage** validate vector dimensions and cosine norms before
   reuse, enforce token limits on Unicode input and refresh image references on
   retry. Local startup can inspect existing relations without modifying them.

@@ -63,12 +63,14 @@ class ResultHydrator:
         self.repositories = repositories
 
     @staticmethod
-    def _rank_metadata(components: Mapping[str, float]) -> dict[str, JsonValue]:
-        # Keep the normalized event similarity separate from the reciprocal
-        # rank sum for consumers that apply a semantic relevance threshold.
-        if "rrf" not in components:
+    def _rank_metadata(
+        components: Mapping[str, float], *, llm_rank_only: bool
+    ) -> dict[str, JsonValue]:
+        # Similarity thresholds need the winning event's vector score even
+        # when the ranker returns only an order or a reciprocal rank sum.
+        if not llm_rank_only and "rrf" not in components:
             return {}
-        metadata: dict[str, JsonValue] = {"score_source": "rrf"}
+        metadata: dict[str, JsonValue] = {"score_source": "llm" if llm_rank_only else "rrf"}
         if "vector" in components:
             metadata["vector_score"] = components["vector"]
         return metadata
@@ -89,6 +91,7 @@ class ResultHydrator:
         scores: Mapping[str, float],
         *,
         components: Mapping[str, Mapping[str, float]] | None = None,
+        llm_rank_only: bool = False,
     ) -> tuple[SearchHit, ...]:
         rows = await self.repositories.events.get_events_by_ids(event_ids)
         record_map = {
@@ -111,7 +114,9 @@ class ResultHydrator:
                 ),
                 metadata={
                     "scores": cast(JsonValue, dict(score_components.get(event_id, {}))),
-                    **self._rank_metadata(score_components.get(event_id, {})),
+                    **self._rank_metadata(
+                        score_components.get(event_id, {}), llm_rank_only=llm_rank_only
+                    ),
                 },
                 chunk_id=str(record_map[event_id].get("chunk_id") or "") or None,
             )
@@ -125,6 +130,7 @@ class ResultHydrator:
         scores: Mapping[str, float],
         *,
         components: Mapping[str, Mapping[str, float]] | None = None,
+        llm_rank_only: bool = False,
     ) -> tuple[SearchHit, ...]:
         event_rows = await self.repositories.events.get_events_by_ids(
             event_ids,
@@ -170,7 +176,9 @@ class ResultHydrator:
                     metadata=self._chunk_metadata(
                         row,
                         event_ids=cast(JsonValue, linked_events),
-                        **self._rank_metadata((components or {}).get(best_event, {})),
+                        **self._rank_metadata(
+                            (components or {}).get(best_event, {}), llm_rank_only=llm_rank_only
+                        ),
                     ),
                 )
             )

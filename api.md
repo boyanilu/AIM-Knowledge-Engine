@@ -114,7 +114,9 @@ of a rejected event moves to the closest retained ancestor or becomes a root.
   `include_ranked_candidates=True` shows up to 20 candidates before the final limit.
 - RRF hits keep the reciprocal rank sum in `hit.score`. For events and their
   chunks, `hit.metadata["score_source"] == "rrf"` identifies this scale.
-  `vector_score` in the same metadata gives the winning event's query similarity
+  When an LLM selects by rank alone, `hit.score` remains `None` and
+  `hit.metadata["score_source"] == "llm"` identifies the model order.
+  For both kinds of ranking, `vector_score` gives the winning event's query similarity
   when available, on the engine's `(1 + cosine) / 2` scale. Direct chunk
   supplements retain their own vector score and
   `recall_channel="query_chunk_fallback"`.

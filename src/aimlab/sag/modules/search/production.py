@@ -336,6 +336,7 @@ class ProductionSearchExecutor(BaseGraphSearchExecutor):
                     final_event_ids,
                     ranked_scores,
                     components=state.event_score_components,
+                    llm_rank_only=state.llm_rank_only,
                 )
                 chunks = ()
             state.timings["hydrate"] = _elapsed(hydrate_started)

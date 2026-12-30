@@ -922,6 +922,9 @@ def test_valid_llm_rank_and_relation_selection_return_model_order() -> None:
     # 打分契约带 LLM 分数；名次挑选契约不产分，score 为 None。
     assert [hit.score for hit in ranked.events] == [0.95, 0.8]
     assert [hit.score for hit in selected.events] == [None, None]
+    assert all("score_source" not in hit.metadata for hit in ranked.events)
+    assert all(hit.metadata["score_source"] == "llm" for hit in selected.events)
+    assert [hit.metadata["vector_score"] for hit in selected.events] == [0.8, 0.9]
     assert ranked.stats["ranking"]["fallback_reason"] is None
     assert selected.stats["ranking"]["fallback_reason"] is None
     assert selected.stats["prompts"] == {
@@ -1025,6 +1028,8 @@ def test_chunk_hydration_keeps_llm_rank_order_when_the_model_returns_no_scores()
 
     assert [hit.id for hit in result.chunks] == ["chunk-a", "chunk-z"]
     assert [hit.score for hit in result.chunks] == [None, None]
+    assert all(hit.metadata["score_source"] == "llm" for hit in result.chunks)
+    assert [hit.metadata["vector_score"] for hit in result.chunks] == [0.8, 0.9]
 
 
 def test_event_results_optionally_include_their_source_chunk() -> None:
@@ -1337,6 +1342,7 @@ def test_rank_events_backfills_missing_vector_scores_from_pool() -> None:
     # event-shared 无 vector 分量，缺分回退到池分（0.8）；event-direct 保持原分
     assert scores["event-direct"] == 0.9
     assert scores["event-shared"] == 0.8
+    assert state.event_score_components["event-shared"]["vector"] == 0.8
 
 
 def test_production_llm_rank_bounds_candidate_content() -> None:
