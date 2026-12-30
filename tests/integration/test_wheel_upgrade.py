@@ -219,21 +219,23 @@ async def test_aim_replays_upstream_store_without_reextraction(
         assert models.calls == calls
         baseline = json.loads((tmp_path / "baseline.json").read_bytes())
         if checkpoint == "ready":
-            # The original wheel predates the supersession field and explicit
-            # RRF score provenance. Derive the additions from its own graph
-            # and compare every existing field, including rank and order.
+            # Derive the new score metadata from the old wheel's own graph.
+            # Keep every original field, including score, rank and order.
             baseline["receipt"]["superseded_by"] = None
             if not pg_port:
-                rrf = baseline["pruned_expand_rff"]
-                [chunk] = rrf["result"]["chunks"]
-                winner = rrf["ranked_candidates"][0]["id"]
-                assert winner == chunk["metadata"]["event_ids"][0]
-                [similarity] = [
-                    edge["confidence"]
-                    for edge in rrf["result"]["graph"]["clues"]
-                    if edge["method"] == "event_vector" and edge["to"] == winner
-                ]
-                chunk["metadata"].update(score_source="rrf", vector_score=similarity)
+                for profile, source in (("full_expand", "llm"), ("pruned_expand_rff", "rrf")):
+                    ranked = baseline[profile]
+                    [chunk] = ranked["result"]["chunks"]
+                    winner = ranked["ranked_candidates"][0]["id"]
+                    assert winner == chunk["metadata"]["event_ids"][0]
+                    if source == "llm":
+                        assert chunk["score"] is None
+                    [similarity] = [
+                        edge["confidence"]
+                        for edge in ranked["result"]["graph"]["clues"]
+                        if edge["method"] == "event_vector" and edge["to"] == winner
+                    ]
+                    chunk["metadata"].update(score_source=source, vector_score=similarity)
             assert actual == baseline
         else:
             assert actual["receipt"]["attempts"] == 2
