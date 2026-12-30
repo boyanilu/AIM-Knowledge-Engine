@@ -229,6 +229,18 @@ def test_search_scope_requires_data_source_and_aware_ordered_time() -> None:
 
 
 def test_search_contract_bounds_query_scope_and_identifier_sizes() -> None:
+    assert SearchScope.MAX_DATA_SOURCES == 100
+    assert SearchRequest.MAX_QUERY_CHARACTERS == 4_000
+    namespaces = tuple(f"ds-{index}" for index in range(100))
+    query = "🔎" * 4_000
+    request = SearchRequest(
+        query=query,
+        scope=SearchScope(data_source_ids=namespaces),
+        options=SearchOptions(strategy="vector"),
+    )
+    assert request.scope.data_source_ids == namespaces and request.query == query
+    assert "MAX_DATA_SOURCES" not in request.scope.model_dump()
+    assert "MAX_QUERY_CHARACTERS" not in request.model_dump()
     with pytest.raises(ValidationError):
         SearchRequest(
             query="q" * 4_001,
@@ -237,11 +249,9 @@ def test_search_contract_bounds_query_scope_and_identifier_sizes() -> None:
         )
     with pytest.raises(ValidationError):
         SearchScope(data_source_ids=tuple(f"ds-{index}" for index in range(101)))
-    with pytest.raises(ValidationError):
-        SearchScope(
-            data_source_ids=("ds",),
-            source_ids=tuple(f"source-{index}" for index in range(1_001)),
-        )
+    published = tuple(f"source-{index}" for index in range(1_001))
+    scope = SearchScope(data_source_ids=("ds",), source_ids=(*published, " source-0 "))
+    assert scope.source_ids == published
     with pytest.raises(ValidationError):
         SearchScope(
             data_source_ids=("ds",),

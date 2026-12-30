@@ -28,6 +28,8 @@ from .types import (
 )
 
 _FINGERPRINT = "input_fingerprint"
+# Existing tables store the publication in the URL. Merge on the physical columns
+# and remove superseded URLs within the same logical asset scope in that commit.
 _MERGE_KEYS = ["source_id", "document_id", "assets_dir", "image_path", "image_url"]
 _PUBLICATION = "split_part(image_url, '?', 2)"
 
@@ -271,9 +273,7 @@ class LanceImageStore:
         replace: bool,
         keep_urls: tuple[str, ...],
     ) -> None:
-        if scope.publication is None:
-            raise ImageIndexInputError("Expected exactly one image publication")
-        predicate = _where(scope)
+        predicate = _where(scope.merge_scope(rows, full=replace))
         if keep_urls:
             predicate += f" AND NOT ({_in('image_url', keep_urls)})"
         if not rows:
@@ -299,9 +299,8 @@ class LanceImageStore:
                 table.merge_insert(_MERGE_KEYS)
                 .when_matched_update_all()
                 .when_not_matched_insert_all()
+                .when_not_matched_by_source_delete(predicate)
             )
-            if replace:
-                merge = merge.when_not_matched_by_source_delete(predicate)
             result = merge.execute(data)
             if result.num_inserted_rows + result.num_updated_rows > len(rows):
                 _remove_duplicates(table, scope, assets)

@@ -166,10 +166,18 @@ async def test_delete_recovery_returns_only_the_unfinished_owner_and_current_epo
         await store.begin_delete_data_source(request)
         assert await recover("Retired") is None
         assert await recover() == request
-        assert await store.claim(request) is not None
+        claim = await store.claim(request)
+        assert claim is not None
         assert await recover() == request
         assert await store.claim(request) is None
-        await store.fail("old", code="offline", message="retry later", retryable=True)
+        await store.fail(
+            "old",
+            code="offline",
+            message="retry later",
+            retryable=True,
+            owner_id=request.context.owner_id,
+            execution_attempt=claim.state.attempts,
+        )
         assert await recover() == request
         with pytest.raises(OperationConflictError):
             await recover(owner="other")
@@ -197,7 +205,8 @@ async def test_delete_recovery_returns_only_the_unfinished_owner_and_current_epo
             await recover()
         with pytest.raises(StaleFenceError):
             await store.begin_delete_data_source(request)
-        await store.fail("old", code="permanent", message="closed", retryable=False)
+        retired = await store.get("old")
+        assert retired.failure_code == "stale_fence" and retired.retryable is False
         assert await recover() is None
     finally:
         await db.dispose()

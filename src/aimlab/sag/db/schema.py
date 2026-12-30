@@ -450,6 +450,15 @@ class SchemaContractValidator:
         return SchemaValidationResult(missing, tuple(diffs))
 
 
+def inspect_existing_relations(
+    connection: Connection, *, storage_mode: StorageMode
+) -> SchemaValidationResult:
+    """Check an existing workspace in the caller's read transaction, without provisioning it."""
+    snapshot = _read_snapshot(connection)
+    StorageModeDetector.ensure_matches(StorageModeDetector.detect(snapshot), storage_mode)
+    return SchemaContractValidator.validate(snapshot, storage_mode)
+
+
 async def create_missing_relation_tables(engine: AsyncEngine, storage_mode: StorageMode) -> None:
     """创建当前 manifest 缺表，并在同一事务写入持久模式标记。"""
     metadata = _ddl_metadata(storage_mode, engine.dialect.name)

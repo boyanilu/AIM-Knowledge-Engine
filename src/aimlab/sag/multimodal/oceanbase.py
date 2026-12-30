@@ -212,8 +212,7 @@ class OceanBaseImageStore:
         replace: bool,
         keep_urls: tuple[str, ...],
     ) -> None:
-        if not scope.publication:
-            raise ImageIndexInputError("Expected exactly one image publication")
+        scope = scope.merge_scope(rows, full=replace)
         with self._transaction() as cursor:
             width = _dimension(cursor)
             if width is None:
@@ -223,7 +222,7 @@ class OceanBaseImageStore:
                 width = _dimension(cursor)
             if width != dimensions:
                 raise ImageIndexDimensionMismatch("图片索引维度不匹配", width, dimensions)
-            if replace:
+            if replace or rows:
                 where, args = _where(filters(scope, keep_urls=keep_urls))
                 cursor.execute("DELETE FROM document_images" + where, args)
             if rows:

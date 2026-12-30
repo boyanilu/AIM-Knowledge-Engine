@@ -3,10 +3,30 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from sqlalchemy import create_engine
 
 from aimlab.sag import DataEngine, EngineConfig
 from aimlab.sag.config import EmbeddingConfig, LLMConfig
 from aimlab.sag.db.version import CURRENT_SCHEMA_VERSION
+from aimlab.sag.exceptions import StorageModeMismatchError
+from aimlab.sag.storage import inspect_existing_relations
+
+
+def test_read_only_relation_inspection_reports_incomplete_and_incompatible_layouts() -> None:
+    with create_engine("sqlite://").begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE sag_schema_meta (id INTEGER PRIMARY KEY, storage_mode VARCHAR(16) NOT NULL,"
+            " schema_version INTEGER NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO sag_schema_meta VALUES (1, 'normal', ?)", (CURRENT_SCHEMA_VERSION - 1,)
+        )
+        connection.exec_driver_sql("PRAGMA query_only=ON")
+        status = inspect_existing_relations(connection, storage_mode="normal")
+        assert "article" in status.missing_tables
+        assert any("schema_version" in diff for diff in status.schema_diffs)
+        with pytest.raises(StorageModeMismatchError):
+            inspect_existing_relations(connection, storage_mode="lite")
 
 
 def _config(tmp_path) -> EngineConfig:

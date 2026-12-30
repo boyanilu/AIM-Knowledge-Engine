@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from aimlab.sag.config import EmbeddingConfig, EngineConfig, LLMConfig
-from aimlab.sag.core.adapters import AdapterRegistry
+from aimlab.sag.core.adapters import AdapterRegistry, registry
 from aimlab.sag.db.models import (
     Entity,
     EventEntity,
@@ -228,6 +228,47 @@ async def test_lite_rebuild_is_rejected_before_opening_storage(tmp_path, monkeyp
         await count_published_vectors(config, "owner", ["doc"])
     with pytest.raises(StorageModeError, match="normal"):
         await verify_published_vectors(config, None, [])
+
+
+@pytest.mark.parametrize("provider", ["pgvector", "paradedb"])
+async def test_empty_workspace_checks_complete_candidate_schema(tmp_path, provider):
+    from aimlab.sag.config import ParadeDBVectorConfig, PgVectorConfig, PostgresConnectionConfig
+    from aimlab.sag.core.storage.index_schemas import MODE_INDEX_NAMES
+    from aimlab.sag.exceptions import StorageInitializationRequiredError, StorageSchemaMismatchError
+
+    config = _config(tmp_path)
+    vector_config = ParadeDBVectorConfig if provider == "paradedb" else PgVectorConfig
+    config.vector = vector_config(
+        connection=PostgresConnectionConfig(user="stub", password="", database="stub")
+    )
+    adapters = AdapterRegistry()
+    required = MODE_INDEX_NAMES["normal"]
+    widths = {}
+
+    async def validate(name, dimensions):
+        if widths[name] != dimensions:
+            raise StorageSchemaMismatchError(name)
+        return dimensions
+
+    def create_store(**kwargs):
+        store = registry.create_vector_store(provider, **kwargs)
+        store._client = SimpleNamespace(
+            schema_table_names=AsyncMock(return_value=frozenset(widths)),
+            validate_declared_table=validate,
+        )
+        return store
+
+    adapters.register("vector", provider, create_store)
+    for present in ((), required[:-1]):
+        widths.update(dict.fromkeys(present, 16))
+        with pytest.raises(StorageInitializationRequiredError) as missing:
+            await verify_published_vectors(config, None, [], adapters=adapters)
+        assert set(missing.value.missing_objects) == set(required) - widths.keys()
+    widths[required[-1]] = 8
+    with pytest.raises(StorageSchemaMismatchError, match=required[-1]):
+        await verify_published_vectors(config, None, [], adapters=adapters)
+    widths[required[-1]] = 16
+    await verify_published_vectors(config, None, [], adapters=adapters)
 
 
 @pytest.mark.parametrize("hook", [None, "close", "aclose"])

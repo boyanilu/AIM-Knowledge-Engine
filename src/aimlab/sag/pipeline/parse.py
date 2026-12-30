@@ -57,6 +57,7 @@ from aimlab.sag.pipeline.events import (
 )
 from aimlab.sag.pipeline.options import ParseOptions
 from aimlab.sag.pipeline.spreadsheets import (
+    Workbook,
     align_table_structure,
     infer_table_structure,
     read_workbook,
@@ -248,19 +249,75 @@ class ParseStage:
         )
         return result
 
+    @staticmethod
+    def _locator_type(source: SourceInput) -> SourceType | None:
+        if isinstance(source, ExternalSource):
+            return SourceType(source.source_type)
+        if isinstance(source, ArticleSource) and source.content is None:
+            return SourceType.ARTICLE
+        if isinstance(source, ConversationSource) and not source.units:
+            return SourceType.CHAT
+        if isinstance(source, RecordingSource) and not source.units:
+            return SourceType.RECORDING
+        return None
+
+    def _parse_unit_payload(
+        self,
+        payload: object,
+        source_type: SourceType,
+        descriptor: SourceDescriptor | None,
+        context: PipelineContext,
+    ) -> ParsedConversation | ParsedRecording:
+        recording = source_type == SourceType.RECORDING
+        expected = (
+            (RecordingSource, ParsedRecording)
+            if recording
+            else (ConversationSource, ParsedConversation)
+        )
+        if not isinstance(payload, expected):
+            raise SourceReadError(
+                f"SourceReader 返回的类型与 {source_type.value} 来源不匹配",
+                stage="parse",
+                code="invalid_reader_result",
+                run_id=context.run_id,
+            )
+        if not payload.units and isinstance(payload, ConversationSource | RecordingSource):
+            raise SourceReadError(
+                "SourceReader 返回了未解析的 locator",
+                stage="parse",
+                code="recursive_reader_result",
+                run_id=context.run_id,
+            )
+        if not any(unit.content.strip() for unit in payload.units):
+            raise SourceReadError(
+                "SourceReader 未返回有效内容",
+                stage="parse",
+                code="empty_source",
+                run_id=context.run_id,
+            )
+        resolved = self._descriptor(payload.descriptor, source_type)
+        if descriptor is not None:
+            # Preserve the caller's source identity even when a parsed result
+            # supplies only a title and a source type.
+            resolved = resolved.model_copy(
+                update=descriptor.model_dump(exclude_unset=True, exclude_none=True)
+            )
+        units = self._normalize_units(payload.units, recording=recording)
+        if isinstance(payload, ParsedConversation | ParsedRecording):
+            return payload.model_copy(update={"units": units, "descriptor": resolved})
+        if recording:
+            return ParsedRecording(descriptor=resolved, units=units)
+        return ParsedConversation(descriptor=resolved, units=units)
+
     async def _parse(
         self,
         source: SourceInput,
         options: ParseOptions,
         context: PipelineContext,
     ) -> ParsedSource:
-        if isinstance(source, ExternalSource) or (
-            isinstance(source, ArticleSource) and source.content is None
-        ):
-            reader_name = options.reader or getattr(source, "reader", None)
-            if not reader_name:
-                source_type = getattr(source, "source_type", SourceType.ARTICLE)
-                reader_name = str(getattr(source_type, "value", source_type))
+        source_type = self._locator_type(source)
+        if source_type is not None:
+            reader_name = options.reader or getattr(source, "reader", None) or source_type.value
             registry = context.source_readers
             if registry is None:
                 raise SourceReadError(
@@ -270,7 +327,12 @@ class ParseStage:
                     run_id=context.run_id,
                 )
             reader = registry.get(reader_name)
+            unit_source = source_type in {SourceType.CHAT, SourceType.RECORDING}
+            if unit_source and source.descriptor is not None:
+                self._descriptor(source.descriptor, source_type)
             payload = await reader.read(source, options)
+            if unit_source:
+                return self._parse_unit_payload(payload, source_type, source.descriptor, context)
             if isinstance(payload, ParsedDocument):
                 return await self._enrich_document_images(payload, None, context)
             if isinstance(payload, ParsedConversation | ParsedRecording):
@@ -285,7 +347,7 @@ class ParseStage:
                 | RecordingSource
                 | ExternalSource,
             ):
-                if payload is source:
+                if payload == source:
                     raise SourceReadError(
                         "SourceReader 返回了原 locator，无法继续解析",
                         stage="parse",
@@ -304,6 +366,7 @@ class ParseStage:
         if isinstance(source, DocumentSource):
             descriptor = self._descriptor(source.descriptor, SourceType.ARTICLE)
             table_structure = None
+            workbook = None
             original_path: Path | None = None
             if source.original_file is not None:
                 assert source.original_sha256 is not None
@@ -321,7 +384,6 @@ class ParseStage:
                         workbook,
                         markdown_sha256=sha256(source.content.encode("utf-8")).hexdigest(),
                     )
-                    table_structure = align_table_structure(source.content, table_structure)
             parsed = self._parse_document(
                 source.content,
                 descriptor,
@@ -329,6 +391,7 @@ class ParseStage:
                 options,
                 parse_images=context.image_enricher is not None,
                 table_structure=table_structure,
+                workbook=workbook,
                 metadata={
                     "canonical_with_original": source.original_file is not None,
                     "original_sha256": source.original_sha256,
@@ -549,6 +612,7 @@ class ParseStage:
         source_path: Path | None = None,
         parse_images: bool = False,
         table_structure: TableStructure | None = None,
+        workbook: Workbook | None = None,
     ) -> ParsedDocument:
         content, warnings = self._bound_content(content, options)
 
@@ -570,6 +634,10 @@ class ParseStage:
         internal_blocks = MarkdownBlockParser(
             parse_images=parse_images and file_format == "markdown"
         ).parse_blocks(doc)
+        if table_structure is not None:
+            table_structure = align_table_structure(
+                normalized, table_structure, blocks=internal_blocks, workbook=workbook
+            )
         parse_warnings = doc.metadata.get("parse_warnings", [])
         if isinstance(parse_warnings, list):
             warnings.extend(str(warning) for warning in parse_warnings)

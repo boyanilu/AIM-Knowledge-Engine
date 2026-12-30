@@ -14,7 +14,7 @@ from elasticsearch import AsyncElasticsearch
 from elasticsearch.exceptions import NotFoundError
 
 from aimlab.sag._safe_error import safe_error_summary, safe_error_type
-from aimlab.sag.config import ES_NAMESPACE_PATTERN
+from aimlab.sag.config import ES_NAMESPACE_PATTERN, normalize_es_host
 from aimlab.sag.core.storage.index_schemas import StorageMode
 from aimlab.sag.exceptions import ConfigError, StorageError, StorageModeError
 from aimlab.sag.utils import get_logger
@@ -101,9 +101,10 @@ class ElasticsearchClient:
         raw_hosts = config.hosts if isinstance(config.hosts, list) else [config.hosts]
 
         self.hosts = []
-        for host in raw_hosts:
-            if not host.startswith("http://") and not host.startswith("https://"):
-                self.hosts.append(f"{config.scheme}://{host}")
+        for raw_host in raw_hosts:
+            host = normalize_es_host(raw_host)
+            if not host.startswith(("http://", "https://")):
+                self.hosts.append(f"{config.scheme.lower()}://{host}")
             else:
                 self.hosts.append(host)
 

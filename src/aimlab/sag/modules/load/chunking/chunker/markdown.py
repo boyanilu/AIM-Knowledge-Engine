@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from aimlab.sag.modules.load.chunking.base import BaseArticleSectionBuilder
 from aimlab.sag.modules.load.chunking.chunker.code import MarkdownCodeChunker
 from aimlab.sag.modules.load.chunking.chunker.formula import MarkdownFormulaChunker
@@ -9,6 +11,7 @@ from aimlab.sag.modules.load.chunking.chunker.image import MarkdownImageChunker
 from aimlab.sag.modules.load.chunking.chunker.router import BlockChunkerRouter
 from aimlab.sag.modules.load.chunking.chunker.table import MarkdownTableChunker
 from aimlab.sag.modules.load.chunking.chunker.text import MarkdownTextChunker
+from aimlab.sag.modules.load.chunking.tokenizer.budget import split_text
 from aimlab.sag.modules.load.chunking.types import (
     BlockType,
     InputDocument,
@@ -24,8 +27,11 @@ class MarkdownArticleSectionBuilder(BaseArticleSectionBuilder):
         self,
         section_max_tokens: int,
         router: BlockChunkerRouter | None = None,
+        *,
+        source_chunk_max_tokens: int | None = None,
     ) -> None:
         self.section_max_tokens = max(32, section_max_tokens)
+        self.source_chunk_max_tokens = source_chunk_max_tokens
         self.chunker = MarkdownTextChunker(
             section_max_tokens=self.section_max_tokens,
         )
@@ -61,6 +67,23 @@ class MarkdownArticleSectionBuilder(BaseArticleSectionBuilder):
             order_index += len(block_sections)
 
         sections = self._merge_whitespace_only_text_sections(sections)
+        if self.source_chunk_max_tokens is not None:
+            # A protected inline span can exceed the section target. Split it
+            # before assigning IDs so each persisted section owns its exact text.
+            bounded = []
+            for section in sections:
+                if self._is_text_section(section):
+                    for part in split_text(
+                        section.content, self.source_chunk_max_tokens, self.chunker.token_estimator
+                    ):
+                        bounded.append(
+                            section
+                            if part == section.content
+                            else replace(section, content=part, raw_content=part)
+                        )
+                else:
+                    bounded.append(section)
+            sections = bounded
         for idx, section in enumerate(sections):
             section.order_index = idx
         return sections

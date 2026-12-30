@@ -63,6 +63,7 @@ async def _snapshot(
     pg_port: str,
     *,
     pause: bool = False,
+    check_resume_identity: bool = False,
 ) -> dict:
     storage = {}
     if pg_port:
@@ -95,6 +96,19 @@ async def _snapshot(
             cancellation.cancel()
 
     data_source_id = request.context.fence_scope
+    if check_resume_identity:
+        from aimlab.sag.exceptions import OperationConflictError
+
+        # The old formatter alone is compatible with a prepared checkpoint.
+        # A real setting change must still be rejected before claiming it.
+        changed = engine_config.model_copy(deep=True)
+        changed.embedding.max_tokens += 1
+        async with sag.DataEngine(changed, data_source_id=data_source_id) as probe:
+            with pytest.raises(OperationConflictError) as caught:
+                await probe.process_source(request)
+            assert caught.value.details["reason"] == "resume_configuration_changed"
+            stored = await probe.get_operation_status(request.context.operation_id)
+            assert stored.attempts == 1 and stored.checkpoint == "extract_prepared"
     engine = sag.DataEngine(
         engine_config, data_source_id=data_source_id, observer=stop_before_commit if pause else None
     )
@@ -195,10 +209,31 @@ async def test_aim_replays_upstream_store_without_reextraction(
         request = operations.ProcessSourceRequest.model_validate_json(
             (tmp_path / "request.json").read_bytes()
         )
-        actual = await _snapshot(tmp_path, models.base_url, request, pg_port)
+        actual = await _snapshot(
+            tmp_path,
+            models.base_url,
+            request,
+            pg_port,
+            check_resume_identity=checkpoint == "extract_prepared",
+        )
         assert models.calls == calls
         baseline = json.loads((tmp_path / "baseline.json").read_bytes())
         if checkpoint == "ready":
+            # The original wheel predates the supersession field and explicit
+            # RRF score provenance. Derive the additions from its own graph
+            # and compare every existing field, including rank and order.
+            baseline["receipt"]["superseded_by"] = None
+            if not pg_port:
+                rrf = baseline["pruned_expand_rff"]
+                [chunk] = rrf["result"]["chunks"]
+                winner = rrf["ranked_candidates"][0]["id"]
+                assert winner == chunk["metadata"]["event_ids"][0]
+                [similarity] = [
+                    edge["confidence"]
+                    for edge in rrf["result"]["graph"]["clues"]
+                    if edge["method"] == "event_vector" and edge["to"] == winner
+                ]
+                chunk["metadata"].update(score_source="rrf", vector_score=similarity)
             assert actual == baseline
         else:
             assert actual["receipt"]["attempts"] == 2

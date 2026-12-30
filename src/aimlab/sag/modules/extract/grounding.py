@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from collections.abc import Iterable, Iterator
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any
 
 from aimlab.sag.db import SourceEvent
 
 _NUMBER = re.compile(
-    r"(?<![A-Za-z0-9_.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?(?![A-Za-z0-9_.])"
+    r"(?<![A-Za-z0-9_.])(?P<value>[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    # Keep product identifiers and dotted versions out of the numeric evidence.
+    r"(?:%|mg|kg|g|t|lb|oz|ml|l|mm|cm|km|m[23]?|ms|s|min|h|hz|khz|mhz|ghz|"
+    r"pa|kpa|mpa|w|kw|mw|kwh|v|ma|a|rpm|usd|cny|rmb|pcs|units?)?(?![A-Za-z0-9_]|\.\d)",
+    re.IGNORECASE,
 )
 
 
@@ -18,13 +22,15 @@ def retain_numerically_grounded_events(
     events: Iterable[SourceEvent],
     *,
     evidence_texts: Iterable[str],
+    issue_counts: dict[str, int] | None = None,
 ) -> tuple[tuple[SourceEvent, ...], int]:
     """Keep events whose generated numbers all occur in the same record group."""
 
-    evidence_numbers = _numbers("\n".join(evidence_texts))
+    evidence_numbers = set(_numbers("\n".join(evidence_texts)))
+    ordered = list(events)
     retained: list[SourceEvent] = []
     rejected = 0
-    for event in events:
+    for event in ordered:
         generated_texts = [
             str(value) for value in (event.title, event.summary, event.content) if value
         ]
@@ -36,18 +42,42 @@ def retain_numerically_grounded_events(
             retained.append(event)
         else:
             rejected += 1
+    if rejected:
+        _rebuild_retained_tree(ordered, retained)
+        if issue_counts is not None:
+            code = "table_number_not_grounded"
+            issue_counts[code] = issue_counts.get(code, 0) + rejected
     return tuple(retained), rejected
 
 
-def _numbers(text: str) -> set[Decimal]:
-    values: set[Decimal] = set()
-    for match in _NUMBER.finditer(text):
-        raw = match.group().replace(",", "").removesuffix("%")
-        try:
-            values.add(Decimal(raw).normalize())
-        except InvalidOperation:
+def _rebuild_retained_tree(ordered: list[SourceEvent], retained: list[SourceEvent]) -> None:
+    """Parser output is parent-first. Carry the closest retained ancestor through gaps."""
+    kept = {event.id for event in retained if getattr(event, "id", None)}
+    nearest: dict[str, SourceEvent | None] = {}
+    for event in ordered:
+        if not getattr(event, "id", None):
             continue
-    return values
+        parent = nearest.get(event.parent_id) if event.parent_id else None
+        if event.id not in kept:
+            nearest[event.id] = parent
+            continue
+        nearest[event.id] = event
+        event.parent_id = parent.id if parent is not None else None
+        event.level = parent.level + 1 if parent is not None else 0
+        # The nested snapshot must describe exactly the same surviving children.
+        raw = (event.extra_data or {}).get("raw_data")
+        if isinstance(raw, dict):
+            raw["children"] = []
+            if parent is not None:
+                parent_raw = (parent.extra_data or {}).get("raw_data")
+                if isinstance(parent_raw, dict):
+                    parent_raw["children"].append(raw)
+
+
+def _numbers(text: str) -> Iterator[Decimal]:
+    # Decimal equality collapses 1.2 and 1.20. Check each displayed precision.
+    for match in _NUMBER.finditer(text):
+        yield Decimal(match["value"].replace(",", ""))
 
 
 def _is_grounded_number(number: Decimal, evidence_numbers: set[Decimal]) -> bool:
@@ -55,14 +85,20 @@ def _is_grounded_number(number: Decimal, evidence_numbers: set[Decimal]) -> bool
 
     if number in evidence_numbers:
         return True
-    exponent = number.as_tuple().exponent
+    literal = number.as_tuple()
+    exponent = literal.exponent
     if not isinstance(exponent, int) or exponent >= 0:
         return False
-    quantum = Decimal(1).scaleb(exponent)
-    return any(
-        evidence.quantize(quantum, rounding=ROUND_HALF_UP) == number
-        for evidence in evidence_numbers
-    )
+    with localcontext() as context:
+        context.prec = max(context.prec, len(literal.digits))
+        quantum = Decimal(1).scaleb(exponent)
+        for evidence in evidence_numbers:
+            try:
+                if evidence.quantize(quantum, rounding=ROUND_HALF_UP) == number:
+                    return True
+            except InvalidOperation:
+                continue
+    return False
 
 
 def _entity_strings(extra_data: Any) -> list[str]:

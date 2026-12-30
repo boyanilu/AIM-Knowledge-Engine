@@ -69,13 +69,15 @@ async def test_maintenance_repairs_global_debt_without_deleting_operation_identi
         await writer._ensure_source()
         store = writer._operations()
         await store.begin_process(first)
-        assert await store.claim(first) is not None
+        claim = await store.claim(first)
+        assert claim is not None
         await store.fail(
             first.context.operation_id,
             code="request_rejected",
             message="request_rejected: ValueError",
             retryable=False,
             owner_id=first.context.owner_id,
+            execution_attempt=claim.state.attempts,
         )
         await store.begin_process(second)
         assert await store.claim(second) is not None

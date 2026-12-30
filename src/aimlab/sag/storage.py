@@ -50,6 +50,7 @@ from aimlab.sag.core.storage.generations import (
     vector_generation_name,
 )
 from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
+from aimlab.sag.db.schema import SchemaValidationResult, inspect_existing_relations
 from aimlab.sag.exceptions import SagError
 
 
@@ -80,6 +81,7 @@ __all__ = [
     "PostgresTLSConfig",
     "RelationalConfig",
     "SQLTLSConfig",
+    "SchemaValidationResult",
     "StorageResources",
     "VectorConfig",
     "VectorDeleteCallback",
@@ -90,6 +92,7 @@ __all__ = [
     "build_storage",
     "delete_unpublished_partition_rows",
     "discard_vector_generation",
+    "inspect_existing_relations",
     "inspect_lancedb_indexes",
     "inspect_vector_dimensions",
     "partition_exists",

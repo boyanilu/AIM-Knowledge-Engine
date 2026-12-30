@@ -14,6 +14,7 @@ from aimlab.sag._safe_error import safe_error_type
 from aimlab.sag.core.adapters.models import ModelReuseIdentity, PreparedEmbeddingInput
 from aimlab.sag.core.ai.request_errors import translate_ai_provider_error
 from aimlab.sag.core.ai.retry_policy import should_retry_ai_error
+from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
 from aimlab.sag.exceptions import AIError, StateError
 from aimlab.sag.utils import get_logger
 
@@ -27,8 +28,19 @@ def _token_encoding():
         import tiktoken
 
         return tiktoken.get_encoding("cl100k_base")
-    except Exception:  # noqa: BLE001 - tiktoken 缺失时退化为字符估算
+    except Exception:  # noqa: BLE001 - an offline tokenizer can lack the vocabulary
         return None
+
+
+def embedding_formatter_version() -> str:
+    """Distinguish historical character estimates from UTF-8-safe wire inputs."""
+    encoding = _token_encoding()
+    tokenizer = (
+        f"tiktoken:{version('tiktoken')}:{encoding.name}"
+        if encoding is not None
+        else "utf8-bytes.v1"
+    )
+    return f"embedding-input.v1/truncate.safe-budget.v2/{tokenizer}"
 
 
 def _safe_token_budget(max_tokens: int) -> int:
@@ -45,19 +57,23 @@ def truncate_for_embedding(text: str, max_tokens: int) -> str:
         return text
 
     budget = _safe_token_budget(max_tokens)
-    # 任一分词器下 token 数都不会超过字符数，短文本可直接跳过编码。
-    if len(text) <= budget:
+    # A UTF-8 character can span several cl100k tokens. A byte cannot.
+    if len(text) <= budget and len(text.encode("utf-8")) <= budget:
         return text
 
     encoding = _token_encoding()
     if encoding is not None:
-        tokens = encoding.encode(text)
+        # Documents may contain literal tokenizer control strings.
+        tokens = encoding.encode_ordinary(text)
         if len(tokens) <= budget:
             return text
-        truncated = encoding.decode(tokens[:budget])
+        # A token boundary can split the last UTF-8 sequence. Dropping that
+        # incomplete suffix must leave a prefix that still fits when re-encoded.
+        truncated = encoding.decode(tokens[:budget], errors="ignore")
+        while len(encoding.encode_ordinary(truncated)) > budget:
+            truncated = truncated[:-1]
     else:
-        # 退化路径：tiktoken 缺失时按最保守的 1 字/token 估算
-        truncated = text[:budget]
+        truncated = text[:budget].encode("utf-8")[:budget].decode("utf-8", errors="ignore")
 
     logger.warning(
         "embedding输入超长，已截断",
@@ -138,12 +154,6 @@ class EmbeddingClient:
         )
 
     def reuse_identity(self) -> ModelReuseIdentity:
-        encoding = _token_encoding()
-        tokenizer = (
-            f"tiktoken:{version('tiktoken')}:{encoding.name}"
-            if encoding is not None
-            else "characters.v1"
-        )
         return ModelReuseIdentity(
             provider="openai",
             endpoint=str(self.client.base_url),
@@ -158,7 +168,7 @@ class EmbeddingClient:
                 separators=(",", ":"),
                 allow_nan=False,
             ),
-            formatter_version=f"embedding-input.v1/truncate.safe-budget.v1/{tokenizer}",
+            formatter_version=embedding_formatter_version(),
         )
 
     def prepare_input(self, text: str) -> PreparedEmbeddingInput:
@@ -177,10 +187,12 @@ class EmbeddingClient:
             raise AIError("Embedding服务返回了重复或越界的结果索引")
 
         ordered = sorted(data, key=lambda item: item.index)
-        embeddings = [[float(value) for value in item.embedding] for item in ordered]
+        embeddings = [item.embedding for item in ordered]
         if any(not vector for vector in embeddings):
             raise AIError("Embedding服务返回了空向量")
         expected_dimensions = self.schema_dimensions
+        if expected_dimensions is None and embeddings:
+            expected_dimensions = len(embeddings[0])
         if expected_dimensions is not None:
             invalid_dimensions = {
                 len(vector) for vector in embeddings if len(vector) != expected_dimensions
@@ -190,7 +202,12 @@ class EmbeddingClient:
                     "Embedding服务返回维度错误: "
                     f"期望 {expected_dimensions}，实际 {sorted(invalid_dimensions)}"
                 )
-        return embeddings
+        if any(not valid_cosine_vector(vector, expected_dimensions) for vector in embeddings):
+            raise AIError(
+                "Embedding服务返回了无效的余弦向量",
+                details={"failure_kind": "invalid_embedding_response"},
+            )
+        return [[float(value) for value in vector] for vector in embeddings]
 
     async def _create_embeddings(self, input_data: str | list[str], *, label: str) -> Any:
         request: dict[str, Any] = {"input": input_data, "model": self.model}

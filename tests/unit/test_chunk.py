@@ -8,10 +8,12 @@ import pytest
 
 from aimlab.sag import DataEngine, EngineConfig
 from aimlab.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
+from aimlab.sag.modules.load.chunking.tokenizer import TokenizerTokenEstimator
 from aimlab.sag.modules.load.parser import MarkdownParser
 from aimlab.sag.pipeline import (
     ChunkOptions,
     ChunkSet,
+    DocumentSource,
     EmptyPolicy,
     FileSource,
     SourceDescriptor,
@@ -84,6 +86,49 @@ async def test_standard_chunking_preserves_sentence_separators() -> None:
     assert result.chunk_count == 1
     assert result.chunks[0].content == document
     assert result.chunks[0].raw_content == document
+
+
+async def test_standard_budget_counts_internal_separators_and_honors_large_windows() -> None:
+    engine = _engine()
+    text = "".join(f"Pump {i}: OK\n" for i in range(300))
+    parsed = await engine.parse(DocumentSource(content=text))
+    estimator = TokenizerTokenEstimator()
+    counts = []
+    for maximum in (32, 100, 1000, 3000):
+        result = await engine.chunk(parsed, ChunkOptions(max_tokens=maximum))
+        counts.append(len(result.chunks))
+        assert "".join(chunk.raw_content for chunk in result.chunks) == text
+        for chunk in result.chunks:
+            assert chunk.token_count == estimator.estimate_tokens(chunk.content) <= maximum
+            assert chunk.content == "".join(section.content for section in chunk.sections).strip()
+    assert counts[0] > counts[1] > counts[2] > counts[3] == 1
+
+
+@pytest.mark.parametrize("overlap", [0, 8, 31])
+async def test_overlapping_text_preserves_unicode_sections_and_the_final_budget(
+    overlap: int,
+) -> None:
+    engine = _engine()
+    text = "第一段。\n" + "高压泵🛠️正常。" * 24 + "`" + "检验完成" * 24 + "`"
+    parsed = await engine.parse(DocumentSource(content=text))
+    estimator = TokenizerTokenEstimator()
+    options = ChunkOptions(strategy="overlap", max_tokens=32, overlap_tokens=overlap)
+    result = await engine.chunk(parsed, options)
+    assert "".join(chunk.raw_content for chunk in result.chunks) == text
+    assert "".join(section.content for chunk in result.chunks for section in chunk.sections) == text
+    previous = ""
+    repeated = 0
+    for chunk in result.chunks:
+        assert chunk.token_count == estimator.estimate_tokens(chunk.content) <= options.max_tokens
+        body = chunk.raw_content.strip()
+        assert chunk.content.endswith(body)
+        if chunk.content != body:
+            repeated += 1
+            prefix = chunk.content.removesuffix("\n" + body)
+            assert previous.endswith(prefix)
+            assert estimator.estimate_tokens(prefix) <= overlap
+        previous = body
+    assert bool(repeated) == bool(overlap)
 
 
 async def test_standard_chunking_preserves_fine_grained_sections() -> None:

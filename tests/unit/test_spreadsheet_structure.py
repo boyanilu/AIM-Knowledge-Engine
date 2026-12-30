@@ -59,6 +59,39 @@ def test_wide_unreliable_matrix_is_suppressed() -> None:
     assert structure.suppressed_table_indices == (0,)
 
 
+def test_repeated_band_with_body_must_cover_all_business_cells() -> None:
+    structure = infer_table_structure(
+        _workbook(
+            "Costs",
+            (
+                ("Dept", "Status", "", "Amount"),
+                ("Item", 1, "", 3100),
+                ("Dept", "Status", "", "Amount"),
+                ("Item", 2, "", 2200),
+            ),
+        ),
+        markdown_sha256="0" * 64,
+    )
+    assert structure.groups == ()
+    assert structure.suppressed_table_indices == ()
+
+
+def test_wide_flat_table_with_repeated_business_bands_is_not_suppressed() -> None:
+    structure = infer_table_structure(
+        _workbook(
+            "Invoices",
+            (
+                ("Dept", "Status", "Memo", "Team", "State", "Remark", "ID", "Amount"),
+                ("Ops", "Done", "", "A", "OK", "", 1, 3100),
+                ("Ops", "Done", "", "A", "OK", "", 2, 2200),
+            ),
+        ),
+        markdown_sha256="0" * 64,
+    )
+    assert structure.groups == ()
+    assert structure.suppressed_table_indices == ()
+
+
 def test_vertical_records_do_not_require_blank_separator() -> None:
     structure = infer_table_structure(
         _workbook(

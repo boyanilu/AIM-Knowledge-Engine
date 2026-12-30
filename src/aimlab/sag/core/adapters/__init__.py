@@ -20,6 +20,7 @@ from aimlab.sag.core.adapters.capabilities import (
 from aimlab.sag.core.adapters.dimensions import inspect_vector_dimensions
 from aimlab.sag.core.adapters.inference import (
     build_response_format,
+    embedding_formatter_version,
     probe_jev,
     truncate_for_embedding,
 )
@@ -50,6 +51,7 @@ __all__ = [
     "Filter",
     "MissingCapabilityError",
     "build_response_format",
+    "embedding_formatter_version",
     "has_capability",
     "inspect_vector_dimensions",
     "probe_jev",

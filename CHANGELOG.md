@@ -1,5 +1,35 @@
 # AIM Knowledge Engine changelog
 
+## 0.1.2
+
+- **Publication and recovery** keep the last published text, counts, version
+  and export together while a replacement is running. Retries retain their own
+  attempt numbers. Superseding a failed operation preserves its first terminal
+  error. Range deletion retires outstanding work and cleans up related records.
+- **Import and extraction** preserve flat spreadsheet rows and cell locations,
+  enforce token budgets for text and timed inputs, and validate record numbers,
+  entity limits and event hierarchies. A partial refresh validates the selected
+  chunks and keeps unselected evidence intact.
+- **Search and readers** support document filters beyond 1,000 IDs. Scoped
+  retrieval preserves eligible text without event matches, uses the configured
+  ranking budgets and stops outstanding work on cancellation. Published reads
+  keep pagination, exact matching and table locations consistent.
+- **Embeddings and storage** validate vector dimensions and cosine norms before
+  reuse, enforce token limits on Unicode input and refresh image references on
+  retry. Local startup can inspect existing relations without modifying them.
+  Server-backed stores check the physical indexes they use for retrieval.
+- **Upgrade** stop writers and back up the database, vector indexes and
+  attachments together. No schema migration is required from 0.1.1. Updated
+  processing identities may cause an explicitly reprocessed source to be
+  chunked or embedded again. Keep readers and writers on the same version.
+  Finish pending work before switching if possible. Previously prepared
+  extractions with matching settings can resume without new model calls.
+  Earlier checkpoints may need a new operation.
+  Upgrading cannot restore text or metadata overwritten by an interrupted
+  0.1.1 write. Complete the original operation, reimport the source, or
+  restore a backup. Reimport workbooks to recover previously omitted cells.
+  For rollback, stop writers, restore the matching backup and reinstall 0.1.1.
+
 ## 0.1.1
 
 - **Recovery** keeps an active lease when a duplicate delivery has expired.

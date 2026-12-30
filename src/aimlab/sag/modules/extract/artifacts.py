@@ -24,22 +24,28 @@ class CanonicalEvent(SagBaseModel):
     children: tuple[CanonicalEvent, ...] = ()
 
 
+def persistent_event(item: dict[str, Any]) -> dict[str, Any]:
+    """Copy the event tree without audit-only model reasoning."""
+    return {
+        **{key: value for key, value in item.items() if key not in {"reason", "children"}},
+        "children": [persistent_event(child) for child in item.get("children") or ()],
+    }
+
+
 class CanonicalExtractionOutput(SagBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     items: tuple[CanonicalEvent, ...] = ()
 
     @classmethod
     def from_validated(cls, response: dict[str, Any]) -> CanonicalExtractionOutput:
-        def clean(item: dict[str, Any]) -> dict[str, Any]:
-            return {
-                **{k: v for k, v in item.items() if k not in {"reason", "children"}},
-                "children": [clean(child) for child in item.get("children", ())],
-            }
-
         # JSON validation turns arrays into immutable tuples without coercing scalars.
         return cls.model_validate_json(
             json.dumps(
-                {"items": [clean(item) for item in response.get("data", {}).get("items", ())]},
+                {
+                    "items": [
+                        persistent_event(item) for item in response.get("data", {}).get("items", ())
+                    ]
+                },
                 allow_nan=False,
             )
         )
@@ -76,4 +82,9 @@ class PreparedExtractionInput:
     provider_schema_json: str | None = None
 
 
-__all__ = ["CanonicalExtractionOutput", "ExtractionPassArtifact", "PreparedExtractionInput"]
+__all__ = [
+    "CanonicalExtractionOutput",
+    "ExtractionPassArtifact",
+    "PreparedExtractionInput",
+    "persistent_event",
+]

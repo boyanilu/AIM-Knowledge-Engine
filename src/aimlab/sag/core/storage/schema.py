@@ -76,8 +76,7 @@ async def prepare_vector_schema(
     enforce_mode: bool = True,
 ) -> VectorSchemaScan:
     """先校验已有结构，再补建当前可确定向量维度的完整对象。"""
-    provider = getattr(vector_adapter, "provider", None)
-    if provider not in ("lancedb", "es", "pgvector", "oceanbase"):
+    if not callable(getattr(vector_adapter, "schema_object_names", None)):
         return VectorSchemaScan(VectorModeState.EMPTY, frozenset(), ())
 
     names = await vector_adapter.schema_object_names()

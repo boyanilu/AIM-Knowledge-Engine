@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field, model_validator
 
+from aimlab.sag._source_carrier import CarrierUpdate
 from aimlab.sag.exceptions import ValidationError as SagValidationError
 from aimlab.sag.models.base import pipelineBaseModel
 from aimlab.sag.pipeline.embedding_inputs import DEFAULT_EVENT_CONTENT_LENGTH
@@ -126,8 +127,12 @@ class ExtractConfig(ExtractBaseConfig):
     source_id: str
     source_version: str
     chunk_ids: tuple[str, ...] = Field(min_length=1)
+    # Only an explicit selector in the standalone API can request a partial write.
+    partial_refresh: bool = Field(default=False, exclude=True)
     # Present only for the durable managed lifecycle.  It is deliberately an
     # internal adapter-resolved value rather than a caller-controlled option.
     generation_id: str | None = None
+    pending_carrier: CarrierUpdate | None = Field(default=None, exclude=True)
+    input_isolated: bool = Field(default=False, exclude=True)
     # Durable replay fixes the prompt's clock to the extraction task's first run.
     reference_time: str | None = None

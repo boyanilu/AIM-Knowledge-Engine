@@ -56,6 +56,8 @@ def test_event_entity_vector_dimensions_follow_storage_mode() -> None:
 
     with pytest.raises(InvalidInputError, match="need>=128"):
         prepare_vector_for_index("lite", "event_entity_vectors", vector[:127])
+    with pytest.raises(InvalidInputError, match="after lite truncation"):
+        prepare_vector_for_index("lite", "event_entity_vectors", [0.0] * 128 + [1.0])
 
 
 def test_legacy_vector_switches_are_rejected() -> None:
@@ -298,7 +300,16 @@ async def test_terminal_source_status_mapping(
     physical_type: str,
     succeeded: bool,
     expected_status: str,
+    monkeypatch,
 ) -> None:
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+
+    from aimlab.sag._operation_store import OperationStore
+
+    guard = AsyncMock()
+    monkeypatch.setattr(OperationStore, "write_coordination", lambda self: nullcontext())
+    monkeypatch.setattr(OperationStore, "guard_stage_write", guard)
     source = SimpleNamespace(
         status="PENDING",
         parse_status="PARSED",
@@ -339,11 +350,12 @@ async def test_terminal_source_status_mapping(
     )
 
     error = await adapter._update_source_status(
-        {"physical_type": physical_type, "source_id": "source"},
+        {"physical_type": physical_type, "data_source_id": "ds", "source_id": "source"},
         succeeded=succeeded,
     )
 
     assert error is None
+    guard.assert_awaited_once_with(session, source_id="source")
     assert session.committed is True
     assert source.parse_status == expected_status
     assert source.sync_date is not None

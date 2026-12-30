@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol, TypeAlias
 from urllib.parse import quote
 
@@ -75,6 +75,17 @@ class ImageScope:
     row_ids: tuple[str, ...] | None = None
     assets: tuple[AssetKey, ...] | None = None
     publication: Publication | None = None
+
+    def merge_scope(self, rows: list[Row], *, full: bool) -> ImageScope:
+        """A patch replaces only the submitted assets within a publication, even if URLs change."""
+        if not self.publication:
+            raise ImageIndexInputError("Expected exactly one image publication")
+        if full:
+            return self
+        keys = tuple((row["assets_dir"], row["image_path"]) for row in rows)
+        if self.assets is not None and not set(keys).issubset(self.assets):
+            raise ImageIndexInputError("Image asset outside the merge scope")
+        return replace(self, assets=keys)
 
 
 class ImageStore(Protocol):

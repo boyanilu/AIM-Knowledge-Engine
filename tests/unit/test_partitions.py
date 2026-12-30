@@ -26,6 +26,7 @@ from aimlab.sag.partitions import (
     inspect_imported_partition,
     restore_partition,
 )
+from aimlab.sag.vector_rebuild import VectorRebuildReader
 
 
 @pytest.fixture
@@ -91,6 +92,60 @@ async def _write_event(sessions, **changes):
 async def test_private_writer_rejects_empty_chunk_id(sessions):
     with pytest.raises(ValidationError, match="chunk reference"):
         await _write_event(sessions, chunk_id="")
+
+
+def _event(key, **fields):
+    return dict(
+        id=key,
+        source_type="ARTICLE",
+        source_id="doc",
+        article_id="doc",
+        title=key,
+        summary="",
+        content="body",
+        **fields,
+    )
+
+
+@pytest.mark.parametrize("flush", [False, True])
+async def test_writer_resolves_a_preceding_parent_across_flush_boundaries(sessions, flush):
+    async with sessions.begin() as session:
+        writer = PartitionWriter(session, "tree")
+        await writer.reserve("tree")
+        await writer.add("articles", id="doc", title="doc")
+        await writer.add("events", **_event("parent", parent_id=None))
+        if flush:
+            await writer.flush()
+        await writer.add("events", **_event("child", parent_id="parent"))
+        await writer.finish()
+    async with sessions() as session:
+        assert (await session.get(SourceEvent, "child")).parent_id == "parent"
+    with pytest.raises(ValidationError, match="dangling"):
+        await _write_event(sessions, parent_id="absent")
+
+
+@pytest.mark.parametrize("placeholder", [{}, {"parent_id": None}])
+async def test_replay_compares_the_final_deferred_event_edges(sessions, placeholder):
+    async def write(parents):
+        async with sessions.begin() as session:
+            writer = PartitionWriter(session, "tree")
+            await writer.reserve("tree", replay=True)
+            await writer.add("articles", id="doc", title="doc")
+            for key in ("child", "parent", "other"):
+                await writer.add("events", **_event(key, **placeholder))
+            if parents is None:
+                await writer.flush()
+            else:
+                await writer.finish(parents)
+
+    await write(None)  # Committed checkpoint before linking forward references.
+    await write([("child", "parent")])
+    await write([("child", "parent")])
+    for replacement in ([], [("child", "other")]):
+        with pytest.raises(PartitionConflict, match="parent"):
+            await write(replacement)
+    async with sessions() as session:
+        assert (await session.get(SourceEvent, "child")).parent_id == "parent"
 
 
 async def test_import_rejects_deleted_events_and_conflicts_on_later_deletion(sessions):
@@ -276,6 +331,79 @@ async def test_event_projection_only_exposes_parents_in_the_same_publication(ses
             assert child["level"] == 0
         events = [row async for kind, batch in view.snapshot() if kind == "events" for row in batch]
         assert {row["parent_id"] for row in events} == {None, "visible"}
+
+
+async def test_filtered_tree_rebases_descendants_before_restore_and_rebuild(sessions):
+    async with sessions.begin() as session:
+        writer = PartitionWriter(session, "tree")
+        await writer.reserve("tree")
+        await writer.add("articles", id="doc", title="doc")
+        for depth, key in enumerate(("root", "parent", "child")):
+            await writer.add("events", **_event(key, level=depth))
+        await writer.add("types", id="type", type="part", name="part")
+        await writer.add(
+            "entities",
+            id="e",
+            type="part",
+            entity_type_id="type",
+            name="valve",
+            normalized_name="valve",
+        )
+        for key in ("child", "parent"):
+            await writer.add("event_entities", id="link-" + key, event_id=key, entity_id="e")
+        await writer.finish([("parent", "root"), ("child", "parent")])
+
+    async with sessions() as session:
+        full = PublishedPartition(session, "tree", ["doc"])
+        assert {r["id"]: r["level"] async for r in full.rows("events")} == {
+            "root": 0,
+            "parent": 1,
+            "child": 2,
+        }
+        view = PublishedPartition(session, "tree", ["doc"], linked_events_only=True)
+        # IDs sort child before parent, regardless of the insertion order.
+        assert [
+            (r["id"], r["parent_id"], r["level"]) async for r in view.rows("events", peers=True)
+        ] == [
+            ("child", "parent", 1),
+            ("parent", None, 0),
+        ]
+        records = [item async for item in view.snapshot()]
+
+    async def batches():
+        for item in records:
+            yield item
+
+    async def keys():
+        for kind, batch in records:
+            for record in batch:
+                yield kind, record["id"]
+
+    counts = dict.fromkeys(PARTITION_KINDS, 0)
+    for kind, batch in records:
+        counts[kind] += len(batch)
+    async with sessions.begin() as session:
+        ids = await restore_partition(session, "copy", "copy", counts, keys(), batches())
+    reader = VectorRebuildReader(sessions, "copy", document_ids=None)
+    assert {
+        r.event_title: (r.payload["level"], r.payload["parent_id"])
+        async for batch in reader.batches("event_entities")
+        for r in batch
+    } == {"child": (1, ids["events"]["parent"]), "parent": (0, None)}
+
+
+async def test_export_rejects_a_cycle_without_silently_dropping_events(sessions):
+    async with sessions.begin() as session:
+        writer = PartitionWriter(session, "cycle")
+        await writer.reserve("cycle")
+        await writer.add("articles", id="doc", title="doc")
+        for key in ("left", "right"):
+            await writer.add("events", **_event(key))
+        await writer.finish([("left", "right"), ("right", "left")])
+    async with sessions() as session:
+        view = PublishedPartition(session, "cycle", ["doc"])
+        with pytest.raises(ValidationError, match="cyclic"):
+            _ = [row async for row in view.rows("events")]
 
 
 async def test_restore_old_records_remaps_forward_parents_and_checks_inventory(sessions):

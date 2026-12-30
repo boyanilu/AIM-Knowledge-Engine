@@ -292,6 +292,33 @@ def test_semantic_validation_checks_entity_limits() -> None:
     assert codes == {"entity_count_out_of_range"}
 
 
+@pytest.mark.parametrize("policy", ["raise", "drop_event"])
+def test_entity_limits_count_normalized_persistable_associations(policy):
+    from aimlab.sag.modules.extract.schema import ExtractionValidationReport
+
+    first = {"type": "organization", "name": " A ", "description": "first"}
+    duplicate = {**first, "name": "a", "description": "second"}
+    second = {**first, "name": "7"}
+    entities = [{**first, "type": "unknown"}, first, duplicate, second]
+    options = {"min_entities": 2, "max_entities": 2, "on_contract_violation": policy}
+    result = _validate(_payload([_event(entities=entities)]), **options)
+    assert [(e.name, e.description) for e in result.data.items[0].entities] == [
+        ("A", "first、second"),
+        ("7", "first"),
+    ]
+
+    payload = _payload([_event(entities=[first, duplicate])])
+    if policy == "raise":
+        with pytest.raises(ExtractionValidationError) as exc:
+            _validate(payload, **options)
+        issue = exc.value.issues[0]
+    else:
+        report = ExtractionValidationReport()
+        assert not _validate(payload, report=report, **options).data.items
+        issue = report.issues[0]
+    assert (issue.code, issue.actual) == ("entity_count_out_of_range", 1)
+
+
 def test_entities_over_limit_are_truncated_in_original_order() -> None:
     entities = [
         {

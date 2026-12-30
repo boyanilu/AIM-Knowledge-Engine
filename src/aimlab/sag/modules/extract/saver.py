@@ -7,27 +7,34 @@
 - 批量处理优化
 """
 
+import asyncio
 import time
 import uuid
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
 
+from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag._safe_error import safe_error_type
+from aimlab.sag._stage_commit import standalone_commit_guard
 from aimlab.sag.core.storage.repositories.compensation import (
     capture_vector_snapshots,
     restore_vector_snapshots,
 )
 from aimlab.sag.core.storage.repositories.entity_repository import EntityVectorRepository
 from aimlab.sag.core.storage.repositories.event_repository import EventVectorRepository
-from aimlab.sag.db import Entity, EventEntity, SourceEvent
+from aimlab.sag.db import Entity, EventEntity, SourceChunk, SourceEvent
 from aimlab.sag.db.models import EntityType as DBEntityType
-from aimlab.sag.exceptions import ConfigError, ExtractRollbackError, StateError
+from aimlab.sag.exceptions import ConfigError, ExtractRollbackError, StateError, VectorSyncError
 from aimlab.sag.modules.extract.config import ExtractConfig
 from aimlab.sag.modules.extract.parser import ResultParser
+from aimlab.sag.modules.extract.schema import event_limit_issue
+from aimlab.sag.modules.extract.scope import validate_chunk_scope
 from aimlab.sag.pipeline.embedding_inputs import event_embedding_inputs, relation_embedding_input
+from aimlab.sag.pipeline.errors import StageInputError
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("extract.saver")
@@ -37,6 +44,7 @@ logger = get_logger("extract.saver")
 class RelationCommitResult:
     event_ids: list[str]
     created_entity_ids: list[str]
+    rank_changes: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
 class EventSaver:
@@ -80,6 +88,25 @@ class EventSaver:
         reuse_vectors: Any = None,
         operation_guard: Any = None,
     ) -> list[SourceEvent]:
+        if operation_guard is None:
+            # Snapshot, publish and compensate as one unit. Entities are shared
+            # across every source in this data source, even for disjoint chunks.
+            async with standalone_commit_guard(
+                self.session_factory, getattr(config, "data_source_id", "")
+            ):
+                return await self._commit(events, config, reuse_vectors=reuse_vectors)
+        return await self._commit(
+            events, config, reuse_vectors=reuse_vectors, operation_guard=operation_guard
+        )
+
+    async def _commit(
+        self,
+        events: list[SourceEvent],
+        config: ExtractConfig,
+        *,
+        reuse_vectors: Any = None,
+        operation_guard: Any = None,
+    ) -> list[SourceEvent]:
         """
         提交事项（保存到DB + 同步向量库）
 
@@ -99,12 +126,16 @@ class EventSaver:
         old_event_ids = list(old_event_statuses)
         event_ids = [str(event.id) for event in events]
         created_entity_ids: list[str] = []
+        rank_changes: dict[str, tuple[int, int]] = {}
         vector_groups: list[tuple[Any, list[str]]] = []
         vector_snapshots: list[Any] = []
         relation_committed = False
         vector_mutation_started = False
-        try:
-            # 1. 关系数据先落库；受管输入失败时保留候选关系供 Generation 清理。
+
+        async def commit_relations() -> None:
+            # Record the outcome inside the protected task. Cancellation may arrive
+            # between the SQL commit and delivery of its result to this coroutine.
+            nonlocal event_ids, created_entity_ids, relation_committed
             relation_result = await self._save_to_database(
                 events,
                 config,
@@ -112,7 +143,32 @@ class EventSaver:
             )
             event_ids = relation_result.event_ids
             created_entity_ids = relation_result.created_entity_ids
+            rank_changes.update(relation_result.rank_changes)
             relation_committed = True
+
+        async def compensate() -> list[str]:
+            errors: list[str] = []
+            if vector_mutation_started:
+                errors.extend(await restore_vector_snapshots(vector_groups, vector_snapshots))
+            if relation_committed:
+                if created_entity_ids or rank_changes:
+                    restored = await self._restore_event_relations(
+                        event_ids,
+                        old_event_statuses,
+                        created_entity_ids=created_entity_ids,
+                        rank_changes=rank_changes,
+                    )
+                else:
+                    restored = await self._restore_event_relations(event_ids, old_event_statuses)
+                errors.extend(restored)
+            return errors
+
+        try:
+            # Only shield standalone SQL writes. Embedding waits remain cancellable.
+            if operation_guard is None:
+                await finish_on_cancel(commit_relations())
+            else:
+                await commit_relations()
 
             # 2. 重新加载（带完整关系数据）
             fresh_events = await self._load_events_with_relations(event_ids)
@@ -124,7 +180,7 @@ class EventSaver:
                 vector_groups.append(
                     (
                         self.repositories.events,
-                        list(dict.fromkeys([*old_event_ids, *event_ids])),
+                        list(dict.fromkeys([*old_event_ids, *event_ids, *rank_changes])),
                     )
                 )
             if config.write_plan.write_entity_index:
@@ -142,6 +198,25 @@ class EventSaver:
             # 3. 同步到向量库（normal/lite 均把事项-实体关联写到正式索引）
             if config.write_plan.write_event_vectors:
                 vector_mutation_started = True
+                if rank_changes:
+                    repository = self.repositories.events
+                    moved = [
+                        replace(
+                            record, payload={**record.payload, "rank": rank_changes[record.id][1]}
+                        )
+                        for record in vector_snapshots[0]
+                        if record.id in rank_changes
+                    ]
+                    if len(moved) != len(rank_changes):
+                        raise StateError("局部刷新缺少待调整顺序的事项向量")
+                    result = await repository.vector_store.upsert(repository.INDEX_NAME, moved)
+                    if result.failed_items:
+                        raise VectorSyncError(
+                            provider=repository.vector_store.provider,
+                            collection=repository.INDEX_NAME,
+                            failed_ids=[item.id for item in result.failed_items],
+                            reason=result.failed_items[0].error,
+                        )
                 obsolete_vector_groups = [(self.repositories.events, old_event_ids)]
                 if config.write_plan.write_event_entity_vectors:
                     obsolete_vector_groups.append(
@@ -154,8 +229,6 @@ class EventSaver:
                         repository.INDEX_NAME, obsolete_ids
                     )
                     if result.failed_items:
-                        from aimlab.sag.exceptions import VectorSyncError
-
                         raise VectorSyncError(
                             provider=repository.vector_store.provider,
                             collection=repository.INDEX_NAME,
@@ -166,18 +239,24 @@ class EventSaver:
                     fresh_events,
                     config,
                     **({"reuse_vectors": reuse_vectors} if reuse_vectors is not None else {}),
-                    **({"preserve_retryability": True} if operation_guard is not None else {}),
+                    **(
+                        {"preserve_retryability": True}
+                        if operation_guard is not None and config.input_isolated
+                        else {}
+                    ),
                 )
 
             self.logger.info(f"提交完成: {len(fresh_events)} 个事项")
             return fresh_events
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            if operation_guard is not None and isinstance(exc, asyncio.CancelledError):
+                raise
             if operation_guard is not None and relation_committed:
                 # Concurrent inputs can already reference these entities. Never
                 # restore an old shared-vector snapshot over their writes. Keep
                 # candidate relations so durable generation cleanup can retire
                 # only this operation's rows and genuinely orphaned entities.
-                if getattr(exc, "retryable", False) is True:
+                if config.input_isolated and getattr(exc, "retryable", False) is True:
                     # The guarded prepared batch owns stable IDs and stays hidden.
                     # Retry its writes in place without rerunning extraction or
                     # rolling shared entities back over another input's results.
@@ -185,29 +264,12 @@ class EventSaver:
                 raise ExtractRollbackError(
                     compensation_complete=False, provider=getattr(exc, "provider", None)
                 ) from exc
-            rollback_errors: list[str] = []
-            if vector_mutation_started:
-                rollback_errors.extend(
-                    await restore_vector_snapshots(vector_groups, vector_snapshots)
-                )
-            if relation_committed:
-                if created_entity_ids:
-                    rollback_errors.extend(
-                        await self._restore_event_relations(
-                            event_ids,
-                            old_event_statuses,
-                            created_entity_ids=created_entity_ids,
-                        )
-                    )
-                else:
-                    rollback_errors.extend(
-                        await self._restore_event_relations(event_ids, old_event_statuses)
-                    )
+            rollback_errors = await finish_on_cancel(compensate())
             if rollback_errors:
                 raise ExtractRollbackError(compensation_complete=False) from exc
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             if relation_committed:
-                from aimlab.sag.exceptions import VectorSyncError
-
                 if isinstance(exc, VectorSyncError):
                     failed_ids = list(exc.failed_ids) or event_ids
                     raise VectorSyncError(
@@ -223,33 +285,29 @@ class EventSaver:
                 ) from exc
             raise
 
+    @staticmethod
+    def _replacement_scope(config: ExtractConfig) -> list[Any]:
+        """Use the same event set for SQL replacement, vector deletion and rollback."""
+        scope = [
+            SourceEvent.data_source_id == config.data_source_id,
+            SourceEvent.source_type == config.source_type,
+            SourceEvent.source_id == config.source_id,
+            SourceEvent.generation_id == config.generation_id,
+        ]
+        if config.generation_id is None:
+            scope.append(SourceEvent.not_deleted())
+        if config.partial_refresh:
+            scope.append(SourceEvent.chunk_id.in_(config.chunk_ids))
+        return scope
+
     async def _active_event_state_for_sources(
         self, events: list[SourceEvent], config: ExtractConfig
     ) -> tuple[dict[str, Any], list[str]]:
-        source_keys = {
-            (event.source_type, event.source_id)
-            for event in events
-            if hasattr(event, "source_type") and hasattr(event, "source_id")
-        }
-        if not source_keys:
-            source_keys = {(config.source_type, config.source_id)}
-        if not source_keys:
-            return {}, []
         async with self.session_factory() as session:
-            statuses: dict[str, Any] = {}
-            for source_type, source_id in source_keys:
-                rows = await session.execute(
-                    select(SourceEvent.id, SourceEvent.status).where(
-                        SourceEvent.source_type == source_type,
-                        SourceEvent.source_id == source_id,
-                        (
-                            SourceEvent.generation_id == config.generation_id
-                            if config.generation_id is not None
-                            else SourceEvent.not_deleted()
-                        ),
-                    )
-                )
-                statuses.update({str(row.id): row.status for row in rows.all()})
+            rows = await session.execute(
+                select(SourceEvent.id, SourceEvent.status).where(*self._replacement_scope(config))
+            )
+            statuses = {str(row.id): row.status for row in rows.all()}
             association_ids: list[str] = []
             if statuses:
                 association_ids = [
@@ -270,6 +328,7 @@ class EventSaver:
         old_event_statuses: dict[str, Any],
         *,
         created_entity_ids: list[str] | None = None,
+        rank_changes: dict[str, tuple[int, int]] | None = None,
     ) -> list[str]:
         errors: list[str] = []
         try:
@@ -281,6 +340,11 @@ class EventSaver:
                 for event_id, status in old_event_statuses.items():
                     await session.execute(
                         update(SourceEvent).where(SourceEvent.id == event_id).values(status=status)
+                    )
+                if rank_changes:
+                    await session.execute(
+                        update(SourceEvent),
+                        [{"id": key, "rank": before} for key, (before, _) in rank_changes.items()],
                     )
                 if created_entity_ids:
                     referenced_entities = select(EventEntity.entity_id)
@@ -302,6 +366,38 @@ class EventSaver:
                 event_entities.extend(event.event_associations)
         return event_entities
 
+    @staticmethod
+    async def _rank_partial_refresh(
+        session: Any, config: ExtractConfig, events: list[SourceEvent]
+    ) -> dict[str, tuple[int, int]]:
+        """Keep source order even when the selected chunks gain or lose events."""
+        await session.flush()
+        rows = await session.execute(
+            select(SourceEvent.id, SourceEvent.rank)
+            .join(SourceChunk, SourceEvent.chunk_id == SourceChunk.id)
+            .where(
+                SourceEvent.data_source_id == config.data_source_id,
+                SourceEvent.source_type == config.source_type,
+                SourceEvent.source_id == config.source_id,
+                SourceEvent.generation_id.is_(None),
+                SourceEvent.not_deleted(),
+            )
+            .order_by(SourceChunk.rank, SourceEvent.rank, SourceEvent.id)
+        )
+        fresh = {event.id: event for event in events}
+        changes: dict[str, tuple[int, int]] = {}
+        for rank, row in enumerate(rows):
+            if row.id in fresh:
+                fresh[row.id].rank = rank
+            elif rank != row.rank:
+                changes[row.id] = (row.rank, rank)
+        if changes:
+            await session.execute(
+                update(SourceEvent),
+                [{"id": key, "rank": after} for key, (_, after) in changes.items()],
+            )
+        return changes
+
     async def _save_to_database(
         self, events: list[SourceEvent], config: ExtractConfig, *, operation_guard: Any = None
     ) -> RelationCommitResult:
@@ -317,11 +413,6 @@ class EventSaver:
         event_ids: list[str] = []
         created_entity_ids: set[str] = set()
 
-        # 每个持久化来源只有一份 current 结果；顺序重试在同一事务内替换旧事项。
-        source_keys = {(event.source_type, event.source_id) for event in events}
-        if not source_keys:
-            source_keys = {(config.source_type, config.source_id)}
-
         from aimlab.sag._operation_store import OperationStore
 
         store = OperationStore(self.session_factory, config.data_source_id)
@@ -329,12 +420,38 @@ class EventSaver:
             if operation_guard is not None:
                 await operation_guard(session)
             else:
-                await store.guard_stage_write(session)
+                await store.guard_stage_write(session, source_id=config.source_id)
+            await validate_chunk_scope(
+                session,
+                data_source_id=config.data_source_id,
+                source_type=config.source_type,
+                source_id=config.source_id,
+                generation_id=config.generation_id,
+                chunk_ids=config.chunk_ids,
+                allow_partial=config.partial_refresh and not config.enable_parent_summary,
+            )
+            selected = set(config.chunk_ids)
             events_with_raw_entities: list[SourceEvent] = []
             for event in events:
+                if (
+                    event.data_source_id != config.data_source_id
+                    or event.source_type != config.source_type
+                    or event.source_id != config.source_id
+                    or event.generation_id != config.generation_id
+                    or (event.chunk_id is not None and event.chunk_id not in selected)
+                    or (event.chunk_id is None and config.partial_refresh)
+                ):
+                    raise StageInputError(
+                        "事项超出本次抽取范围", stage="extract", code="event_scope_mismatch"
+                    )
                 extra_data = getattr(event, "extra_data", None)
                 if isinstance(extra_data, dict) and "raw_entities" in extra_data:
                     events_with_raw_entities.append(event)
+            # A prepared generation from an older release can bypass fresh validation.
+            by_chunk = Counter(event.chunk_id for event in events if event.chunk_id is not None)
+            for total in by_chunk.values():
+                if excess := event_limit_issue(total, config.limits.max_events_per_chunk):
+                    raise StageInputError(excess.message, stage="extract", code=excess.code)
             if events_with_raw_entities:
                 entity_types = await self._load_entity_types(session, config)
                 parser = ResultParser(config, session_factory=self.session_factory)
@@ -344,6 +461,18 @@ class EventSaver:
                     session=session,
                     created_entity_ids=created_entity_ids,
                 )
+                for event in events_with_raw_entities:
+                    count = len(event.event_associations)
+                    if (
+                        not config.limits.min_entities_per_event
+                        <= count
+                        <= config.limits.max_entities_per_event
+                    ):
+                        raise StageInputError(
+                            "持久化实体关联数量超出抽取合同范围",
+                            stage="extract",
+                            code="entity_count_out_of_range",
+                        )
                 if operation_guard is not None:
                     # Raw entities create associations only during this transaction;
                     # assign their stable IDs before a partial vector write can occur.
@@ -352,25 +481,14 @@ class EventSaver:
             # Managed generations never touch the active generation.  A retry only
             # replaces its own invisible generation.  Legacy stage calls retain the
             # historical replace-in-place contract.
-            for source_type, source_id in source_keys:
-                if config.generation_id is not None:
-                    await session.execute(
-                        delete(SourceEvent).where(
-                            SourceEvent.source_type == source_type,
-                            SourceEvent.source_id == source_id,
-                            SourceEvent.generation_id == config.generation_id,
-                        )
-                    )
-                else:
-                    await session.execute(
-                        update(SourceEvent)
-                        .where(
-                            SourceEvent.source_type == source_type,
-                            SourceEvent.source_id == source_id,
-                            SourceEvent.not_deleted(),
-                        )
-                        .values(status="DELETED")
-                    )
+            scope = self._replacement_scope(config)
+            if config.generation_id is not None:
+                from aimlab.sag._operation_store import guard_event_cascade
+
+                await guard_event_cascade(session, *scope, detach=True)
+                await session.execute(delete(SourceEvent).where(*scope))
+            else:
+                await session.execute(update(SourceEvent).where(*scope).values(status="DELETED"))
 
             for event in events:
                 event_ids.append(event.id)
@@ -381,6 +499,11 @@ class EventSaver:
                     for assoc in event.event_associations:
                         session.add(assoc)
 
+            rank_changes = (
+                await self._rank_partial_refresh(session, config, events)
+                if config.partial_refresh
+                else {}
+            )
             if operation_guard is not None:
                 await operation_guard(session)
             await session.commit()
@@ -389,6 +512,7 @@ class EventSaver:
         return RelationCommitResult(
             event_ids=event_ids,
             created_entity_ids=sorted(created_entity_ids),
+            rank_changes=rank_changes,
         )
 
     @staticmethod

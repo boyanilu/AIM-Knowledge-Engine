@@ -266,30 +266,65 @@ def _walk_events(
         )
 
 
-def _truncate_event_entities(
+def normalized_entity_name(name: str) -> str:
+    """Identity used by validation, the extraction cache and the SQL unique index."""
+    return name.strip().lower()
+
+
+def _normalize_event_entities(
     event: ExtractedEvent | FullExtractedEvent,
     *,
     max_entities: int,
+    valid_entity_types: set[str] | None,
+    report: ExtractionValidationReport | None,
 ) -> ExtractedEvent | FullExtractedEvent:
-    """Keep entity output bounded while preserving the model's original order."""
+    """Count distinct writable associations in order, preserving their descriptions."""
     children = tuple(
-        _truncate_event_entities(child, max_entities=max_entities) for child in event.children
+        _normalize_event_entities(
+            child, max_entities=max_entities, valid_entity_types=valid_entity_types, report=report
+        )
+        for child in event.children
     )
+    unique: dict[tuple[str, str], ExtractedEntity] = {}
+    descriptions: dict[tuple[str, str], dict[str, None]] = {}
+    for entity in event.entities:
+        key = (entity.type, normalized_entity_name(entity.name))
+        if valid_entity_types is not None and entity.type not in valid_entity_types:
+            code = "unknown_entity_type"
+        elif key in unique:
+            code = "duplicate_entity"
+            descriptions[key][entity.description] = None
+        elif len(unique) >= max_entities:
+            code = "entity_limit_reached"
+        else:
+            unique[key] = entity
+            descriptions[key] = {entity.description: None}
+            continue
+        if report is not None:
+            report.issue_counts[code] = report.issue_counts.get(code, 0) + 1
     updates: dict[str, Any] = {}
-    if len(event.entities) > max_entities:
-        updates["entities"] = event.entities[:max_entities]
+    if len(event.entities) != len(unique):
+        updates["entities"] = tuple(
+            entity.model_copy(update={"description": "、".join(descriptions[key])[:10_000]})
+            for key, entity in unique.items()
+        )
     if any(new is not old for new, old in zip(children, event.children, strict=True)):
         updates["children"] = children
     return event.model_copy(update=updates) if updates else event
 
 
-def _truncate_response_entities(
+def _normalize_response_entities(
     response: ExtractionResponse | FullExtractionResponse,
     *,
     max_entities: int,
+    valid_entity_types: set[str] | None,
+    report: ExtractionValidationReport | None,
 ) -> ExtractionResponse | FullExtractionResponse:
     items = tuple(
-        _truncate_event_entities(event, max_entities=max_entities) for event in response.data.items
+        _normalize_event_entities(
+            event, max_entities=max_entities, valid_entity_types=valid_entity_types, report=report
+        )
+        for event in response.data.items
     )
     if all(new is old for new, old in zip(items, response.data.items, strict=True)):
         return response
@@ -337,6 +372,18 @@ def _repair_rich_references(payload: Any, *, input_item_count: int) -> Any:
                 event["children"] = list(children)
                 pending.append(event["children"])
     return result
+
+
+def event_limit_issue(actual: int, max_events: int) -> ExtractionValidationIssue | None:
+    if actual <= max_events:
+        return None
+    return ExtractionValidationIssue(
+        code="max_events_exceeded",
+        path="$.data.items",
+        message=f"有效事项最多 {max_events} 个",
+        expected=max_events,
+        actual=actual,
+    )
 
 
 def validate_extraction_response(
@@ -388,7 +435,9 @@ def validate_extraction_response(
     except SagValidationError as exc:
         raise ExtractionValidationError(_schema_issues(exc), cause=exc) from exc
 
-    response = _truncate_response_entities(response, max_entities=max_entities)
+    response = _normalize_response_entities(
+        response, max_entities=max_entities, valid_entity_types=valid_entity_types, report=report
+    )
     issues: list[ExtractionValidationIssue] = []
     valid_events = [
         (event, path, depth)
@@ -417,16 +466,8 @@ def validate_extraction_response(
                     actual=False,
                 )
             )
-    elif len(valid_events) > max_events:
-        issues.append(
-            ExtractionValidationIssue(
-                code="max_events_exceeded",
-                path="$.data.items",
-                message=f"有效事项最多 {max_events} 个",
-                expected=max_events,
-                actual=len(valid_events),
-            )
-        )
+    elif excess := event_limit_issue(len(valid_events), max_events):
+        issues.append(excess)
 
     for event, path, depth in valid_events:
         if depth > max_depth:
@@ -497,12 +538,7 @@ def validate_extraction_response(
                         )
                     )
 
-        known_entities = (
-            event.entities
-            if valid_entity_types is None
-            else tuple(entity for entity in event.entities if entity.type in valid_entity_types)
-        )
-        entity_count = len(known_entities)
+        entity_count = len(event.entities)
         if entity_count < min_entities or entity_count > max_entities:
             issues.append(
                 ExtractionValidationIssue(
@@ -596,13 +632,6 @@ def _filter_response_events(
                         )
                     ]
                 )
-            # Filter before truncation: unknown types must not consume the quota.
-            entities = tuple(
-                entity
-                for entity in event.entities
-                if valid_entity_types is None or entity.type in valid_entity_types
-            )[:max_entities]
-            event = event.model_copy(update={"entities": entities})
             try:
                 validated = validate_extraction_response(
                     {"type": "response", "data": {"items": [event]}},
@@ -613,6 +642,7 @@ def _filter_response_events(
                     valid_entity_types=valid_entity_types,
                     max_depth=max_depth,
                     mode=mode,
+                    report=report,
                 )
             except ExtractionValidationError as exc:
                 # The strict validator sees a singleton; restore node-relative paths.

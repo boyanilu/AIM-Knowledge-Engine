@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 import numpy as np
 
+from aimlab.sag._async_tasks import gather_or_cancel
 from aimlab.sag.core.adapters import Filter, VectorStore
 from aimlab.sag.core.storage.index_schemas import (
     StorageMode,
@@ -194,7 +194,7 @@ class EventEntityRepository(BaseRepository):
                 entity_id for entity_id in unique_ids if len(buckets[entity_id]) < per_entity_limit
             ]
             if gaps:
-                refills = await asyncio.gather(
+                refills = await gather_or_cancel(
                     *(
                         self._query(
                             self.INDEX_NAME,

@@ -156,6 +156,7 @@ class VectorSearcher:
                     "rank": result.get("rank"),
                     "chunk_type": result.get("chunk_type"),
                     "references": result.get("references") or [],
+                    **({"extra_data": result["extra_data"]} if result.get("extra_data") else {}),
                     "score": score,
                     "weight": score,
                 }

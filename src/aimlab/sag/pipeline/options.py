@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import (
     ConfigDict,
     Field,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -49,11 +50,14 @@ class ChunkOptions(OptionsModel):
     time_window_seconds: int = Field(default=300, ge=1)
     empty_policy: EmptyPolicy = EmptyPolicy.ERROR
 
-    @model_validator(mode="after")
-    def _validate_overlap(self) -> ChunkOptions:
-        if self.overlap_tokens >= self.max_tokens:
+    @field_validator("overlap_tokens")
+    @classmethod
+    def _validate_overlap(cls, value: int, info: ValidationInfo) -> int:
+        if "max_tokens" in info.data and value >= info.data["max_tokens"]:
             raise SagValidationError("overlap_tokens 必须小于 max_tokens")
-        return self
+        if value and info.data.get("strategy") != "overlap":
+            raise SagValidationError("仅 overlap 策略支持非零 overlap_tokens")
+        return value
 
 
 class ReplacePolicy(StrEnum):
