@@ -279,7 +279,10 @@ class _VectorStoreOperations:
         source_kwargs: dict[str, object] = {}
         if self.provider == "es" and not request.include_vectors:
             source_kwargs["source_excludes"] = ["vector", "*_vector"]
-        if self.provider in {"pgvector", "paradedb", "oceanbase"} and request.include_vectors:
+        if (
+            self.provider in {"lancedb", "pgvector", "paradedb", "oceanbase"}
+            and request.include_vectors
+        ):
             source_kwargs["include_vector"] = True
         raw_hits: list[dict[str, Any]]
         if request.vector is not None:
@@ -906,8 +909,16 @@ class ESVectorStore(_VectorStoreOperations):
                 found[record_id] = VectorRecord(record_id, payload, vectors)
         return [found[record_id] for record_id in ids if record_id in found]
 
+    async def _refresh_for_update(self, collection: str) -> None:
+        # An ID alone does not identify a shard. The search used to recover
+        # routing must see earlier writes, including a partially failed bulk.
+        # A collection can still be absent before the first embedding sets its width.
+        await self._raw().refresh_indexes((collection,), allow_missing=True)
+
     async def delete(self, collection: str, ids: Sequence[str]) -> BulkResult:
         """Resolve routing internally so historical routed documents remain deletable."""
+        if ids:
+            await self._refresh_for_update(collection)
         records = {record.id: record for record in await self.get_many(collection, ids)}
         succeeded: list[str] = []
         failed: list[FailedItem] = []
@@ -919,14 +930,13 @@ class ESVectorStore(_VectorStoreOperations):
             route_value = record.payload.get("data_source_id")
             route = str(route_value) if route_value not in (None, "") else None
             try:
-                deleted = await self._raw().delete_document(collection, record_id, routing=route)
+                await self._raw().delete_document(collection, record_id, routing=route)
             except Exception as exc:  # noqa: BLE001 - normalize provider errors
                 failed.append(FailedItem(record_id, safe_error_summary(exc)))
                 continue
-            if deleted:
-                succeeded.append(record_id)
-            else:
-                succeeded.append(record_id)
+            succeeded.append(record_id)
+        if records:
+            await self.publish((collection,))
         return BulkResult(tuple(succeeded), tuple(failed))
 
     async def publish(self, collections: Sequence[str]) -> None:

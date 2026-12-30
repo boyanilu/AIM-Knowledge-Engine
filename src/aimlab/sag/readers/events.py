@@ -15,6 +15,9 @@ from aimlab.sag.exceptions import InvalidInputError
 
 from ._scope import PublishedQueries, any_id, check_limit, same_id
 
+# Bound both result columns and bind parameters per statement on SQLite.
+_BUCKET_BATCH_SIZE = 128
+
 
 @dataclass(frozen=True, slots=True)
 class TimeBucket:
@@ -167,28 +170,31 @@ class EventQueries(PublishedQueries):
                     for i in range(buckets + 1)
                 ]
                 starts = [self._interval_start(t) for t in boundaries[:-1]]
-                count_columns = []
-                for index, lower in enumerate(starts):
-                    condition = event_time >= lower
-                    condition &= (
-                        event_time <= max_time
-                        if index == buckets - 1
-                        else event_time < starts[index + 1]
+                for first in range(0, buckets, _BUCKET_BATCH_SIZE):
+                    stop = min(first + _BUCKET_BATCH_SIZE, buckets)
+                    # Restrict each batch to disjoint time ranges. Only the
+                    # last range and its final bucket include max_time.
+                    upper = event_time <= max_time if stop == buckets else event_time < starts[stop]
+                    columns = []
+                    for index in range(first, stop):
+                        condition = event_time >= starts[index]
+                        condition &= (
+                            event_time <= max_time
+                            if index == buckets - 1
+                            else event_time < starts[index + 1]
+                        )
+                        columns.append(func.sum(case((condition, 1), else_=0)))
+                    row = await session.execute(
+                        select(*columns).where(active_event, event_time >= starts[first], upper)
                     )
-                    count_columns.append(
-                        func.sum(case((condition, 1), else_=0)).label(f"bucket_{index}")
+                    time_buckets.extend(
+                        TimeBucket(
+                            start=boundaries[index],
+                            end=boundaries[index + 1],
+                            count=int(count or 0),
+                        )
+                        for index, count in enumerate(row.one(), start=first)
                     )
-                bucket_values = (
-                    await session.execute(select(*count_columns).where(active_event))
-                ).one()
-                time_buckets = [
-                    TimeBucket(
-                        start=boundaries[index],
-                        end=boundaries[index + 1],
-                        count=int(bucket_values[index] or 0),
-                    )
-                    for index in range(buckets)
-                ]
         return Overview(
             int(event_count or 0),
             int(entity_count),
@@ -341,7 +347,7 @@ class EventQueries(PublishedQueries):
             await self._session.execute(count.add_columns(func.min(width), func.max(width)))
         ).one()
         if shortest != longest:
-            event_time = func.replace(event_time, ".000000", "")
+            event_time = self._time_key(event_time)
         return int(total), event_time
 
     def _stored_time(self, event_id: str, as_of: datetime, order_time: Any) -> Any:

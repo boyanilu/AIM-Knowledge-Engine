@@ -232,6 +232,34 @@ def test_replay_repairs_only_duplicate_assets_in_the_batch(tmp_path):
     assert len(list(store.rows(ImageScope()))) == 4
 
 
+def test_incremental_merge_changes_url_without_duplicating_or_pruning_assets(tmp_path):
+    index = ImageIndex(LanceImageStore(tmp_path))
+    target = _row()
+    index.merge(_BOOK.publication, 2, [target, _row("b.png"), _row(directory="other.assets")])
+    index.merge((_SOURCE, "doc", "parked"), 2, [_row(publication="parked")])
+    key = ("book.assets", "a.png")
+    moved = {**target, "image_url": "/new" + target["image_url"]}
+    changed = {**moved, "input_fingerprint": "new", "vector": [0.0, 1.0]}
+    for row in (moved, moved, changed):
+        index.merge(_BOOK.publication, 2, [row])
+        assert not index.verify(
+            _BOOK.publication,
+            2,
+            {key: row["input_fingerprint"]},
+            expected_urls={key: moved["image_url"]},
+            batch=True,
+        )
+    rows = list(index.rows(ImageScope()))
+    assert len(rows) == 4
+    assert {row["image_url"] for row in rows} == {
+        moved["image_url"],
+        _row("b.png")["image_url"],
+        _row(directory="other.assets")["image_url"],
+        _row(publication="parked")["image_url"],
+    }
+    assert next(row for row in rows if row["image_url"] == moved["image_url"])["vector"] == [0, 1]
+
+
 def test_lance_rejects_duplicate_assets_before_writing(tmp_path):
     store = LanceImageStore(tmp_path)
     with pytest.raises(ValueError, match="重复"):

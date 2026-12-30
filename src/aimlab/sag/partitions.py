@@ -22,6 +22,7 @@ from sqlalchemy import (
     bindparam,
     func,
     insert,
+    literal,
     or_,
     select,
     text,
@@ -318,6 +319,24 @@ class PublishedPartition:
         finally:
             await rows.close()
 
+    def _event_depths(self) -> Any:
+        """Walk only retained edges, independent of record order or stored depths."""
+        events = (
+            self._queries["events"].with_only_columns(SourceEvent.id, SourceEvent.parent_id).cte()
+        )
+        parent = events.alias()
+        roots = (
+            select(events.c.id, literal(0).label("depth"))
+            .select_from(events.outerjoin(parent, same_id(parent.c.id, events.c.parent_id)))
+            .where(parent.c.id.is_(None))
+            .cte(recursive=True)
+        )
+        return roots.union_all(
+            select(events.c.id, roots.c.depth + 1).select_from(
+                roots.join(events, same_id(events.c.parent_id, roots.c.id))
+            )
+        )
+
     def _projection(self, kind: str, peers: bool) -> Any:
         model = _MODELS[kind]
         query = self._queries[kind].with_only_columns(*model.__table__.c)
@@ -332,14 +351,10 @@ class PublishedPartition:
                     same_id(parent.data_source_id, self.partition),
                 ),
             ).add_columns(parent.id.label("_parent_key"))
-            eligible = (
-                self._queries["events"]
-                .with_only_columns(SourceEvent.id)
-                .where(same_id(SourceEvent.id, parent.id))
-                .correlate(parent)
-                .exists()
+            depths = self._event_depths()
+            query = query.outerjoin(depths, same_id(depths.c.id, SourceEvent.id)).add_columns(
+                depths.c.depth.label("_depth")
             )
-            query = query.add_columns(eligible.label("_parent_visible"))
             if peers:
                 query = query.add_columns(parent.extra_data.label("parent_extra_data"))
             # A valid key alone cannot prove that an event references its own
@@ -389,8 +404,11 @@ class PublishedPartition:
                 if kind == "events":
                     if row.pop("_parent_key") != row["parent_id"] and not self.linked_events_only:
                         raise ValidationError("Partition has a dangling parent reference")
-                    if not row.pop("_parent_visible") and row["parent_id"] is not None:
-                        row.update(parent_id=None, level=0)
+                    row["level"] = row.pop("_depth")
+                    if row["level"] is None:
+                        raise ValidationError("Partition has a cyclic event hierarchy")
+                    if row["level"] == 0 and row["parent_id"] is not None:
+                        row["parent_id"] = None
                         if peers:
                             row["parent_extra_data"] = None
                     if row.pop("_chunk") != row["chunk_id"]:
@@ -514,6 +532,7 @@ class PartitionWriter:
         self._pending: dict[str, list[Record]] = {}
         self._remaining = dict.fromkeys(PARTITION_KINDS, 0)
         self._replayed: dict[str, set[str]] = {}
+        self._deferred_parents: set[str] = set()
         self._time_units: dict[str, dict[str, int]] = {}
         self._reserved = False
 
@@ -600,15 +619,25 @@ class PartitionWriter:
             query = query.where(SourceEvent.not_deleted())
         stored = (await self.session.execute(query)).mappings().all()
         units = self._time_units.get(kind, {})
-        if len(stored) != len(batch) or any(
-            row["id"] not in expected
-            or any(
-                not _matches_field(row[key], value, units.get(key))
-                for key, value in expected[row["id"]].items()
-            )
-            for row in stored
-        ):
-            raise PartitionConflict(f"Partition {kind} prefix does not match the saved import plan")
+        conflict = f"Partition {kind} prefix does not match the saved import plan"
+        if len(stored) != len(batch):
+            raise PartitionConflict(conflict)
+        for row in stored:
+            fields = expected.get(row["id"])
+            if fields is None:
+                raise PartitionConflict(conflict)
+            # A null or omitted parent is a placeholder until finish(parents).
+            if (
+                kind == "events"
+                and fields.get("parent_id") is None
+                and row["parent_id"] is not None
+            ):
+                self._deferred_parents.add(row["id"])
+                fields = {k: v for k, v in fields.items() if k != "parent_id"}
+            if any(
+                not _matches_field(row[key], value, units.get(key)) for key, value in fields.items()
+            ):
+                raise PartitionConflict(conflict)
         self._remaining[kind] -= len(batch)
         if self._remaining[kind]:
             seen.update(expected)
@@ -617,7 +646,15 @@ class PartitionWriter:
 
     async def _validate_links(self, kind: str, rows: list[Record]) -> None:
         for field, target in _TARGETS.items():
-            ids = {item[field] for item in rows if item.get(field) is not None}
+            if kind == "events" and field == "parent_id":
+                preceding: set[str] = set()
+                ids = set()
+                for row in rows:
+                    if (parent := row.get(field)) is not None and parent not in preceding:
+                        ids.add(parent)
+                    preceding.add(row["id"])
+            else:
+                ids = {item[field] for item in rows if item.get(field) is not None}
             if not ids:
                 continue
             model = _MODELS[target]
@@ -664,8 +701,22 @@ class PartitionWriter:
         while pairs := list(islice(links, _BATCH)):
             ids = {key for pair in pairs for key in pair}
             query = _partition_rows("events", self.partition).where(SourceEvent.id.in_(ids))
-            if set(await self.session.scalars(query.with_only_columns(SourceEvent.id))) != ids:
+            rows = await self.session.execute(
+                query.with_only_columns(SourceEvent.id, SourceEvent.parent_id)
+            )
+            saved = dict(rows.all())
+            if saved.keys() != ids:
                 raise ValidationError("Partition has a dangling parent reference")
+            updates = []
+            for child, parent in pairs:
+                if saved[child] is None:
+                    updates.append({"child": child, "parent": parent})
+                    saved[child] = parent
+                elif saved[child] != parent:
+                    raise PartitionConflict("Partition parent does not match the saved import plan")
+                self._deferred_parents.discard(child)
+            if not updates:
+                continue
             await self.session.execute(
                 update(cast(Table, SourceEvent.__table__))
                 .where(
@@ -673,8 +724,10 @@ class PartitionWriter:
                     same_id(SourceEvent.data_source_id, self.partition),
                 )
                 .values(parent_id=bindparam("parent"), updated_time=SourceEvent.updated_time),
-                [{"child": child, "parent": parent} for child, parent in pairs],
+                updates,
             )
+        if self._deferred_parents:
+            raise PartitionConflict("Partition replay omitted saved parent links")
         self._reserved = False
 
 

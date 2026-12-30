@@ -1,5 +1,7 @@
 """Text used by the native index and by callers rebuilding its vectors."""
 
+# Describes how native document fields are composed before provider truncation.
+NATIVE_EMBEDDING_INPUT_VERSION = "sag.native.v1"
 DEFAULT_EVENT_CONTENT_LENGTH = 500
 
 

@@ -51,14 +51,16 @@ class LiteLLMClient(BaseLLMClient):
             return f"openai/{model}"
         return model
 
-    def _common_kwargs(self, temperature: float | None, max_tokens: int | None) -> dict[str, Any]:
+    def _common_kwargs(
+        self, temperature: float | None, max_tokens: int | None, *, timeout: float | None = None
+    ) -> dict[str, Any]:
         return {
             "model": self._model_name(),
             "api_key": self.config.api_key,
             "api_base": self.config.base_url,
             "temperature": self.config.temperature if temperature is None else temperature,
             "max_tokens": self.config.max_tokens if max_tokens is None else max_tokens,
-            "timeout": self.config.timeout,
+            "timeout": self.config.timeout if timeout is None else timeout,
             "num_retries": 0,
             **chat_completion_request_options(
                 model=self.config.model,
@@ -77,7 +79,7 @@ class LiteLLMClient(BaseLLMClient):
         try:
             resp = await litellm.acompletion(
                 messages=[m.to_dict() for m in messages],
-                **self._common_kwargs(temperature, max_tokens),
+                **self._common_kwargs(temperature, max_tokens, timeout=kwargs.pop("timeout", None)),
                 **kwargs,
             )
         except LLMError:
@@ -121,7 +123,7 @@ class LiteLLMClient(BaseLLMClient):
             stream = await litellm.acompletion(
                 messages=[m.to_dict() for m in messages],
                 stream=True,
-                **self._common_kwargs(temperature, max_tokens),
+                **self._common_kwargs(temperature, max_tokens, timeout=kwargs.pop("timeout", None)),
                 **kwargs,
             )
         except LLMError:

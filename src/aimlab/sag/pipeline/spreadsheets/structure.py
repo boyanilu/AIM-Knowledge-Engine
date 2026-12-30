@@ -84,7 +84,7 @@ def infer_table_structure(workbook: Workbook, *, markdown_sha256: str) -> TableS
                     },
                 )
             )
-        if sheet_groups:
+        if sheet_groups and _covers_records(rows, sheet_groups):
             groups.extend(sheet_groups)
         elif _looks_like_unresolved_matrix(rows):
             suppressed.append(table_index)
@@ -103,11 +103,41 @@ def infer_table_structure(workbook: Workbook, *, markdown_sha256: str) -> TableS
     )
 
 
+def _covers_records(rows: list[list[str]], groups: list[TableRecordGroup]) -> bool:
+    """A repeated text band is only a header if projecting it keeps the business data."""
+
+    # Groups have already been checked for overlap. Counting populated cells
+    # avoids allocating another grid even on a large worksheet.
+    covered = 0
+    for group in groups:
+        bounds = group.cell_range
+        if group.metadata["header_row"] == bounds.row_end:
+            return False
+        covered += sum(
+            bool(value)
+            for row in rows[bounds.row_start - 1 : bounds.row_end]
+            for value in row[bounds.column_start - 1 : bounds.column_end]
+        )
+    first_row = min(group.cell_range.row_start for group in groups)
+    required = 0
+    for index, row in enumerate(rows, start=1):
+        values = [value for value in row if value]
+        # A lone title above a grid is not part of any individual record.
+        if index < first_row and len(values) == 1 and _header_token(values[0]):
+            continue
+        required += len(values)
+    return covered == required
+
+
 def _looks_like_unresolved_matrix(rows: list[list[str]]) -> bool:
     width = max((len(row) for row in rows), default=0)
     if width < 8:
         return False
     for row in rows:
+        if all(_header_token(value) for value in row):
+            # One full-width header followed by sparse business values is a
+            # flat table even when those values form several repeated bands.
+            return False
         bands: list[list[str]] = []
         column = 0
         while column < len(row):
@@ -126,6 +156,17 @@ def _looks_like_unresolved_matrix(rows: list[list[str]]) -> bool:
 
 
 def _repeated_header_anchors(rows: list[list[str]]) -> list[tuple[int, int, int]]:
+    first = next((row for row in rows if any(row)), [])
+    if len(first) >= 2 and all(_header_token(value) for value in first):
+        # A contiguous top header establishes a single flat schema. Repeated
+        # status values beneath it must not become narrower record boundaries.
+        signature = tuple(value.casefold() for value in first)
+        matches = [
+            (index, 1, len(first))
+            for index, row in enumerate(rows, start=1)
+            if tuple(value.casefold() for value in row) == signature
+        ]
+        return matches if len(matches) > 1 else []
     occurrences: dict[tuple[str, ...], list[tuple[int, int, int]]] = {}
     for row_index, row in enumerate(rows, start=1):
         column = 0
@@ -174,9 +215,9 @@ def _record_start(rows: list[list[str]], header_row: int, start: int, end: int) 
     return record_start
 
 
-def _record_end(rows: list[list[str]], header_row: int, start: int, end: int) -> int:
+def _record_end(rows: list[list[str]], header_row: int, start: int, end: int, last_row: int) -> int:
     record_end = header_row
-    for row_number in range(header_row + 1, len(rows) + 1):
+    for row_number in range(header_row + 1, last_row + 1):
         if not _band_has_value(rows[row_number - 1], start, end):
             break
         record_end = row_number
@@ -208,12 +249,8 @@ def _record_ranges(
             previous_header = header_row
         for index, anchor in enumerate(ordered):
             header_row = anchor[0]
-            detected_end = _record_end(rows, header_row, column_start, column_end)
-            end = (
-                min(detected_end, starts[index + 1] - 1)
-                if index + 1 < len(starts)
-                else detected_end
-            )
+            last_row = starts[index + 1] - 1 if index + 1 < len(starts) else len(rows)
+            end = _record_end(rows, header_row, column_start, column_end, last_row)
             ranges[anchor] = (starts[index], end)
     return ranges
 

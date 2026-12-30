@@ -11,7 +11,8 @@ import hashlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
@@ -19,9 +20,12 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
 
+from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag._extraction_progress import ChunkCheckpointWriter, ExtractionCheckpointWriteError
 from aimlab.sag._reuse_artifacts import VectorBinding
 from aimlab.sag._safe_error import safe_error_summary
+from aimlab.sag._source_carrier import CarrierUpdate
+from aimlab.sag._stage_commit import standalone_commit_guard
 from aimlab.sag.core.adapters import MissingCapabilityError
 from aimlab.sag.core.ai.usage import UsageReporter, report_llm_usage
 from aimlab.sag.core.storage.repositories.compensation import (
@@ -36,6 +40,7 @@ from aimlab.sag.db import (
     ChatMessage,
     DataSource,
     EventEntity,
+    SAGSourceManifest,
     SourceChunk,
     SourceEvent,
 )
@@ -174,6 +179,7 @@ class _ReuseVectorResolver:
 
         self.state = state
         self.embedding = embedding
+        self.dimensions = getattr(embedding, "schema_dimensions", None)
         self.store = vector_store
         self.storage_mode = storage_mode
         self.data_source_id = data_source_id
@@ -219,7 +225,9 @@ class _ReuseVectorResolver:
                     raise StateError("current vector snapshot origin is corrupt")
                 if snapshot.get("values") is not None:
                     value = valid_vector(snapshot["values"], snapshot.get("dimensions"))
-                    if value is None:
+                    if value is None or (
+                        self.dimensions is not None and len(value) != self.dimensions
+                    ):
                         raise StateError("current vector snapshot is corrupt")
                     resolved[token] = list(value)
                     self.counts[snapshot["origin"]] += 1
@@ -267,7 +275,7 @@ class _ReuseVectorResolver:
                 reasons[token] = (
                     "vector_invalid" if binding.field in record.vectors else "vector_missing"
                 )
-                if value is not None:
+                if value is not None and (self.dimensions is None or len(value) == self.dimensions):
                     resolved[token] = list(value)
                     entries[token] = {
                         "key": key,
@@ -302,7 +310,7 @@ class _ReuseVectorResolver:
                 raise StateError("embedding result count changed")
             for item, value in zip(misses if values is not None else (), values or (), strict=True):
                 token, key, *_ = item
-                checked = valid_vector(value, None)
+                checked = valid_vector(value, self.dimensions)
                 if checked is None:
                     raise StateError("embedding generated invalid numeric vector")
                 resolved[token] = list(checked)
@@ -340,6 +348,13 @@ class _ReuseVectorResolver:
         }
 
 
+@dataclass(slots=True)
+class _IndexRollback:
+    relations: dict[str, Any] | None = None
+    groups: tuple[tuple[Any, list[str]], ...] = ()
+    snapshots: list[list[Any]] = dataclass_field(default_factory=list)
+
+
 class BuiltinIndexAdapter:
     """Current-schema Index implementation with split relational/vector commits."""
 
@@ -371,7 +386,29 @@ class BuiltinIndexAdapter:
         descriptor: SourceDescriptor,
         options: IndexOptions,
     ) -> ChunkSetRef:
-        return await self._index(chunks, descriptor, options, generation_id=None)
+        # A simultaneous reuse or extraction could otherwise publish the same
+        # chunk IDs which an interrupted first writer still has to compensate.
+        async with standalone_commit_guard(self.session_factory, descriptor.data_source_id or ""):
+            rollback = _IndexRollback()
+            try:
+                return await self._index(
+                    chunks, descriptor, options, generation_id=None, direct_rollback=rollback
+                )
+            except asyncio.CancelledError:
+                # Only the short commit and compensation must settle. Embedding
+                # remains cancellable, and managed operations keep their checkpoints.
+                try:
+                    await finish_on_cancel(
+                        self._compensate(
+                            relation_snapshot=rollback.relations,
+                            vector_groups=rollback.groups,
+                            vector_snapshots=rollback.snapshots,
+                        )
+                    )
+                except (StaleFenceError, OperationConflictError, ResourceBusyError):
+                    # Another writer has already taken ownership. Do not replace it.
+                    pass
+                raise
 
     async def index_generation(
         self,
@@ -408,6 +445,7 @@ class BuiltinIndexAdapter:
         generation_id: str | None,
         reuse_vectors: Any = None,
         operation_guard: Any = None,
+        direct_rollback: _IndexRollback | None = None,
     ) -> ChunkSetRef:
         data_source_id = descriptor.data_source_id
         if not data_source_id:
@@ -439,7 +477,16 @@ class BuiltinIndexAdapter:
                 if operation_guard is not None:
                     await operation_guard(session)
                 else:
-                    await store.guard_stage_write(session)
+                    try:
+                        await store.guard_stage_write(
+                            session, source_id=source_id if generation_id is None else None
+                        )
+                    except OperationConflictError as exc:
+                        raise IndexError(
+                            "该来源已由持久操作管理，请使用 process_source 写入",
+                            stage="index",
+                            code="managed_source_conflict",
+                        ) from exc
                 if await session.get(DataSource, data_source_id) is None:
                     raise StageInputError(
                         f"信息源不存在: {data_source_id}",
@@ -453,35 +500,81 @@ class BuiltinIndexAdapter:
                         stage="index",
                         code="source_data_source_conflict",
                     )
+                pipeline_meta = self._pipeline_meta(carrier)
+                prior_type = pipeline_meta.get("source_type")
+                other = ChatConversation if physical_type == "ARTICLE" else Article
+                other_id = await session.scalar(
+                    select(other.id).where(
+                        other.id == source_id, other.data_source_id == data_source_id
+                    )
+                )
+                if other_id is not None or (
+                    prior_type and _physical_source_type(prior_type) != physical_type
+                ):
+                    raise IndexError(
+                        "同一信息源中的来源 ID 已属于其他类型，请先删除原来源",
+                        stage="index",
+                        code="source_type_conflict",
+                    )
                 existing_rows = await self._load_chunks(
                     session,
                     source_id,
                     physical_type,
                     generation_id=generation_id,
                 )
-                pipeline_meta = self._pipeline_meta(carrier)
-                existing_version = (
-                    _stored_version(existing_rows, "chunk_version")
-                    if generation_id is not None and existing_rows
-                    else pipeline_meta.get("chunk_version")
-                )
-
-                exists_for_policy = (
-                    bool(existing_rows) if generation_id is not None else carrier is not None
-                )
-                if exists_for_policy and options.replace_policy == ReplacePolicy.CREATE_ONLY:
+                if generation_id is None and pipeline_meta.get("generation_id"):
                     raise IndexError(
-                        f"来源已存在: {source_id}",
+                        "该来源已由持久操作管理，请使用 process_source 写入",
                         stage="index",
-                        code="source_already_exists",
+                        code="managed_source_conflict",
                     )
-                if exists_for_policy and options.replace_policy == ReplacePolicy.REUSE_IF_SAME:
-                    if existing_version != chunks.chunk_version:
+
+                # Candidate rows belong to this delivery, even after a crash between
+                # the relation commit and checkpoint. Only a published input counts.
+                manifest = (
+                    await session.get(SAGSourceManifest, (data_source_id, source_id))
+                    if generation_id is not None
+                    else None
+                )
+                if manifest is not None and manifest.status == "deleting":
+                    raise OperationConflictError("source deletion is incomplete")
+                published = manifest is not None and manifest.status == "ready"
+                legacy = (
+                    manifest is None
+                    and carrier is not None
+                    and not pipeline_meta.get("generation_id")
+                )
+                matches = (
+                    manifest.source_version == chunks.source_version
+                    and manifest.chunk_version == chunks.chunk_version
+                    if published and manifest is not None
+                    else pipeline_meta.get("source_version") == chunks.source_version
+                    and pipeline_meta.get("chunk_version") == chunks.chunk_version
+                )
+                recovering = (
+                    generation_id is None
+                    and pipeline_meta.get("index_rollback_pending")
+                    and matches
+                )
+                if (published or legacy) and not recovering:
+                    if options.replace_policy == ReplacePolicy.CREATE_ONLY:
+                        raise IndexError(
+                            f"来源已存在: {source_id}",
+                            stage="index",
+                            code="source_already_exists",
+                        )
+                    if options.replace_policy == ReplacePolicy.REUSE_IF_SAME and not matches:
                         raise StalePipelineReferenceError(
-                            "来源已存在且 chunk_version 不同；需要显式 REPLACE_CURRENT",
+                            "来源已存在且版本不同，需要显式 REPLACE_CURRENT",
                             stage="index",
                             code="chunk_version_conflict",
                         )
+                if (
+                    generation_id is None
+                    and carrier is not None
+                    and options.replace_policy == ReplacePolicy.REUSE_IF_SAME
+                    and not recovering
+                ):
                     mapping = {
                         str((row.extra_data or {}).get("client_key", f"chunk-{row.rank}")): row.id
                         for row in existing_rows
@@ -518,7 +611,7 @@ class BuiltinIndexAdapter:
                             physical_type=physical_type,
                             generation_id=generation_id,
                         )
-                    elif carrier is not None:
+                    else:
                         relation_snapshot = await self._capture_relation_snapshot(
                             session,
                             carrier=carrier,
@@ -526,21 +619,24 @@ class BuiltinIndexAdapter:
                             source_id=source_id,
                             physical_type=physical_type,
                         )
-                        old_rows = await self._load_chunks(session, source_id, physical_type)
-                        old_chunk_ids = [row.id for row in old_rows]
-                        old_event_ids = await self._delete_current_relations(
-                            session, source_id=source_id, physical_type=physical_type
+                        if carrier is not None:
+                            old_chunk_ids = [row.id for row in existing_rows]
+                            old_event_ids = await self._delete_current_relations(
+                                session, source_id=source_id, physical_type=physical_type
+                            )
+                    # Foreign keys need a carrier for first creation. Existing carriers
+                    # belong to the visible generation until the publication commit.
+                    if generation_id is None or carrier is None:
+                        await self._upsert_carrier(
+                            session,
+                            carrier=carrier,
+                            source_id=source_id,
+                            data_source_id=data_source_id,
+                            physical_type=physical_type,
+                            descriptor=descriptor,
+                            chunks=chunks,
+                            generation_id=generation_id,
                         )
-                    carrier = await self._upsert_carrier(
-                        session,
-                        carrier=carrier,
-                        source_id=source_id,
-                        data_source_id=data_source_id,
-                        physical_type=physical_type,
-                        descriptor=descriptor,
-                        chunks=chunks,
-                        generation_id=generation_id,
-                    )
                     mapping, chunk_ids, persisted_references = await self._insert_chunks(
                         session,
                         source_id=source_id,
@@ -549,9 +645,17 @@ class BuiltinIndexAdapter:
                         chunks=chunks,
                         generation_id=generation_id,
                     )
+                    if generation_id is None:
+                        relation_snapshot["written_chunk_ids"] = list(chunk_ids)
                     if operation_guard is not None:
                         await operation_guard(session)
-                    await session.commit()
+
+                    async def commit_relations() -> None:
+                        await session.commit()
+                        if direct_rollback is not None:
+                            direct_rollback.relations = relation_snapshot
+
+                    await finish_on_cancel(commit_relations())
         except (
             IndexError,
             StageInputError,
@@ -598,16 +702,21 @@ class BuiltinIndexAdapter:
         )
         try:
             vector_snapshots = await capture_vector_snapshots(rollback_vector_groups)
+            if direct_rollback is not None:
+                direct_rollback.groups = rollback_vector_groups
+                direct_rollback.snapshots = vector_snapshots
         except Exception as exc:
             relation_errors = await self._restore_relation_snapshot(
                 relation_snapshot,
                 **({"operation_guard": operation_guard} if operation_guard is not None else {}),
             )
             if relation_errors:
+                pending = await self._mark_pending_create(relation_snapshot)
                 raise IndexError(
                     "Index 向量快照失败，且关系补偿回滚失败: " + "; ".join(relation_errors),
                     stage="index",
                     code="index_rollback_failed",
+                    retryable=pending,
                 ) from exc
             raise IndexError(
                 safe_error_summary(exc, label="Index 向量快照失败，关系变更已回滚"),
@@ -944,18 +1053,16 @@ class BuiltinIndexAdapter:
                         physical_type=physical_type,
                         generation_id=str(managed_generation),
                     )
-                    carrier_values = snapshot.get("carrier")
-                    current = await session.get(carrier_model, source_id)
-                    if carrier_values is None:
+                    if snapshot.get("carrier") is None:
+                        current = await session.get(carrier_model, source_id)
                         if current is not None:
                             await session.delete(current)
-                    elif current is None:
-                        session.add(carrier_model(**carrier_values))
-                    else:
-                        for key, value in carrier_values.items():
-                            setattr(current, key, value)
                     await session.commit()
                     return []
+                await store.guard_stage_write(session, source_id=source_id)
+                current_rows = await self._load_chunks(session, source_id, physical_type)
+                if {row.id for row in current_rows} != set(snapshot["written_chunk_ids"]):
+                    raise OperationConflictError("source changed during index compensation")
                 await session.execute(
                     delete(SourceChunk).where(
                         SourceChunk.source_id == source_id,
@@ -995,6 +1102,63 @@ class BuiltinIndexAdapter:
             errors.append(f"relation_restore_exception({type(exc).__name__})")
         return errors
 
+    async def _mark_pending_create(self, snapshot: dict[str, Any] | None) -> bool:
+        """Retain keys needed to retry an incomplete first-write compensation."""
+        if (
+            not snapshot
+            or snapshot.get("managed_generation")
+            or snapshot.get("carrier") is not None
+        ):
+            return False
+        from aimlab.sag._operation_store import OperationStore
+
+        store = OperationStore(self.session_factory, snapshot["data_source_id"])
+        source_id = snapshot["source_id"]
+        physical_type = snapshot["physical_type"]
+        try:
+            async with store.write_coordination(), self.session_factory() as session:
+                await store.guard_stage_write(session, source_id=source_id)
+                carrier = await self._get_carrier(session, physical_type, source_id)
+                rows = await self._load_chunks(session, source_id, physical_type)
+                if (
+                    carrier is None
+                    or carrier.data_source_id != snapshot["data_source_id"]
+                    or {row.id for row in rows} != set(snapshot["written_chunk_ids"])
+                ):
+                    return False
+                carrier.extra_data = {
+                    **(carrier.extra_data or {}),
+                    "sag_pipeline": {
+                        **self._pipeline_meta(carrier),
+                        "index_rollback_pending": True,
+                    },
+                }
+                await session.commit()
+                return True
+        except Exception:
+            # A failed marker must never be advertised as a recoverable write.
+            return False
+
+    async def _compensate(
+        self,
+        *,
+        relation_snapshot: dict[str, Any] | None,
+        vector_groups: tuple[tuple[Any, list[str]], ...],
+        vector_snapshots: list[list[Any]],
+        operation_guard: Any = None,
+    ) -> tuple[list[str], bool]:
+        vector_errors = await restore_vector_snapshots(vector_groups, vector_snapshots)
+        pending = bool(vector_errors) and await self._mark_pending_create(relation_snapshot)
+        relation_errors = []
+        if not pending:
+            relation_errors = await self._restore_relation_snapshot(
+                relation_snapshot,
+                **({"operation_guard": operation_guard} if operation_guard is not None else {}),
+            )
+            if relation_errors:
+                pending = await self._mark_pending_create(relation_snapshot)
+        return [*vector_errors, *relation_errors], pending
+
     async def _raise_after_compensation(
         self,
         *,
@@ -1004,19 +1168,19 @@ class BuiltinIndexAdapter:
         vector_snapshots: list[list[Any]],
         operation_guard: Any = None,
     ) -> None:
-        vector_errors = await restore_vector_snapshots(vector_groups, vector_snapshots)
-        relation_errors = await self._restore_relation_snapshot(
-            relation_snapshot,
-            **({"operation_guard": operation_guard} if operation_guard is not None else {}),
+        rollback_errors, pending = await self._compensate(
+            relation_snapshot=relation_snapshot,
+            vector_groups=vector_groups,
+            vector_snapshots=vector_snapshots,
+            operation_guard=operation_guard,
         )
-        rollback_errors = [*vector_errors, *relation_errors]
         failed_ids = ", ".join(sorted({failure.item_id for failure in failures}))
         if rollback_errors:
             raise IndexError(
                 "Index 失败且补偿回滚不完整: " + "; ".join(rollback_errors),
                 stage="index",
                 code="index_rollback_failed",
-                retryable=False,
+                retryable=pending,
             )
         raise IndexError(
             f"Index 向量操作失败，关系与向量变更已全部回滚: {failed_ids}",
@@ -1069,6 +1233,10 @@ class BuiltinIndexAdapter:
         event_ids = list(
             (await session.execute(select(SourceEvent.id).where(*event_filter))).scalars().all()
         )
+        if event_ids:
+            from aimlab.sag._operation_store import guard_event_cascade
+
+            await guard_event_cascade(session, *event_filter, detach=True)
         await session.execute(delete(SourceEvent).where(*event_filter))
         await session.execute(
             delete(SourceChunk).where(
@@ -1134,47 +1302,19 @@ class BuiltinIndexAdapter:
         chunks: ChunkSet,
         generation_id: str | None,
     ) -> Any:
-        previous_extra = _json_dict(carrier.extra_data) if carrier is not None else {}
-        previous_source_version = (previous_extra.get("sag_pipeline") or {}).get("source_version")
-        pipeline = {
-            "source_version": chunks.source_version,
-            "chunk_version": chunks.chunk_version,
-            "contract_version": chunks.contract_version,
-            "source_type": _source_type_value(descriptor.source_type),
-            "generation_id": generation_id,
-        }
-        extra = _json_dict(descriptor.metadata)
-        if previous_source_version == chunks.source_version and previous_extra.get("sag_summary"):
-            extra["sag_summary"] = previous_extra["sag_summary"]
-        else:
-            extra.pop("sag_summary", None)
-        extra["sag_pipeline"] = pipeline
-        if physical_type == "ARTICLE":
-            if carrier is None:
-                carrier = Article(id=source_id, data_source_id=data_source_id, title="Untitled")
-                session.add(carrier)
-            carrier.title = descriptor.title or "Untitled"
-            carrier.document_id = descriptor.external_id
-            carrier.content = "\n\n".join(item.content for item in chunks.chunks)
-            if previous_source_version != chunks.source_version:
-                carrier.summary = None
-            carrier.status = "PENDING"
-            carrier.parse_status = ArticleParseStatus.PARSED.value
-            carrier.error = None
-            carrier.extra_data = extra
-        else:
-            if carrier is None:
-                carrier = ChatConversation(id=source_id, data_source_id=data_source_id)
-                session.add(carrier)
-            carrier.title = descriptor.title
-            carrier.creator_id = descriptor.creator_id
-            carrier.source_id = descriptor.external_id
-            carrier.messages_count = len(chunks.units)
-            carrier.last_message_time = _naive_utc(
-                next((unit.timestamp for unit in reversed(chunks.units) if unit.timestamp), None)
-            )
-            carrier.parse_status = "PARSED"
-            carrier.extra_data = extra
+        if carrier is None:
+            model = Article if physical_type == "ARTICLE" else ChatConversation
+            carrier = model(id=source_id, data_source_id=data_source_id)
+            session.add(carrier)
+        CarrierUpdate.from_chunks(descriptor, chunks).apply(
+            carrier,
+            descriptor,
+            source_version=chunks.source_version,
+            chunk_version=chunks.chunk_version,
+            contract_version=chunks.contract_version,
+            generation_id=generation_id,
+            content="\n\n".join(item.content for item in chunks.chunks),
+        )
         await session.flush()
         return carrier
 
@@ -1436,6 +1576,10 @@ class BuiltinExtractAdapter:
     ) -> Any:
         from aimlab.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
 
+        if resolved.get("partial_refresh") and options.enable_parent_summary:
+            raise StageInputError(
+                "生成父事项摘要需整源抽取", stage="extract", code="partial_summary_not_supported"
+            )
         storage_mode = self.storage_mode
         if (
             storage_mode == "lite"
@@ -1465,6 +1609,7 @@ class BuiltinExtractAdapter:
             source_id=resolved["source_id"],
             source_version=resolved["source_version"],
             chunk_ids=tuple(resolved["chunk_ids"]),
+            partial_refresh=resolved.get("partial_refresh", False),
             generation_id=resolved["generation_id"],
             # The batch semaphore must never admit more callers than the Engine's
             # LLM limiter. Otherwise valid in-batch work waits behind its siblings
@@ -1609,12 +1754,14 @@ class BuiltinExtractAdapter:
         *,
         runtime_fingerprint: str,
         progress: dict[str, Any] | None,
+        pending_carrier: CarrierUpdate | None = None,
         reuse_context: dict[str, Any] | None = None,
         reference_time: datetime | None = None,
     ) -> None:
         try:
             resolved = await self._resolve(target, managed=True)
             config = self._build_config(resolved, options)
+            config.pending_carrier = pending_carrier
             if reference_time is not None:
                 config = config.model_copy(
                     update={
@@ -1657,6 +1804,7 @@ class BuiltinExtractAdapter:
         on_progress: Callable[[int, int], Awaitable[None] | None] | None = None,
         checkpoint: ChunkCheckpointWriter | None = None,
         runtime_fingerprint: str = "",
+        pending_carrier: CarrierUpdate | None = None,
         reuse_context: dict[str, Any] | None = None,
         cancellation: CancellationToken | None = None,
         reference_time: datetime | None = None,
@@ -1671,6 +1819,7 @@ class BuiltinExtractAdapter:
             )
         resolved = await self._resolve(target, managed=True)
         config = self._build_config(resolved, options)
+        config.pending_carrier = pending_carrier
         if reference_time is not None:
             config = config.model_copy(
                 update={
@@ -1847,10 +1996,16 @@ class BuiltinExtractAdapter:
         return resolved, options, config, events
 
     async def commit_prepared_generation(
-        self, prepared: dict[str, Any], *, reuse_vectors: Any = None, operation_guard: Any = None
+        self,
+        prepared: dict[str, Any],
+        *,
+        reuse_vectors: Any = None,
+        operation_guard: Any = None,
+        input_isolated: bool = False,
     ) -> EventSetRef:
         """Commit a durable prepared batch; retries never invoke the LLM again."""
         resolved, options, config, events = self._read_prepared_generation(prepared)
+        config.input_isolated = input_isolated
         try:
             result = await self.extractor.commit_prepared(
                 events,
@@ -1895,7 +2050,13 @@ class BuiltinExtractAdapter:
 
     @staticmethod
     def _deserialize_prepared_event(payload: dict[str, Any]) -> SourceEvent:
+        from aimlab.sag.modules.extract.artifacts import persistent_event
+
         values = dict(payload)
+        # Older checkpoints stripped reason only from the top-level event.
+        extra = values.get("extra_data")
+        if isinstance(extra, dict) and isinstance(extra.get("raw_data"), dict):
+            values["extra_data"] = {**extra, "raw_data": persistent_event(extra["raw_data"])}
         for column in SourceEvent.__table__.columns:
             value = values.get(column.name)
             if not isinstance(value, str):
@@ -1970,10 +2131,12 @@ class BuiltinExtractAdapter:
                     failures=failures,
                     stats=extraction_stats,
                 )
+        except (StalePipelineReferenceError, StageInputError):
+            raise
         except Exception as exc:
             status_error = (
                 None
-                if resolved["generation_id"] is not None
+                if resolved["generation_id"] is not None or resolved.get("partial_refresh")
                 else await self._update_source_status(
                     resolved,
                     succeeded=False,
@@ -2039,7 +2202,7 @@ class BuiltinExtractAdapter:
 
         status_error = (
             None
-            if resolved["generation_id"] is not None
+            if resolved["generation_id"] is not None or resolved.get("partial_refresh")
             else await self._update_source_status(resolved, succeeded=True)
         )
         if status_error:
@@ -2047,7 +2210,9 @@ class BuiltinExtractAdapter:
             extraction_stats["source_status_error"] = status_error
             logger.error("Extract 成功状态写入失败: %s", status_error)
         else:
-            extraction_stats["source_status"] = "completed"
+            extraction_stats["source_status"] = (
+                "unchanged" if resolved.get("partial_refresh") else "completed"
+            )
 
         event_ids = [event.id for event in events]
         parent_event_ids = [
@@ -2115,10 +2280,14 @@ class BuiltinExtractAdapter:
         succeeded: bool,
     ) -> str | None:
         """Persist the terminal extraction status without masking extraction errors."""
+        from aimlab.sag._operation_store import OperationStore
+
         try:
-            async with self.session_factory() as session:
-                now = await database_utcnow(session)
+            store = OperationStore(self.session_factory, resolved["data_source_id"])
+            async with store.write_coordination(), self.session_factory() as session:
                 source_id = str(resolved["source_id"])
+                await store.guard_stage_write(session, source_id=source_id)
+                now = await database_utcnow(session)
                 if resolved["physical_type"] == "ARTICLE":
                     source = await session.get(Article, source_id)
                     if source is None:
@@ -2146,6 +2315,8 @@ class BuiltinExtractAdapter:
     async def _resolve(
         self, target: ChunkSetRef | PersistedChunkSelector, *, managed: bool = False
     ) -> dict[str, Any]:
+        from aimlab.sag.modules.extract.scope import validate_chunk_scope
+
         async with self.session_factory() as session:
             if not managed:
                 from aimlab.sag._operation_store import OperationStore
@@ -2186,17 +2357,53 @@ class BuiltinExtractAdapter:
                     code="multiple_generations_not_supported",
                 )
             generation_id = next(iter(generations))
+            if not managed and (
+                generation_id is not None
+                or await OperationStore(
+                    self.session_factory, target.data_source_id
+                ).is_managed_source(session, source_id)
+            ):
+                raise ExtractionError(
+                    "该来源已由持久操作管理，请使用 process_source 写入",
+                    stage="extract",
+                    code="managed_source_conflict",
+                )
+            chunk_ids = [row.id for row in rows]
+            if set(target.chunk_ids) - set(chunk_ids) or (
+                isinstance(target, PersistedChunkSelector) and set(target.source_ids) - {source_id}
+            ):
+                raise StalePipelineReferenceError(
+                    "抽取目标包含未匹配的来源或分块", stage="extract", code="stale_chunk_reference"
+                )
+            partial_refresh = await validate_chunk_scope(
+                session,
+                data_source_id=target.data_source_id,
+                source_type=physical_type,
+                source_id=source_id,
+                generation_id=generation_id,
+                chunk_ids=chunk_ids,
+                allow_partial=isinstance(target, PersistedChunkSelector) and bool(target.chunk_ids),
+            )
             if isinstance(target, ChunkSetRef):
-                missing = set(target.chunk_ids) - {row.id for row in rows}
-                if missing:
+                if (
+                    target.source_id != source_id
+                    or _physical_source_type(target.source_type) != physical_type
+                ):
                     raise StalePipelineReferenceError(
-                        f"ChunkSetRef 含已不存在的 chunk: {sorted(missing)}",
+                        "ChunkSetRef 与持久化来源不一致",
                         stage="extract",
                         code="stale_chunk_reference",
                     )
                 chunk_version = target.chunk_version
                 source_version = target.source_version
                 for row in rows:
+                    stored_source = (row.extra_data or {}).get("source_version")
+                    if stored_source and stored_source != source_version:
+                        raise StalePipelineReferenceError(
+                            "ChunkSetRef.source_version 与持久化数据不一致",
+                            stage="extract",
+                            code="stale_source_version",
+                        )
                     stored = (row.extra_data or {}).get("chunk_version")
                     if stored and stored != target.chunk_version:
                         raise StalePipelineReferenceError(
@@ -2233,7 +2440,8 @@ class BuiltinExtractAdapter:
                 "physical_type": physical_type,
                 "source_version": source_version,
                 "chunk_version": chunk_version,
-                "chunk_ids": [row.id for row in rows],
+                "chunk_ids": chunk_ids,
+                "partial_refresh": partial_refresh,
                 "generation_id": generation_id,
             }
 

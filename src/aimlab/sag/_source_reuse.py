@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 from dataclasses import asdict
 from typing import Any
@@ -12,6 +11,7 @@ from urllib.parse import urlsplit
 
 from aimlab.sag._reuse_artifacts import ChunkExtractionArtifact
 from aimlab.sag.core.adapters.models import ModelReuseIdentity, PreparedEmbeddingInput
+from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
 from aimlab.sag.exceptions import ValidationError
 
 _MARKDOWN_IMAGE = re.compile(r"(!\[[^\]]*\]\()([^\s)]+)(\))")
@@ -32,16 +32,7 @@ def fingerprint(value: Any) -> str:
 
 
 def valid_vector(value: Any, dimensions: int | None) -> tuple[float, ...] | None:
-    if (
-        not isinstance(value, (list, tuple))
-        or not value
-        or (dimensions is not None and len(value) != dimensions)
-    ):
-        return None
-    if any(
-        isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
-        for item in value
-    ):
+    if not valid_cosine_vector(value, dimensions):
         return None
     return tuple(float(item) for item in value)
 

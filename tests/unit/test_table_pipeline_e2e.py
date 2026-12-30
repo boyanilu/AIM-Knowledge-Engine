@@ -42,7 +42,7 @@ async def test_markdown_table_uses_one_table_pipeline_end_to_end() -> None:
         "TABLE",
     ]
     assert table_chunk.references[0].key.endswith(":header")
-    assert chunks.metadata["table_chunker_implementation"] == "markdown-table-1"
+    assert chunks.metadata["table_chunker_implementation"] == "markdown-table-2"
 
 
 async def test_overlap_never_crosses_a_table_boundary() -> None:

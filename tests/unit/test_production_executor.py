@@ -23,6 +23,7 @@ from aimlab.sag.pipeline import (
     SearchOutputOptions,
     SearchRequest,
     SearchScope,
+    SelectionOptions,
 )
 
 EVENTS = {
@@ -781,6 +782,101 @@ def test_invalid_rewrite_entity_name_is_not_silently_swallowed() -> None:
         asyncio.run(executor.execute(_request(options), _plan(options)))
 
 
+@pytest.mark.parametrize(
+    "scenario", ["timely", "fallback_to_score", "late_result", "error", "cancel"]
+)
+async def test_llm_rank_observes_deadline_and_cleans_up(scenario, monkeypatch):
+    started, stopped = asyncio.Event(), asyncio.Event()
+    model = FakeLLM()
+    timeout = 5 if scenario in {"timely", "cancel"} else 0.1
+
+    async def rank(messages, **kwargs):
+        assert 0 < kwargs["timeout"] <= timeout
+        started.set()
+        try:
+            if scenario != "timely":
+                await asyncio.Event().wait()
+            return {"useful_relations": [1, 0]}
+        except asyncio.CancelledError:
+            if scenario == "late_result":
+                return {"useful_relations": [1, 0]}
+            raise
+        finally:
+            await asyncio.sleep(0)
+            stopped.set()
+
+    monkeypatch.setattr(model, "chat_with_schema", rank)
+    options = SearchOptions(
+        strategy="pruned_expand_llm",
+        top_k=2,
+        query=QueryProcessingOptions(entity_extraction="disabled"),
+        recall=RecallOptions(entity=EntityRecallOptions(enabled=False)),
+        graph=GraphSearchOptions(enabled=False),
+        ranking=RankingOptions(
+            timeout_seconds=timeout,
+            on_timeout="error" if scenario == "error" else "fallback_to_score",
+        ),
+    )
+    executor, *_ = _executor(llm=model)
+    async with asyncio.timeout(10):
+        task = asyncio.create_task(executor.execute(_request(options), _plan(options)))
+        if scenario == "cancel":
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif scenario == "error":
+            with pytest.raises(TimeoutError):
+                await task
+        else:
+            result = await task
+            ids = [hit.id for hit in result.events]
+            reason = result.stats["ranking"]["fallback_reason"]
+            if scenario == "timely":
+                assert ids == ["event-shared", "event-direct"]
+                assert reason is None
+            else:
+                assert ids == ["event-direct", "event-shared"]
+                assert reason == "ranking_timeout"
+    assert started.is_set() and stopped.is_set()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_selection_instructions_only_reach_the_bounded_rank_call(enabled, monkeypatch):
+    prompt = "ONLY_ITEM_1 {literal}"
+    calls = []
+    model = FakeLLM()
+
+    async def select(messages, response_schema, **kwargs):
+        calls.append((messages, response_schema, kwargs))
+        if "named_entities" in response_schema["properties"]:
+            return {"named_entities": []}
+        return {"useful_relations": [0]}
+
+    monkeypatch.setattr(model, "chat_with_schema", select)
+    options = SearchOptions(
+        strategy="pruned_expand_llm",
+        top_k=2,
+        recall=RecallOptions(entity=EntityRecallOptions(enabled=False)),
+        graph=GraphSearchOptions(enabled=False),
+        selection=SelectionOptions(
+            enabled=enabled, max_candidates=1, custom_prompt=prompt if enabled else None
+        ),
+    )
+    executor, *_ = _executor(llm=model)
+    result = await executor.execute(_request(options), _plan(options))
+    assert [hit.id for hit in result.events] == ["event-direct"]
+    (ner, _, _), (ranking, schema, kwargs) = calls
+    assert prompt not in str(ner)
+    assert (prompt in ranking[-1].content) is enabled
+    assert "Direct event" in ranking[-1].content
+    assert ("Recalled by both routes" in ranking[-1].content) is not enabled
+    assert schema["required"] == ["useful_relations"]
+    assert schema["properties"]["useful_relations"]["maxItems"] == (1 if enabled else 2)
+    assert kwargs["structured_output_mode"] == options.structured_output_mode
+    assert 0 < kwargs["timeout"] <= 60
+
+
 def test_valid_llm_rank_and_relation_selection_return_model_order() -> None:
     base = {
         "strategy": "pruned_expand_llm",
@@ -826,6 +922,9 @@ def test_valid_llm_rank_and_relation_selection_return_model_order() -> None:
     # 打分契约带 LLM 分数；名次挑选契约不产分，score 为 None。
     assert [hit.score for hit in ranked.events] == [0.95, 0.8]
     assert [hit.score for hit in selected.events] == [None, None]
+    assert all("score_source" not in hit.metadata for hit in ranked.events)
+    assert all(hit.metadata["score_source"] == "llm" for hit in selected.events)
+    assert [hit.metadata["vector_score"] for hit in selected.events] == [0.8, 0.9]
     assert ranked.stats["ranking"]["fallback_reason"] is None
     assert selected.stats["ranking"]["fallback_reason"] is None
     assert selected.stats["prompts"] == {
@@ -893,6 +992,8 @@ def test_chunk_hydration_deduplicates_chunks_and_keeps_best_event_score() -> Non
     assert result.events == ()
     assert len(result.chunks) == 1
     assert result.chunks[0].id == "chunk-shared"
+    assert result.chunks[0].metadata["score_source"] == "rrf"
+    assert result.chunks[0].metadata["vector_score"] == 0.9
     assert set(result.chunks[0].metadata["event_ids"]) == {
         "event-direct",
         "event-shared",
@@ -927,6 +1028,8 @@ def test_chunk_hydration_keeps_llm_rank_order_when_the_model_returns_no_scores()
 
     assert [hit.id for hit in result.chunks] == ["chunk-a", "chunk-z"]
     assert [hit.score for hit in result.chunks] == [None, None]
+    assert all(hit.metadata["score_source"] == "llm" for hit in result.chunks)
+    assert [hit.metadata["vector_score"] for hit in result.chunks] == [0.8, 0.9]
 
 
 def test_event_results_optionally_include_their_source_chunk() -> None:
@@ -1016,6 +1119,8 @@ def test_chunk_deficit_tops_up_with_query_chunk_recall_in_normal_mode() -> None:
 
     assert [hit.id for hit in result.chunks] == ["chunk-shared", "chunk-vector"]
     assert result.chunks[1].metadata["recall_channel"] == "query_chunk_fallback"
+    assert "score_source" not in result.chunks[1].metadata
+    assert "vector_score" not in result.chunks[1].metadata
 
 
 def test_chunk_deficit_appends_remaining_events_in_lite_mode() -> None:
@@ -1028,6 +1133,8 @@ def test_chunk_deficit_appends_remaining_events_in_lite_mode() -> None:
     result = asyncio.run(executor.execute(_request(options), _plan(options)))
 
     assert [hit.id for hit in result.chunks] == ["chunk-shared", "chunk-expanded"]
+    assert [hit.metadata["vector_score"] for hit in result.chunks] == [0.9, 0.7]
+    assert all(hit.metadata["score_source"] == "rrf" for hit in result.chunks)
 
 
 POOL_SIZE = 500
@@ -1235,6 +1342,7 @@ def test_rank_events_backfills_missing_vector_scores_from_pool() -> None:
     # event-shared 无 vector 分量，缺分回退到池分（0.8）；event-direct 保持原分
     assert scores["event-direct"] == 0.9
     assert scores["event-shared"] == 0.8
+    assert state.event_score_components["event-shared"]["vector"] == 0.8
 
 
 def test_production_llm_rank_bounds_candidate_content() -> None:

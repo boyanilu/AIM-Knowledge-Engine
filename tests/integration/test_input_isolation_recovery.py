@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import os
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -20,8 +19,9 @@ from sqlalchemy import select
 
 from aimlab.sag import DataEngine, EngineConfig
 from aimlab.sag.config import EmbeddingConfig, LLMConfig, RelationalConfig
-from aimlab.sag.db import SourceEvent
+from aimlab.sag.db import SourceChunk, SourceEvent
 from aimlab.sag.exceptions import StaleFenceError
+from aimlab.sag.modules.extract.config import ExtractConfig, ExtractionWritePlan
 from aimlab.sag.modules.extract.saver import EventSaver
 from aimlab.sag.operations import (
     DeleteDataSourceRequest,
@@ -1135,12 +1135,29 @@ async def test_relation_transaction_orders_before_concurrent_delete(isolated_eng
         embedding=object(),
     )
     event = _event(request, execution.state.generation_id)
-    config = SimpleNamespace(
+    event.chunk_id = str(uuid4())
+    config = ExtractConfig(
+        storage_mode=engine._config.storage_mode,
+        write_plan=ExtractionWritePlan.from_storage_mode(engine._config.storage_mode),
         data_source_id=request.context.fence_scope,
         source_type="ARTICLE",
         source_id=request.source.descriptor.source_id,
+        source_version="v1",
         generation_id=execution.state.generation_id,
+        chunk_ids=(event.chunk_id,),
     )
+    async with engine._session_factory() as session:
+        session.add(
+            SourceChunk(
+                id=event.chunk_id,
+                data_source_id=config.data_source_id,
+                source_type=config.source_type,
+                source_id=config.source_id,
+                generation_id=config.generation_id,
+                content=request.source.text,
+            )
+        )
+        await session.commit()
     writing = asyncio.create_task(saver._save_to_database([event], config, operation_guard=guard))
     await asyncio.wait_for(entered.wait(), timeout=5)
     context = request.context.model_copy(
@@ -1335,10 +1352,12 @@ async def test_default_range_delete_orders_before_expired_lease_admission(
     )
     store = engine._operations()
     await store.begin_delete_data_source(deletion)
-    assert await store.claim(deletion) is not None
-    await store.prepare_delete(deletion)
-    assert (await store.next_delete_batch(deletion)).empty
-    await store.mark_delete_vectors_complete(deletion)
+    claim = await store.claim(deletion)
+    assert claim is not None
+    kwargs = {"execution_attempt": claim.state.attempts}
+    await store.prepare_delete(deletion, **kwargs)
+    assert (await store.next_delete_batch(deletion, **kwargs)).empty
+    await store.mark_delete_vectors_complete(deletion, **kwargs)
 
     elapsed = timedelta()
     original_clock = operation_store_module.database_utcnow
@@ -1366,7 +1385,7 @@ async def test_default_range_delete_orders_before_expired_lease_admission(
     monkeypatch.setattr(operation_store_module, "database_utcnow", advanced_clock)
     monkeypatch.setattr(store, "_guard_delete_execution", guard_then_wait)
     monkeypatch.setattr(store, "_accept_fence", observe_admission)
-    deleting = asyncio.create_task(store.delete_relations(deletion))
+    deleting = asyncio.create_task(store.delete_relations(deletion, **kwargs))
     admitting = None
     try:
         await asyncio.wait_for(guarded.wait(), timeout=5)
@@ -1388,7 +1407,7 @@ async def test_default_range_delete_orders_before_expired_lease_admission(
         assert deleted.checkpoint == "relations_deleted"
         # 删除提交时已续租，新请求随后检查到有效租约，应正常拒绝而非死锁。
         assert isinstance(rejected, ResourceBusyError), rejected
-        assert (await store.complete_delete(deletion)).status == "succeeded"
+        assert (await store.complete_delete(deletion, **kwargs)).status == "succeeded"
     finally:
         release.set()
         tasks = [deleting, *([admitting] if admitting is not None else [])]

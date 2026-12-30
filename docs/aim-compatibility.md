@@ -1,7 +1,8 @@
 # AIM Knowledge Base compatibility
 
-AIM pins the engine source archive by commit and SHA-256. Desktop uses the API
-lock. Both DSH embedded environments have their own locks. Keep all three pins
+Current AIM releases pin the PyPI distribution by version and SHA-256. Older
+versions may use a source archive pinned by commit. Desktop uses the API lock.
+Both DSH embedded environments have their own locks. Keep all three pins
 aligned. DSH local mode calls the AIM API. Product and plugin versions are independent.
 
 | AIM revision | Distribution | Engine revision |

@@ -7,6 +7,7 @@ import math
 import time
 from typing import Any
 
+from aimlab.sag._async_tasks import gather_or_cancel
 from aimlab.sag.exceptions import SagError
 from aimlab.sag.modules.search._util import _naive_utc, _physical_source_types, _record_id
 from aimlab.sag.modules.search.assembly import SearchResultBuilder
@@ -108,7 +109,7 @@ class ProductionSearchExecutor(BaseGraphSearchExecutor):
 
         Args:
             entity_ids: 本跳通过 ``_expand_entities_for_hop`` 扩展出的新实体 id 列表。
-            total_event_limit: 本跳事项关系行总数上限，均摊到每个实体得到 per_entity_limit。
+            total_event_limit: 每跳事项总配额，先均摊到每个实体，合并打分去重后再统一截断。
 
         Returns:
             每条关系行包含 ``event_id``、``entity_id``、``score``、``description``、
@@ -242,7 +243,7 @@ class ProductionSearchExecutor(BaseGraphSearchExecutor):
             recall_started = time.perf_counter()
             direct_task = self._recall_direct_events(request, plan, state)
             entity_task = self._recall_entities(request, plan, state, entity_lexical_fallback=True)
-            direct_rows, recalled_entities = await asyncio.gather(direct_task, entity_task)
+            direct_rows, recalled_entities = await gather_or_cancel(direct_task, entity_task)
             # 将直连召回结果过滤、打分并登记到检索图。
             self._record_direct_route(direct_rows, request, plan, state)
             # 实体→事项路由：走向量候选池（use_relational=False），
@@ -335,6 +336,7 @@ class ProductionSearchExecutor(BaseGraphSearchExecutor):
                     final_event_ids,
                     ranked_scores,
                     components=state.event_score_components,
+                    llm_rank_only=state.llm_rank_only,
                 )
                 chunks = ()
             state.timings["hydrate"] = _elapsed(hydrate_started)

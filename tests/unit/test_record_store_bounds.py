@@ -9,6 +9,7 @@ from sqlalchemy.schema import CreateTable
 from aimlab.sag._record_store import KnowledgeRecordStore
 from aimlab.sag.db import (
     Article,
+    ChatConversation,
     Entity,
     EventEntity,
     SAGDataSourceManifest,
@@ -17,6 +18,7 @@ from aimlab.sag.db import (
     SourceEvent,
 )
 from aimlab.sag.exceptions import InvalidInputError
+from aimlab.sag.readers import GraphQueries
 
 
 def _store() -> KnowledgeRecordStore:
@@ -60,6 +62,7 @@ async def records():
         async with db.begin() as connection:
             for model in (
                 Article,
+                ChatConversation,
                 SourceChunk,
                 SourceEvent,
                 EventEntity,
@@ -113,6 +116,74 @@ async def records():
         await db.dispose()
 
 
+async def test_source_state_prefers_published_recording_type_over_carrier(records):
+    store, sessions = records
+    async with sessions.begin() as session:
+        session.add(
+            ChatConversation(
+                id="media",
+                data_source_id="namespace",
+                extra_data={"sag_pipeline": {"source_type": "chat"}},
+            )
+        )
+        session.add(
+            SAGSourceManifest(
+                data_source_id="namespace",
+                source_id="media",
+                source_type="recording",
+                status="ready",
+                active_generation_id="g1",
+                operation_id="read",
+                fence_scope="test",
+                fence_token=1,
+            )
+        )
+    assert (await store.source_state("media")).source_type == "recording"
+    assert (await store.source_state("legacy")).source_type == "article"
+
+
+async def test_outline_filters_before_counting_and_paging(records):
+    store, sessions = records
+    async with sessions.begin() as session:
+        for rank, (title, summary, content) in enumerate(
+            [
+                ("", "not displayed", "body"),
+                ("Blank body", "\t", "\n "),
+                (" Middle ", " \n ", " useful body "),
+                (" \t ", "trailing", "body"),
+            ],
+            start=1,
+        ):
+            session.add(
+                SourceEvent(
+                    id=f"row-{rank}",
+                    source_id="legacy",
+                    source_type="ARTICLE",
+                    data_source_id="namespace",
+                    rank=rank,
+                    title=title,
+                    summary=summary,
+                    content=content,
+                    chunk_id="c-early",
+                )
+            )
+    first = await store.read_outline("legacy", offset=0, limit=1)
+    assert first.total == 2 and first.has_more
+    assert first.entries[0].title == "early"
+    last = await store.read_outline("legacy", offset=len(first.entries), limit=1)
+    assert last.total == 2 and not last.has_more
+    assert [(row.title, row.summary) for row in last.entries] == [("Middle", "useful body")]
+    end = await store.read_outline("legacy", offset=2, limit=1)
+    assert end.entries == () and not end.has_more
+
+    # Empty top-level rows must not suppress usable entries in lower levels.
+    async with sessions.begin() as session:
+        (await session.get(SourceEvent, "early")).title = ""
+        (await session.get(SourceEvent, "row-3")).level = 1
+    fallback = await store.read_outline("legacy", offset=0, limit=1)
+    assert fallback.total == 1 and fallback.entries == last.entries
+
+
 async def test_interrupted_partition_delete_hides_unversioned_records(records):
     store, sessions = records
     assert await store.source_state("legacy") is not None
@@ -139,3 +210,34 @@ async def test_graph_accepts_maximum_sources_and_preserves_generation_pairs(reco
     graph = await store.read_graph(sources, event_limit=5, entity_limit=5)
     assert graph.total_events == 3
     assert [event.id for event in graph.events] == ["first", "second", "early"]
+
+
+async def test_graph_and_evidence_preserve_zero_association_weight(records):
+    store, sessions = records
+    sources = {"a": "first", "b": "second", "legacy": "early"}
+    expected = {"first": 0.0, "second": 0.25, "early": 1.0}
+    async with sessions.begin() as session:
+        session.add(
+            Entity(
+                id="entity",
+                data_source_id="namespace",
+                name="Topic",
+                normalized_name="topic",
+                type="topic",
+                entity_type_id="type",
+            )
+        )
+        for event in sources.values():
+            relation = EventEntity(id=f"r-{event}", event_id=event, entity_id="entity")
+            if event != "early":
+                relation.weight = expected[event]
+            session.add(relation)
+    async with sessions() as session:
+        queries = GraphQueries(session, {"namespace": tuple(sources)})
+        rows = await queries.associations(tuple(sources.values()), limit=5)
+        assert {r.event_id: float(r.weight) for r in rows} == expected
+    graph = await store.read_graph(tuple(sources), event_limit=5, entity_limit=5)
+    assert {r.event_id: r.weight for r in graph.associations} == expected
+    for source, event in sources.items():
+        (evidence,) = await store.read_evidence(source, (f"c-{event}",))
+        assert evidence.events[0].entities[0].weight == expected[event]

@@ -35,6 +35,7 @@ from aimlab.sag.db import (
 from aimlab.sag.exceptions import (
     ConfigError,
     ExtractError,
+    ExtractRollbackError,
     LLMAuthError,
     LLMConfigurationError,
     LLMContentPolicyError,
@@ -48,7 +49,7 @@ from aimlab.sag.exceptions import (
     StaleFenceError,
     VectorSyncError,
 )
-from aimlab.sag.modules.extract.artifacts import ExtractionPassArtifact
+from aimlab.sag.modules.extract.artifacts import ExtractionPassArtifact, persistent_event
 from aimlab.sag.modules.extract.config import ExtractConfig
 from aimlab.sag.modules.extract.grounding import retain_numerically_grounded_events
 from aimlab.sag.modules.extract.parser import ParseContext, ResultParser
@@ -58,11 +59,13 @@ from aimlab.sag.modules.extract.processor import (
     ExtractionRetryExhausted,
 )
 from aimlab.sag.modules.extract.saver import EventSaver
+from aimlab.sag.modules.extract.schema import event_limit_issue
 from aimlab.sag.modules.extract.summarizer import (
     ArticleSummarizer,
     SumyArticleSummarizer,
 )
 from aimlab.sag.pipeline.context import CancellationToken
+from aimlab.sag.pipeline.errors import StageInputError, StalePipelineReferenceError
 from aimlab.sag.utils import estimate_tokens, get_logger, get_utc_now
 
 logger = get_logger("extract.extractor")
@@ -78,6 +81,8 @@ class ChunkExtractionSuccess:
     stats: ExtractionGenerationStats
     artifact: Any = None
     passes: tuple[Any, ...] = ()
+    # The logical chunk quota applies before record-specific numeric filtering.
+    validated_count: int | None = None
 
 
 ChunkResultCallback = Callable[
@@ -440,6 +445,9 @@ class EventExtractor:
                 e,
                 (
                     VectorSyncError,
+                    ExtractRollbackError,
+                    StageInputError,
+                    StalePipelineReferenceError,
                     ChunkBatchExtractionError,
                     ParentSummaryBatchError,
                     ArticleSummaryBatchError,
@@ -464,9 +472,10 @@ class EventExtractor:
             )
             chunks = list(result.scalars().all())
 
-            if len(chunks) != len(chunk_ids):
-                missing = set(chunk_ids) - {c.id for c in chunks}
-                self.logger.info("部分 chunk 不存在: count=%d", len(missing))
+            if set(chunk_ids) - {c.id for c in chunks}:
+                raise StalePipelineReferenceError(
+                    "抽取目标包含已失效的分块", stage="extract", code="stale_chunk_reference"
+                )
 
             return chunks
 
@@ -565,6 +574,15 @@ class EventExtractor:
                     )
                     events = list(result.events)
                     chunk_stats = result.stats
+                    if reused and events:
+                        if not self._eligible_for_extraction(chunk, config):
+                            events = []
+                        elif excess := event_limit_issue(
+                            len(events), config.limits.max_events_per_chunk
+                        ):
+                            raise ExtractionRetryExhausted(
+                                attempts=chunk_stats.generation_attempts, issues=(excess,)
+                            )
                     is_success = True
 
                 except Exception as e:
@@ -837,6 +855,12 @@ class EventExtractor:
             ),
         }
 
+    @staticmethod
+    def _eligible_for_extraction(chunk: SourceChunk, config: ExtractConfig) -> bool:
+        if (chunk.chunk_length or len(chunk.content or "")) >= config.chunk_min_length:
+            return True
+        return str((chunk.extra_data or {}).get("chunk_type") or "").upper() == "IMAGE"
+
     async def _prepare_reuse_matches(self, chunks, config, context):
         from zoneinfo import ZoneInfo
 
@@ -844,6 +868,11 @@ class EventExtractor:
         from aimlab.sag._source_reuse import extraction_fingerprint, match_extraction
         from aimlab.sag.modules.extract.processor import entity_type_contract_fingerprint
 
+        eligible = [chunk for chunk in chunks if self._eligible_for_extraction(chunk, config)]
+        if not eligible:
+            context["inputs"] = {}
+            context["miss_reasons"] = {}
+            return
         options = context["options"]
         entity_types = await self._load_entity_types_for_chunk(config)
         client = await self._get_llm_client()
@@ -858,10 +887,13 @@ class EventExtractor:
             item.extraction for item in generation_artifacts if item.extraction is not None
         ]
         used: set[int] = set()
-        inputs = {}
+        inputs: dict[str, tuple[Any, ...]] = {}
         miss_reasons = {}
-        for chunk in sorted(chunks, key=lambda item: (item.rank, item.id)):
+        for chunk in sorted(eligible, key=lambda item: (item.rank, item.id)):
             items, raw = await self._load_chunk_content(chunk, config)
+            if not items:
+                inputs[chunk.id] = (items, raw, entity_types, None, None, None)
+                continue
             processor = EventProcessor(
                 client,
                 self.embedding,
@@ -874,8 +906,8 @@ class EventExtractor:
             metadata = self._processor_metadata(chunk, config, raw)
             semantic = {
                 "binder": 1,
-                "grounding": 1,
-                "entity_parser": 1,
+                "grounding": 2,
+                "entity_parser": 2,
                 "contract": config.contract,
                 "limits": config.limits.model_dump(mode="json"),
                 "on_contract_violation": config.on_contract_violation,
@@ -884,7 +916,7 @@ class EventExtractor:
                 "record_group_id": bool((chunk.extra_data or {}).get("record_group_id")),
                 "chunk_strategy": (chunk.extra_data or {}).get("chunk_strategy"),
                 "recovery_min_chars": config.request_recovery_min_chars,
-                "recovery_contract": 1,
+                "recovery_contract": 2,
             }
 
             def key(
@@ -925,7 +957,10 @@ class EventExtractor:
             ):
                 artifact = None
             invalid_mapping = artifact is not None and not self._reuse_passes_match_input(
-                artifact.passes, items, minimum_chars=config.request_recovery_min_chars
+                artifact.passes,
+                items,
+                minimum_chars=config.request_recovery_min_chars,
+                max_events=config.limits.max_events_per_chunk,
             )
             if invalid_mapping:
                 artifact = None
@@ -948,8 +983,18 @@ class EventExtractor:
         context["miss_reasons"] = miss_reasons
 
     @classmethod
-    def _reuse_passes_match_input(cls, passes, items, *, minimum_chars: int) -> bool:
+    def _reuse_passes_match_input(
+        cls, passes, items, *, minimum_chars: int, max_events: int
+    ) -> bool:
         """Old cached mappings must describe the same normal or recovery inputs."""
+        pending = [event for part in passes for event in part.output.items]
+        valid = 0
+        while pending:
+            event = pending.pop()
+            valid += int(event.is_valid)
+            pending.extend(event.children)
+        if event_limit_issue(valid, max_events) is not None:
+            return False
         if len(passes) == 1:
             return (
                 passes[0].ordinals == tuple(range(1, len(items) + 1))
@@ -969,29 +1014,25 @@ class EventExtractor:
 
         if context is None:
             return await self.extract_from_chunk(chunk, config)
+        if not self._eligible_for_extraction(chunk, config):
+            return ChunkExtractionSuccess(events=(), stats=ExtractionGenerationStats())
         items, raw, entity_types, full, non_time, artifact = context["inputs"][chunk.id]
+        if not items:
+            return ChunkExtractionSuccess(events=(), stats=ExtractionGenerationStats())
         parser = ResultParser(config, session_factory=self.session_factory)
         parse_context = ParseContext(
             config.data_source_id, chunk.source_type, chunk.source_id, chunk.id
         )
         if artifact is not None:
+            stats = ExtractionGenerationStats()
             events = parser.bind_artifact(
                 artifact.passes,
                 items,
                 parse_context,
                 ground_tables=bool((chunk.extra_data or {}).get("record_group_id")),
+                issue_counts=stats.validation_issue_counts,
             )
-            return ChunkExtractionSuccess(
-                events=tuple(events), stats=ExtractionGenerationStats(), artifact=artifact
-            )
-        if not items or (
-            (
-                config.chunk_min_length > 0
-                and (chunk.chunk_length or len(chunk.content or "")) < config.chunk_min_length
-            )
-            and str((chunk.extra_data or {}).get("chunk_type") or "").upper() != "IMAGE"
-        ):
-            return ChunkExtractionSuccess(events=(), stats=ExtractionGenerationStats())
+            return ChunkExtractionSuccess(events=tuple(events), stats=stats, artifact=artifact)
         result = await self._extract_chunk_items_with_recovery(
             chunk=chunk,
             config=config,
@@ -1029,14 +1070,8 @@ class EventExtractor:
             self.logger.info("开始从 chunk 提取: type=%s", chunk.source_type)
 
             # 0. 内容长度过滤
-            content_length = chunk.chunk_length or len(chunk.content or "")
-            chunk_type = str((chunk.extra_data or {}).get("chunk_type") or "").upper()
-            if (
-                config.chunk_min_length > 0
-                and content_length < config.chunk_min_length
-                and chunk_type != "IMAGE"
-            ):
-                self.logger.info(f"Chunk {chunk.id} 内容太短({content_length}字符)，跳过")
+            if not self._eligible_for_extraction(chunk, config):
+                self.logger.info("Chunk %s 内容太短，跳过", chunk.id)
                 return ChunkExtractionSuccess(events=(), stats=ExtractionGenerationStats())
 
             # Cancelling aiosqlite between execute and fetch can leave a read lock
@@ -1131,6 +1166,7 @@ class EventExtractor:
         recovered_events: list[SourceEvent] = []
         recovered_passes: list[ExtractionPassArtifact] = []
         recovered_stats = ExtractionGenerationStats(generation_attempts=rejected_attempts)
+        validated_count = 0
         previous_segment = ""
         for item in recovery_items:
             segment_metadata = dict(raw_metadata)
@@ -1157,10 +1193,19 @@ class EventExtractor:
             if capture_artifact:
                 recovered_passes.extend(result.passes)
             recovered_events.extend(result.events)
+            count = getattr(result, "validated_count", None)
+            validated_count += len(result.events) if count is None else count
             self._merge_generation_stats(recovered_stats, result.stats)
             previous_segment = str(getattr(item, "content", ""))
+        if excess := event_limit_issue(validated_count, config.limits.max_events_per_chunk):
+            raise ExtractionRetryExhausted(
+                attempts=recovered_stats.generation_attempts, issues=(excess,)
+            )
         return ChunkExtractionSuccess(
-            events=tuple(recovered_events), stats=recovered_stats, passes=tuple(recovered_passes)
+            events=tuple(recovered_events),
+            stats=recovered_stats,
+            passes=tuple(recovered_passes),
+            validated_count=validated_count,
         )
 
     async def _extract_chunk_items_once(
@@ -1219,20 +1264,16 @@ class EventExtractor:
                     else (),
                 ),
             )
-            events = parser.bind_artifact(passes, content_items, context)
-        else:
-            events = parser.parse_events(raw_items, content_items, context)
+        events = parser.parse_events(raw_items, content_items, context)
+        validated_count = len(events)
         if (chunk.extra_data or {}).get("record_group_id"):
             grounded_events, rejected = retain_numerically_grounded_events(
                 events,
                 evidence_texts=(str(getattr(item, "content", "") or "") for item in content_items),
+                issue_counts=processor.stats.validation_issue_counts,
             )
             events = list(grounded_events)
             if rejected:
-                processor.stats.validation_issue_counts["table_number_not_grounded"] = (
-                    processor.stats.validation_issue_counts.get("table_number_not_grounded", 0)
-                    + rejected
-                )
                 self.logger.warning(
                     "表格事项包含当前记录组中不存在的数字，已拒绝保存: chunk_id=%s, count=%d",
                     chunk.id,
@@ -1240,7 +1281,12 @@ class EventExtractor:
                 )
 
         self.logger.info("Chunk 提取完成: events=%d", len(events))
-        return ChunkExtractionSuccess(events=tuple(events), stats=processor.stats, passes=passes)
+        return ChunkExtractionSuccess(
+            events=tuple(events),
+            stats=processor.stats,
+            passes=passes,
+            validated_count=validated_count,
+        )
 
     @staticmethod
     def _split_recovery_items(items: list[Any], *, minimum_chars: int) -> tuple[Any, Any] | None:
@@ -1327,11 +1373,27 @@ class EventExtractor:
                     "article_summary_status": "cached",
                     "article_summary_fingerprint": cached.get("content_hash", ""),
                 }
-            text = (article.content or "").strip()
-            if not text:
+            if config.pending_carrier is not None and config.generation_id is not None:
+                from aimlab.sag._source_carrier import generation_content
+
+                text = (
+                    await generation_content(
+                        session,
+                        config.data_source_id,
+                        config.source_id,
+                        config.generation_id,
+                        len(config.chunk_ids),
+                    )
+                ).strip()
+            else:
+                text = (article.content or "").strip()
+            if not text and config.pending_carrier is None:
                 rows = await session.execute(
                     select(ArticleSection.content)
-                    .where(ArticleSection.article_id == config.source_id)
+                    .where(
+                        ArticleSection.article_id == config.source_id,
+                        ArticleSection.generation_id == config.generation_id,
+                    )
                     .order_by(ArticleSection.rank)
                 )
                 text = "\n\n".join(
@@ -1364,6 +1426,20 @@ class EventExtractor:
         if summary is None:
             return stats
 
+        metadata = {
+            "source_version": config.source_version,
+            "algorithm": summary.algorithm,
+            "algorithm_version": summary.algorithm_version,
+            "language": str(self.prompt_manager.language),
+            "created_time": get_utc_now().isoformat(),
+            "content_hash": summary.content_hash,
+        }
+        if config.pending_carrier is not None:
+            # Keep the generated summary with the candidate until publication.
+            config.pending_carrier.summary = summary.text
+            config.pending_carrier.summary_metadata = metadata
+            return stats
+
         async with self.session_factory() as session:
             if operation_guard is not None:
                 await operation_guard(session)
@@ -1371,14 +1447,13 @@ class EventExtractor:
             if article is None:
                 raise ExtractError(f"文章不存在: {config.source_id}")
             extra = dict(article.extra_data or {})
-            extra["sag_summary"] = {
-                "source_version": config.source_version,
-                "algorithm": summary.algorithm,
-                "algorithm_version": summary.algorithm_version,
-                "language": str(self.prompt_manager.language),
-                "created_time": get_utc_now().isoformat(),
-                "content_hash": summary.content_hash,
-            }
+            pipeline = extra.get("sag_pipeline") or {}
+            if pipeline and (
+                pipeline.get("generation_id") != config.generation_id
+                or pipeline.get("source_version") != config.source_version
+            ):
+                raise OperationConflictError("source changed during summary generation")
+            extra["sag_summary"] = metadata
             article.summary = summary.text
             article.extra_data = extra
             if operation_guard is not None:
@@ -1458,9 +1533,7 @@ class EventExtractor:
         raw_items = raw_result["data"]["items"]
         if len(raw_items) != 1:
             raise ExtractError("父事项响应必须恰好包含一个事项")
-        raw_item = raw_items[0]
-        # reason 仅用于给模型思考空间 + 审计，不落库；持久化前剥离。
-        raw_item = {k: v for k, v in raw_item.items() if k != "reason"}
+        raw_item = persistent_event(raw_items[0])
         parent_id = str(uuid.uuid4())
         parent = SourceEvent(
             id=parent_id,
@@ -1609,6 +1682,8 @@ class EventExtractor:
     async def _load_source_title(self, config: ExtractConfig) -> str:
         from aimlab.sag.db import Article, ChatConversation
 
+        if config.pending_carrier is not None:
+            return config.pending_carrier.title or ""
         model = Article if config.source_type == "ARTICLE" else ChatConversation
         async with self.session_factory() as session:
             source = await session.get(model, config.source_id)
@@ -1660,10 +1735,10 @@ class EventExtractor:
         if chunk.source_type == "ARTICLE":
             return await self._load_article_content(chunk, config)
         if chunk.source_type in {"CHAT", "RECORDING"}:
-            return await self._load_conversation_content(chunk)
+            return await self._load_conversation_content(chunk, config)
         raise ExtractError(f"不支持的类型: {chunk.source_type}")
 
-    async def _load_conversation_content(self, chunk: SourceChunk):
+    async def _load_conversation_content(self, chunk: SourceChunk, config: ExtractConfig):
         """加载聊天/录音消息；录音只复用已由宿主提供的文本消息，不做 ASR。"""
         from aimlab.sag.db import ChatConversation, ChatMessage
 
@@ -1675,6 +1750,7 @@ class EventExtractor:
             message_ids = chunk.references if chunk.references else []
             query = select(ChatMessage).where(
                 ChatMessage.conversation_id == chunk.source_id,
+                ChatMessage.generation_id == chunk.generation_id,
                 ChatMessage.del_flag == 0,
             )
             if message_ids:
@@ -1691,6 +1767,7 @@ class EventExtractor:
                             select(SourceChunk).where(
                                 SourceChunk.source_id == chunk.source_id,
                                 SourceChunk.source_type == chunk.source_type,
+                                SourceChunk.generation_id == chunk.generation_id,
                                 SourceChunk.rank == chunk.rank - 1,
                             )
                         )
@@ -1700,7 +1777,10 @@ class EventExtractor:
                 )
 
             return messages, {
-                "title": conversation.title or "",
+                "title": (
+                    config.pending_carrier.title if config.pending_carrier else conversation.title
+                )
+                or "",
                 "summary": "",
                 "chunk_rank": chunk.rank,
                 "chunk_heading": chunk.heading,
@@ -1734,7 +1814,10 @@ class EventExtractor:
                     )
                 sections_result = await session.execute(query.order_by(ArticleSection.rank))
             else:
-                query = select(ArticleSection).where(ArticleSection.article_id == chunk.source_id)
+                query = select(ArticleSection).where(
+                    ArticleSection.article_id == chunk.source_id,
+                    ArticleSection.generation_id == chunk.generation_id,
+                )
                 # 过滤图片类型的 section（避免噪音）
                 # 注意：type 可能为 NULL，需要用 or_ 处理
                 if config.filter_image_sections:
@@ -1757,10 +1840,19 @@ class EventExtractor:
                 )
                 previous_chunk = prev_result.scalars().first()  # 使用 first() 避免多行报错
 
+            title, summary = article.title, article.summary
+            if config.pending_carrier is not None:
+                title = config.pending_carrier.title
+                previous = (article.extra_data or {}).get("sag_pipeline") or {}
+                if (
+                    config.pending_carrier.summary is not None
+                    or previous.get("source_version") != config.source_version
+                ):
+                    summary = config.pending_carrier.summary
             return sections, {
                 # Article 表字段（源背景）
-                "title": article.title,
-                "summary": article.summary,
+                "title": title,
+                "summary": summary,
                 # 当前 Chunk 信息
                 "chunk_rank": chunk.rank,
                 "chunk_heading": chunk.heading,

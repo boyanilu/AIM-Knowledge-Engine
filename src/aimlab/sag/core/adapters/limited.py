@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -21,18 +20,12 @@ from aimlab.sag.core.adapters.models import (
     VectorTableResult,
 )
 from aimlab.sag.core.ai.usage import measure_embedding_call
+from aimlab.sag.core.resources import close_model
+from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
+from aimlab.sag.exceptions import AIError, ConfigError
 from aimlab.sag.runtime import RuntimeGovernor, RuntimeResource
 
 _T = TypeVar("_T")
-
-
-async def _close(inner: Any) -> None:
-    method = getattr(inner, "close", None)
-    if method is None:
-        return
-    result = method()
-    if inspect.isawaitable(result):
-        await result
 
 
 class LimitedLLMAdapter:
@@ -79,15 +72,32 @@ class LimitedLLMAdapter:
             )
 
     async def close(self) -> None:
-        await _close(self.inner)
+        await close_model(self.inner)
 
 
 class LimitedEmbeddingAdapter:
     provider = "limited"
 
-    def __init__(self, inner: Any, governor: RuntimeGovernor) -> None:
+    def __init__(
+        self, inner: Any, governor: RuntimeGovernor, *, schema_dimensions: int | None = None
+    ) -> None:
         self.inner = inner
         self._governor = governor
+        self.schema_dimensions = schema_dimensions
+
+    def _validate(self, vectors: Sequence[list[float]], expected_count: int) -> None:
+        """Registered host adapters must meet the same contract as built-in providers."""
+        if len(vectors) != expected_count:
+            raise AIError("Embedding provider returned the wrong number of vectors")
+        width = self.schema_dimensions
+        for vector in vectors:
+            if not valid_cosine_vector(vector, width):
+                raise AIError(
+                    "Embedding provider returned an invalid cosine vector",
+                    details={"failure_kind": "invalid_embedding_response"},
+                )
+            if width is None:
+                width = len(vector)
 
     def reuse_identity(self) -> ModelReuseIdentity | None:
         method = getattr(self.inner, "reuse_identity", None)
@@ -100,25 +110,29 @@ class LimitedEmbeddingAdapter:
     async def generate(self, text: str) -> list[float]:
         with measure_embedding_call():
             async with self._governor.slot(RuntimeResource.EMBEDDING):
-                return await self.inner.generate(text)
+                vector = await self.inner.generate(text)
+        self._validate([vector], 1)
+        return vector
 
     async def batch_generate(self, texts: list[str]) -> list[list[float]]:
         with measure_embedding_call():
             async with self._governor.slot(RuntimeResource.EMBEDDING):
-                return await self.inner.batch_generate(texts)
+                vectors = await self.inner.batch_generate(texts)
+        self._validate(vectors, len(texts))
+        return vectors
 
     async def generate_multimodal(self, item: dict[str, str]) -> list[float]:
-        from aimlab.sag.exceptions import ConfigError
-
         generate = getattr(self.inner, "generate_multimodal", None)
         if not callable(generate):
             raise ConfigError("The configured embedding provider does not support images")
         with measure_embedding_call():
             async with self._governor.slot(RuntimeResource.EMBEDDING):
-                return await generate(item)
+                vector = await generate(item)
+        self._validate([vector], 1)
+        return vector
 
     async def close(self) -> None:
-        await _close(self.inner)
+        await close_model(self.inner)
 
 
 class LimitedRerankAdapter:
@@ -139,7 +153,7 @@ class LimitedRerankAdapter:
             return await self.inner.rerank(query, documents, top_n=top_n, **kwargs)
 
     async def close(self) -> None:
-        await _close(self.inner)
+        await close_model(self.inner)
 
 
 class LimitedVectorStore:
@@ -176,7 +190,9 @@ class LimitedVectorStore:
         self, operation: Callable[[], Awaitable[_T]], *, drain_on_cancel: bool = False
     ) -> _T:
         guard = self._write_guard.get()
-        if guard is None and not drain_on_cancel:
+        # A dispatched ES write can outlive its cancelled caller. Drain it
+        # before standalone compensation starts reading or deleting its IDs.
+        if guard is None and not drain_on_cancel and self.provider != "es":
             async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
                 return await operation()
         # Match deletion's lock order: range/fence first, then vector capacity.
@@ -216,6 +232,12 @@ class LimitedVectorStore:
 
     async def get_many(self, collection: str, ids: Sequence[str]) -> list[VectorRecord]:
         return await self.inner.get_many(collection, ids)
+
+    async def _refresh_for_update(self, collection: str) -> None:
+        refresh = getattr(self.inner, "_refresh_for_update", None)
+        if refresh is not None:
+            async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
+                await refresh(collection)
 
     async def query(self, collection: str, request: VectorQuery) -> list[VectorHit]:
         return await self.inner.query(collection, request)

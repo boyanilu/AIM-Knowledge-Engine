@@ -1,4 +1,4 @@
-"""Exact, bounded image identities shared by the two server image stores.
+"""Exact, bounded image identities shared by the server image stores.
 
 A complete encoded URL or path can exceed an ES term or a SQL index column.
 Keep the originals for export. Filter on a digest of each *tuple*, so source and
@@ -43,15 +43,23 @@ def digest(*values: str | None) -> str:
     return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
 
 
+def identity_key(row: Row) -> str:
+    """Use the publication query and asset pair, independent of the serving URL prefix."""
+    source, doc = row.get("source_id"), row.get("document_id")
+    directory, path, url = row.get("assets_dir"), row.get("image_path"), row.get("image_url")
+    if not isinstance(url, str) or not url or not all((source, doc, directory, path)):
+        raise ImageIndexInputError("图片资产标识无效")
+    return digest(source, doc, directory, path, url.partition("?")[2])
+
+
 def document(row: Row) -> Row:
+    identity = identity_key(row)
     source, doc = row["source_id"], row["document_id"]
     directory, path, url = row["assets_dir"], row["image_path"], row["image_url"]
-    if not all((source, doc, directory, path, url)):
-        raise ImageIndexInputError("图片资产标识无效")
     return {
         **{name: row.get(name) for name in IMAGE_FIELDS},
         "vector": row["vector"],
-        "identity_key": digest(source, doc, directory, path, url),
+        "identity_key": identity,
         "source_key": digest(source),
         "document_key": digest(doc),
         "row_key": digest(row.get("id")),

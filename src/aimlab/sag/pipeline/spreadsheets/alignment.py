@@ -4,17 +4,27 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from decimal import Decimal, InvalidOperation
 
 from aimlab.sag.modules.load.chunking import MarkdownBlockParser, MarkdownInputNormalizer
-from aimlab.sag.modules.load.chunking.types import BlockType
+from aimlab.sag.modules.load.chunking.types import BlockType, StructuredBlock
 from aimlab.sag.pipeline.contracts import TableRecordGroup, TableStructure
 
+from .contracts import Workbook, WorkbookSheet
 
-def align_table_structure(markdown: str, structure: TableStructure) -> TableStructure:
+
+def align_table_structure(
+    markdown: str,
+    structure: TableStructure,
+    *,
+    blocks: list[StructuredBlock] | None = None,
+    workbook: Workbook | None = None,
+) -> TableStructure:
     """Keep only record groups whose schema and identity match canonical Markdown."""
 
-    doc = MarkdownInputNormalizer().normalize(markdown)
-    blocks = MarkdownBlockParser().parse_blocks(doc)
+    if blocks is None:
+        doc = MarkdownInputNormalizer().normalize(markdown)
+        blocks = MarkdownBlockParser().parse_blocks(doc)
     tables = [block for block in blocks if block.block_type == BlockType.TABLE]
     rows_by_table = [_logical_rows(block.raw_content) for block in tables]
     original_by_table: dict[int, list[TableRecordGroup]] = defaultdict(list)
@@ -32,11 +42,55 @@ def align_table_structure(markdown: str, structure: TableStructure) -> TableStru
     suppressed.update(
         table_index for table_index in original_by_table if table_index not in valid_tables
     )
+    if workbook is not None:
+        sheets = {sheet.name: sheet for sheet in workbook.sheets if sheet.rows}
+        for index, block in enumerate(tables):
+            if index in original_by_table or index in suppressed:
+                continue
+            sheet = sheets.get(_normalize(block.heading))
+            if sheet is not None and _matches_sheet(sheet, rows_by_table[index]):
+                block.metadata.update(
+                    sheet_name=sheet.name,
+                    table_index=index,
+                    cell_range={
+                        "row_start": 1,
+                        "row_end": len(sheet.rows),
+                        "column_start": 1,
+                        "column_end": len(sheet.rows[0]),
+                    },
+                )
     return TableStructure(
         markdown_sha256=structure.markdown_sha256,
         groups=tuple(valid),
         suppressed_table_indices=tuple(suppressed),
     )
+
+
+def _matches_sheet(sheet: WorkbookSheet, rows: list[list[str]]) -> bool:
+    """Only label flat Markdown tables when the original cell positions still match."""
+
+    if not rows or len(sheet.rows) != len(rows):
+        return False
+    for original, rendered in zip(sheet.rows, rows, strict=True):
+        if len(original) != len(rendered):
+            return False
+        for cell, value in zip(original, rendered, strict=True):
+            if not cell.display_value.strip():
+                if value not in {"", "NaN"}:
+                    return False
+                continue
+            if value in {cell.display_value.strip(), str(cell.raw_value).strip()}:
+                continue
+            # Converters can promote integer columns to decimal strings when
+            # the worksheet contains an empty numeric cell.
+            if not isinstance(cell.raw_value, Decimal):
+                return False
+            try:
+                if Decimal(value) != cell.raw_value:
+                    return False
+            except InvalidOperation:
+                return False
+    return True
 
 
 def _logical_rows(markdown_table: str) -> list[list[str]]:

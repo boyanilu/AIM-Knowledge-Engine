@@ -1,6 +1,7 @@
 """Shared runtime tests on disposable SQLite and LanceDB stores with local models."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -94,6 +95,21 @@ async def test_binding_shares_limits_and_pools_but_keeps_prompts_and_source_stat
     finally:
         await asyncio.gather(one.aclose(), two.aclose())
         await runtime.aclose()
+
+
+async def test_runtime_awaits_aclose_only_model_once_after_last_handle(tmp_path):
+    model = SimpleNamespace(generate=AsyncMock(), batch_generate=AsyncMock(), aclose=AsyncMock())
+    adapters = AdapterRegistry()
+    adapters.register("embedding", "openai", lambda **_: model)
+    runtime = EngineRuntime(_config(tmp_path), adapters=adapters)
+    try:
+        async with runtime.bind("one", health_check=False):
+            async with runtime.bind("two", health_check=False):
+                model.aclose.assert_not_called()
+            model.aclose.assert_not_called()
+    finally:
+        await asyncio.gather(runtime.aclose(), runtime.aclose())
+    model.aclose.assert_awaited_once_with()
 
 
 async def test_private_registry_does_not_follow_global_replacements_or_another_owner(

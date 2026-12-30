@@ -1,19 +1,30 @@
 """Elasticsearch resolves logical names only at the SDK boundary."""
 
-from unittest.mock import AsyncMock, MagicMock
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
-from aimlab.sag.config import ElasticsearchVectorConfig
+from aimlab.sag import DataEngine, EngineConfig
+from aimlab.sag.config import (
+    ElasticsearchVectorConfig,
+    EmbeddingConfig,
+    LLMConfig,
+    RelationalConfig,
+    RuntimeLimits,
+)
 from aimlab.sag.core.adapters.defaults import ESVectorStore
+from aimlab.sag.core.adapters.limited import LimitedVectorStore
 from aimlab.sag.core.storage import elasticsearch as es
 from aimlab.sag.exceptions import (
+    ConfigError,
     StorageError,
     StorageSchemaMismatchError,
     ValidationError,
     VectorSyncError,
 )
 from aimlab.sag.multimodal import ImageIndex
+from aimlab.sag.runtime import RuntimeGovernor
 from aimlab.sag.storage import VectorQuery, VectorRecord
 
 
@@ -22,6 +33,16 @@ def client(monkeypatch):
     sdk = MagicMock()
     monkeypatch.setattr(es, "AsyncElasticsearch", lambda **_: sdk)
     return sdk
+
+
+def test_elasticsearch_normalizes_only_the_http_scheme(monkeypatch):
+    hosts = ["HTTPS://Es:9200/PathA", "HtTp://Es:9201/PathB", "Es:9202"]
+    expected = ["https://Es:9200/PathA", "http://Es:9201/PathB", "Es:9202"]
+    assert ElasticsearchVectorConfig(hosts=hosts).hosts == expected
+    sdk = MagicMock()
+    monkeypatch.setattr(es, "AsyncElasticsearch", sdk)
+    es.ElasticsearchClient(es.ESConfig(hosts=hosts, scheme="https"))
+    assert sdk.call_args.kwargs["hosts"] == [*expected[:2], "https://Es:9202"]
 
 
 @pytest.mark.parametrize("namespace", ["", "bad,*", "a/b", "-bad", "A", "a" * 65])
@@ -168,6 +189,78 @@ async def test_es_waits_for_width_before_first_write_and_allows_later_nulls(clie
     assert (await reopened.upsert("source_chunks", [empty])).success_count == 1
 
 
+async def test_new_server_schema_requires_a_width_before_any_tables_are_created(client, tmp_path):
+    db = tmp_path / "fresh.db"
+    config = EngineConfig(
+        storage_mode="normal",
+        data_dir=str(tmp_path),
+        relational=RelationalConfig(provider="sqlite", path=str(db)),
+        vector=ElasticsearchVectorConfig(),
+        llm=LLMConfig(model="m", api_key="k"),
+        embedding=EmbeddingConfig(model="e", request_dimensions=16),
+    )
+    client.indices.exists = AsyncMock(return_value=False)
+    client.close = AsyncMock()
+    with pytest.raises(ConfigError, match="embedding.schema_dimensions"):
+        await DataEngine(config, health_check=False).init_schema()
+    assert not db.exists()
+    client.indices.create.assert_not_called()
+
+
+async def test_es_delete_sees_unrefreshed_routed_writes_without_refreshing_regular_reads(client):
+    store = ESVectorStore(ElasticsearchVectorConfig(namespace="qa"))
+    refresh = client.indices.refresh = AsyncMock(return_value={"_shards": {"failed": 0}})
+    client.delete = AsyncMock()
+
+    async def search(**kwargs):
+        assert kwargs["index"] == "qa-source_chunks"
+        hit = {"_id": "a", "_source": {"data_source_id": "route"}}
+        return {"hits": {"hits": [hit] if refresh.await_count == 1 else []}}
+
+    client.search = AsyncMock(side_effect=search)
+    assert await store.get_many("source_chunks", ["a"]) == []
+    assert (await store.delete("source_chunks", [])).succeeded_ids == ()
+    refresh.assert_not_awaited()
+    deleted = await store.delete("source_chunks", ["a", "absent"])
+    assert deleted.succeeded_ids == ("a", "absent")
+    client.delete.assert_awaited_once_with(index="qa-source_chunks", id="a", routing="route")
+    assert refresh.await_args_list == [
+        call(index="qa-source_chunks", ignore_unavailable=True),
+        call(index="qa-source_chunks"),
+    ]
+    assert await store.get_many("source_chunks", ["a"]) == []
+
+
+async def test_es_standalone_write_settles_before_cancel_propagates():
+    started, release = asyncio.Event(), asyncio.Event()
+    order = []
+
+    class PendingWrite:
+        provider = "es"
+
+        async def upsert(self, collection, records):
+            started.set()
+            await release.wait()
+            order.append("write")
+
+    store = LimitedVectorStore(PendingWrite(), RuntimeGovernor(RuntimeLimits()))
+
+    async def write():
+        try:
+            await store.upsert("entity_vectors", [VectorRecord("a", {})])
+        finally:
+            order.append("cleanup")
+
+    task = asyncio.create_task(write())
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert order == ["write", "cleanup"]
+
+
 async def test_es_does_not_confirm_publication_or_absence_from_partial_results(client):
     store = ESVectorStore(ElasticsearchVectorConfig())
     failed = {"_shards": {"failed": 1}}
@@ -177,6 +270,11 @@ async def test_es_does_not_confirm_publication_or_absence_from_partial_results(c
     client.search = AsyncMock(return_value={**failed, "hits": {"hits": []}})
     with pytest.raises(StorageError):
         await store.delete("source_chunks", ["a"])
+    client.search.assert_not_awaited()
+    client.indices.refresh.return_value = {"_shards": {"failed": 0}}
+    with pytest.raises(StorageError):
+        await store.delete("source_chunks", ["a"])
+    client.search.assert_awaited_once()
     client.search.return_value = {"timed_out": True, "hits": {"hits": []}}
     with pytest.raises(StorageError):
         await store.query(

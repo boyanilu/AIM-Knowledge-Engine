@@ -41,6 +41,7 @@ from aimlab.sag.pipeline.contracts import (
     WriteStatus,
 )
 from aimlab.sag.pipeline.embedding_inputs import (
+    NATIVE_EMBEDDING_INPUT_VERSION,
     chunk_embedding_inputs,
     event_embedding_inputs,
     relation_embedding_input,
@@ -216,6 +217,7 @@ __all__ = [
     "VectorPolicy",
     "VectorRecallResult",
     "WriteStatus",
+    "NATIVE_EMBEDDING_INPUT_VERSION",
     "chunk_embedding_inputs",
     "event_embedding_inputs",
     "markdown_image_references",

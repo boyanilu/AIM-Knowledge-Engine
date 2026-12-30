@@ -794,12 +794,13 @@ async def test_process_cancel_between_side_effect_and_checkpoint_recovers_exactl
                 *,
                 _target=cancelled_target,
                 _inner=original_checkpoint,
+                **kwargs,
             ):
                 nonlocal cancels
                 if checkpoint.value == _target:
                     cancels += 1
                     raise asyncio.CancelledError
-                return await _inner(checkpoint_request, checkpoint, work_payload)
+                return await _inner(checkpoint_request, checkpoint, work_payload, **kwargs)
 
             async def _cancel_before_complete(complete_request, **kwargs):
                 nonlocal cancels
@@ -2402,6 +2403,10 @@ async def test_chat_and_recording_reach_extract_contract(stub_ai, tmp_path, sour
         parsed = await engine.parse(source)
         chunks = await engine.chunk(parsed)
         chunk_ref = await engine.index(chunks, descriptor)
+        state = await engine.source_state(source_id)
+        chunk = await engine.read_chunk(source_id, chunk_ref.chunk_ids[0])
+        assert state is not None and state.source_type == source_kind
+        assert chunk is not None and chunk.source_type == chunk_ref.source_type == source_kind
         event_ref = await engine.extract(chunk_ref, ExtractionOptions(contract="minimal"))
         assert event_ref.source_type == source_kind
         assert event_ref.event_ids

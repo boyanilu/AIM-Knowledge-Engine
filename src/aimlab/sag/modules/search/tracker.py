@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
@@ -44,7 +44,39 @@ class RouteTraceSnapshot:
 
     nodes: Mapping[str, GraphNode]
     clues: Mapping[str, GraphClue]
-    incoming: Mapping[str, tuple[str, ...]]
+    incoming: Mapping[str, Sequence[str]]
+
+    @classmethod
+    def for_page(cls, graph: SearchGraph, target_ids: set[str]) -> RouteTraceSnapshot:
+        """Index stored routes while retaining other answers only as intermediate steps."""
+        incoming: dict[str, list[str]] = {}
+        clues: dict[str, GraphClue] = {}
+        for clue in graph.clues:
+            if clue.visibility == "final" and clue.to_id not in target_ids:
+                clue = clue.model_copy(update={"visibility": "intermediate"})
+            clues[clue.id] = clue
+            incoming.setdefault(clue.to_id, []).append(clue.id)
+        return cls({node.id: node for node in graph.nodes}, clues, incoming)
+
+    def build_answer_graph(self, target_ids: list[str]) -> SearchGraph:
+        """Return the union of routes to the final event or chunk targets."""
+        wanted_nodes: set[str] = set()
+        wanted_clues: set[str] = set()
+        stack = [node_id for node_id in dict.fromkeys(target_ids) if node_id in self.nodes]
+        while stack:
+            node_id = stack.pop()
+            if node_id in wanted_nodes:
+                continue
+            wanted_nodes.add(node_id)
+            for clue_id in self.incoming.get(node_id, ()):
+                clue = self.clues[clue_id]
+                wanted_clues.add(clue_id)
+                if clue.from_id not in wanted_nodes:
+                    stack.append(clue.from_id)
+        return SearchGraph(
+            nodes=tuple(self.nodes[node_id] for node_id in sorted(wanted_nodes)),
+            clues=tuple(self.clues[clue_id] for clue_id in sorted(wanted_clues)),
+        )
 
 
 class Tracker:
@@ -307,25 +339,8 @@ class Tracker:
         )
 
     def build_answer_graph(self, target_ids: list[str]) -> SearchGraph:
-        """Return only nodes and clues that can reach one of the final answer targets (events or chunks)."""
-
-        wanted_nodes: set[str] = set()
-        wanted_clues: set[str] = set()
-        stack = [node_id for node_id in dict.fromkeys(target_ids) if node_id in self.all_nodes]
-        while stack:
-            node_id = stack.pop()
-            if node_id in wanted_nodes:
-                continue
-            wanted_nodes.add(node_id)
-            for clue_id in self.incoming.get(node_id, ()):
-                clue = self.all_clues[clue_id]
-                wanted_clues.add(clue_id)
-                if clue.from_id not in wanted_nodes:
-                    stack.append(clue.from_id)
-        return SearchGraph(
-            nodes=tuple(self.all_nodes[node_id] for node_id in sorted(wanted_nodes)),
-            clues=tuple(self.all_clues[clue_id] for clue_id in sorted(wanted_clues)),
-        )
+        trace = RouteTraceSnapshot(self.all_nodes, self.all_clues, self.incoming)
+        return trace.build_answer_graph(target_ids)
 
 
 __all__ = ["RouteTraceSnapshot", "Tracker"]

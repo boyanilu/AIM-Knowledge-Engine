@@ -141,6 +141,21 @@ async def test_batches_restore_order_without_overwriting_items_or_sending_implic
         await adapter.close()
 
 
+async def test_inferred_width_remains_consistent_across_provider_sub_batches(sdk):
+    _, responses, _ = sdk
+    for rows in (
+        [{"index": i, "embedding": [1, 0]} for i in range(20)],
+        [{"index": 0, "embedding": [1, 0, 0]}],
+    ):
+        responses.append(httpx.Response(200, json={"output": {"embeddings": rows}}))
+    adapter = DashScopeEmbeddingAdapter(config(schema_dimensions=None, request_dimensions=None))
+    try:
+        with pytest.raises(AIError, match="invalid vector dimension"):
+            await adapter.batch_generate(["query"] * 21)
+    finally:
+        await adapter.close()
+
+
 async def test_native_sdk_retries_only_the_failed_sub_batch(sdk):
     requests, responses, _ = sdk
     rows = [{"index": i, "embedding": [1, 0]} for i in range(20)]
@@ -165,6 +180,9 @@ async def test_native_sdk_retries_only_the_failed_sub_batch(sdk):
         ({"code": "Throttling", "message": "busy"}, AITransientError),
         ({"output": {"embeddings": [{"index": 1, "embedding": [1, 2]}]}}, AIError),
         ({"output": {"embeddings": [{"index": 0, "embedding": [1]}]}}, AIError),
+        ({"output": {"embeddings": [{"index": 0, "embedding": [0, 0]}]}}, AIError),
+        ({"output": {"embeddings": [{"index": 0, "embedding": [1e-40, 0]}]}}, AIError),
+        ({"output": {"embeddings": [{"index": 0, "embedding": [1e30, 0]}]}}, AIError),
     ],
 )
 async def test_failures_are_reported_at_the_provider_boundary(sdk, body, error):

@@ -272,6 +272,8 @@ async def test_atomic_event_baseline_is_ordered_by_llm_selection() -> None:
     assert [hit.id for hit in result.events] == ["e4", "e3", "e2", "e1"]
     # 方括号索引契约不产分。
     assert all(hit.score is None for hit in result.events)
+    assert all(hit.metadata["score_source"] == "llm" for hit in result.events)
+    assert result.events[1].metadata["vector_score"] == pytest.approx(0.30)
     assert result.stats["strategy"]["resolved"] == "atomic"
     assert result.stats["ranking"]["method"] == "llm"
     # 三条通道各自有贡献，基线不会因为某条通道整体失效而悄悄仍然通过。

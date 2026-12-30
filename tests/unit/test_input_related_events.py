@@ -40,7 +40,7 @@ def _config(tmp_path):
     )
 
 
-def _request(name, content, *, related=False, source_name=None, token=1):
+def _request(name, content, *, related=False, source_name=None, token=1, replace=False):
     content = (
         f"{content}. Acme Corporation published a detailed technical report about "
         "the database migration and the verified deployment results for its research team."
@@ -63,7 +63,10 @@ def _request(name, content, *, related=False, source_name=None, token=1):
                 source_type="article",
             ),
         ),
-        index_options=IndexOptions(vector_policy="disabled"),
+        index_options=IndexOptions(
+            vector_policy="disabled",
+            replace_policy="replace_current" if replace else "reuse_if_same",
+        ),
         extraction_options=ExtractionOptions(
             contract="minimal",
             execution=ExtractionExecutionOptions(max_concurrency=1),
@@ -260,7 +263,13 @@ async def test_related_context_rechecks_visibility_after_vector_recall(
             await asyncio.wait_for(entered.wait(), timeout=10)
             if replacement:
                 changed = await other.process_source(
-                    _request("replacement", "Replacement knowledge", source_name="history", token=2)
+                    _request(
+                        "replacement",
+                        "Replacement knowledge",
+                        source_name="history",
+                        token=2,
+                        replace=True,
+                    )
                 )
                 assert changed.status == "succeeded", changed.failure_message
                 assert await other.reconcile_source(history.source.descriptor.source_id)

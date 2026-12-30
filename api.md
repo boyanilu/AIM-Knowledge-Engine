@@ -55,16 +55,80 @@ asyncio.run(main())
 call `await engine.extract(chunks)` before searching. The [full example](examples/01_quickstart.py)
 uses `full_expand` and reads `result.events`.
 
+Standalone `extract` treats a `ChunkSetRef` as the complete source. To refresh
+specific chunks, pass a `PersistedChunkSelector` with their `chunk_ids` and
+optionally `expected_chunk_version`. All requested IDs must match a single
+source. A partial refresh replaces only those chunks' events and preserves
+the source status. Cross-chunk parent summaries require a full refresh.
+Standalone extractions may generate events concurrently. The engine commits
+them in sequence within each data source because different documents can
+share entity vectors. SQLite also coordinates processes using the same
+local file. For a network database, standalone stages coordinate within
+one event loop. Use managed operations for writes from multiple processes.
+The first managed requests wait for any standalone rollback and can then
+acquire their own input leases concurrently. Cancellation waits for pending
+SQL writes, dispatched Elasticsearch writes and any required restoration of
+relations and vectors.
+
+Extraction limits count distinct entities by type and trimmed, lowercased
+name. A single character is valid. If the provider request is split for
+recovery, the combined events still share the original chunk's limit.
+Within a workbook record group, each generated number must match its evidence
+exactly or after rounding to the displayed decimal places. A retained child
+of a rejected event moves to the closest retained ancestor or becomes a root.
+
+## Parse and chunk sources
+
+- For a `ConversationSource` or `RecordingSource` with only a locator, register
+  a reader under `chat` or `recording` in `PipelineContext.source_readers`.
+  `ParseOptions.reader` overrides the name. The reader must return the matching
+  source or parsed type with nonblank units. Inline units take precedence.
+- `ChunkOptions.max_tokens` bounds rendered text, including separators and
+  overlap. Use `strategy="overlap"` for nonzero `overlap_tokens`. Repeated
+  text comes from the preceding chunk's body and shrinks if needed to fit.
+  `raw_content` excludes the repeated prefix. Images, code blocks, formulas
+  and complete table rows stay intact and can exceed the budget. The
+  `heading_strict` strategy preserves each heading region as a whole.
+- A `time_window` starts at its first unit and includes starts exactly on the
+  boundary. Recordings use relative `start_ms` when available and otherwise
+  use timestamps. Undated units still respect the token budget.
+- For a workbook supplied alongside Markdown, repeated headers can define
+  records only when the projected ranges cover the sheet's business cells.
+  Aligned flat tables keep their original ranges. Table search hits expose
+  available `sheet_name`, zero-based `table_index`, inclusive one-based
+  `cell_range` and optional `record_group_id` in `hit.metadata`. Scoped vector
+  recall returns those fields in `hit.payload["extra_data"]`. Missing locations
+  remain absent on older records.
+
 ## Scope and results
 
 - Supply at least one authorized data source in [SearchScope](src/aimlab/sag/pipeline/contracts.py).
   An empty `source_ids` tuple leaves every document in those data sources eligible.
+  Explicit document lists can exceed 1,000 IDs. The entire filter applies before
+  ranking and the final `top_k` limit.
   A custom creator resolver must preserve or narrow explicit document and source
   type filters. Clearing a supplied filter raises `invalid_search_scope_resolution`.
 - Choose a [search profile](src/aimlab/sag/modules/search/profiles.py) and
   [output options](src/aimlab/sag/pipeline/options.py). Inspect `result.stats["strategy"]`
   for the requested and resolved strategies and any fallback reason.
   `include_ranked_candidates=True` shows up to 20 candidates before the final limit.
+- RRF hits keep the reciprocal rank sum in `hit.score`. For events and their
+  chunks, `hit.metadata["score_source"] == "rrf"` identifies this scale.
+  When an LLM selects by rank alone, `hit.score` remains `None` and
+  `hit.metadata["score_source"] == "llm"` identifies the model order.
+  For both kinds of ranking, `vector_score` gives the winning event's query similarity
+  when available, on the engine's `(1 + cosine) / 2` scale. Direct chunk
+  supplements retain their own vector score and
+  `recall_channel="query_chunk_fallback"`.
+- For production graph expansion, `events_per_hop` caps the total number of
+  new events after deduplication. Higher similarity wins and IDs break ties.
+- With `pruned_expand_llm`, set `selection.enabled=True` to apply
+  `selection.custom_prompt` in the ranking call. `selection.max_candidates`
+  bounds its input. Selection requires LLM ranking and a profile that supports
+  it. The built-in ranker rejects requests for selection rationales.
+  `ranking.timeout_seconds` bounds the whole model call. With
+  `on_timeout="fallback_to_score"`, a timeout restores the vector order and
+  sets `stats["ranking"]["fallback_reason"]` to `"ranking_timeout"`.
 - Inspect [available_strategies](src/aimlab/sag/strategies.py) with the running
   `engine.resources.vector` and configured `jev` and `rerank` flags. An empty
   tuple for a strategy means its default chunk search has all required capabilities.
@@ -75,11 +139,30 @@ uses `full_expand` and reads `result.events`.
   A nonempty chunk request is rejected before calling the embedding service.
 - For stable pages, call `search_page` with [SearchPageRequest](src/aimlab/sag/queries.py).
   Resume with `cursor=page.next_cursor` and `cursor_request=request` until the cursor is empty.
+- Clients can read `SearchScope.MAX_DATA_SOURCES` and `SearchRequest.MAX_QUERY_CHARACTERS`
+  for the limits on distinct data source IDs and trimmed query length in Unicode code points.
+  Each page includes only the routes to its own hits. `page.total` counts
+  hits across the full snapshot.
 - Use `read_chunk`, `read_evidence`, `read_outline` and `read_graph` for
   [stored records](src/aimlab/sag/records.py) in the bound data source.
+  `source_state` distinguishes recordings from chats. Outline counts and
+  pages include only entries with a title and a nonblank summary or body.
+  A blank summary falls back to the body.
+  Evidence and graph reads preserve explicit zero association weights.
 - Published [readers](src/aimlab/sag/readers/) reject negative limits. For
   entity context, the newest events by creation time come first. IDs break ties.
   Events at either endpoint of an inclusive timeline are counted.
+- `GraphQueries.entities(name=..., limit=...)` matches literal names without
+  regard to case. Exact matches precede substrings, then heat determines rank.
+- `ContentQueries.grep` treats `%`, `_` and backslashes literally and returns
+  four fields in each `TextHit`. Use `grep_with_locations(pattern, limit=...)`
+  for the same matches in the same order. Each `LocatedTextHit` adds a fifth
+  field, `metadata`, containing the available table coordinates or an empty
+  dictionary. SQLite applies Unicode case folding before the limit.
+- `ContentQueries.headings(limit=..., offset=...)` returns chunks in rank and
+  ID order. For a complete outline from one publication, use
+  `section_headings(limit=None)`. A recognized opening Markdown heading has a
+  section ID and level. Continuation chunks leave both fields empty.
 - Search captures the active input and generation together. Both must match
   before ranking. Elasticsearch uses indexed terms even for large manifests.
   Keep source and generation IDs as scalar keywords with exact matching.
@@ -98,6 +181,33 @@ the owner. An early provisioning attempt raises `ResourceBusyError`.
 The [recovery tests](tests/integration/test_input_isolation_recovery.py) show how
 to resume interrupted work without duplicating writes.
 
+Before upgrading, finish outstanding work where possible. For built-in
+embeddings, an older input-isolated operation already at `extract_prepared`
+or `extracted` can finish with the previous formatter identity if every other
+runtime setting and the stored extraction inputs still match. This path
+excludes explicit reuse options. Earlier checkpoints or a changed runtime
+may require a new operation. New work always uses the current token budget.
+
+After a source enters the managed lifecycle, use `process_source` for all
+subsequent writes, including recreation after deletion. Direct `ingest`,
+`index` and `extract` cannot modify a managed source. A managed
+replacement leaves the previous body, version, counts and export visible until
+publication. `create_only` and `reuse_if_same` compare against the published
+input. With a matching published receipt and unchanged processing settings,
+`reuse_if_same` returns the published generation and its original chunk IDs.
+An interrupted operation may resume its own candidate.
+
+If vector compensation after the first direct index remains incomplete,
+`source_state` reports `cleanup_pending`. Retry the same input and index options
+when the error is marked retryable. A successful rollback leaves no input.
+
+Each lease claim has its own attempt number. Range deletion retires outstanding
+deliveries, including unclaimed operations. An irreversible failure retains
+its original cause and timestamp. When a later command takes over its fence,
+`OperationResult.superseded_by` identifies that command. A fresh deletion of
+an already deleted source returns `existed=False`, while replaying the original
+operation returns its recorded result.
+
 For `document_configuration_digest`, both custom model adapters must return a
 usable `reuse_identity()`. A missing identity raises `ServiceUnavailableError`
 with component `model_identity`. The engine closes each temporary adapter when
@@ -107,6 +217,16 @@ When restoring a [partition](src/aimlab/sag/partitions.py), supply a nonempty
 source ID for chunks and events. Exclude soft-deleted events and make sure every
 chunk reference names a row in the import. Repeated keys in a replayed prefix
 are rejected even when split across batches.
+
+## Read-only startup check
+
+Call `aimlab.sag.storage.inspect_existing_relations(connection, storage_mode="normal")`
+on a synchronous SQLAlchemy connection inside a read transaction. The result
+lists missing tables in `missing_tables` and version, column and constraint
+differences in `schema_diffs`. An incompatible or indeterminate storage mode
+raises a storage error. The check uses the same contract as engine startup
+and leaves the schema untouched. Check vector indexes separately with
+`inspect_lancedb_indexes` for a local workspace.
 
 ## Vector storage
 
@@ -127,6 +247,22 @@ or tuple has the expected width and remains finite and nonzero at float32
 precision. Pass `None` to skip the width check. Vector rebuild verification
 uses the physical schema when the configured width is absent.
 
+The engine applies this check to generated embeddings and cached vectors.
+An invalid vector from an earlier source revision is a cache miss. A corrupt
+checkpoint for the current operation fails validation. A failed optional
+heading can be omitted, but a failed body embedding prevents publication.
+
+For native text inputs, use `chunk_embedding_inputs`, `event_embedding_inputs`
+and `relation_embedding_input` from `aimlab.sag.pipeline`. Chunk headings and
+bodies are separate inputs. Include `NATIVE_EMBEDDING_INPUT_VERSION` in a
+host's cache identity. For the built-in text budget, apply
+`aimlab.sag.core.adapters.truncate_for_embedding(text, max_tokens)` before
+hashing each input and record `embedding_formatter_version()` from the same
+module. This version identifies the truncation rule and tokenizer. With a
+positive limit the engine targets 90% of the limit using `cl100k_base` and
+keeps complete UTF-8 characters. When the vocabulary is unavailable it
+uses a conservative UTF-8 byte budget.
+
 The [rebuild helpers](src/aimlab/sag/vector_rebuild.py) require normal storage
 mode. Verification covers both chunk fields, both event fields, the entity
 vector and the relation vector. A missing role fails verification even when
@@ -137,10 +273,18 @@ contain the other. In the default layout, pass the original configuration
 with `data_dir/lancedb` to `discard_vector_generation`. Hosts with custom
 layouts manage local directory retirement themselves.
 
-For Elasticsearch, keep `_source` enabled for all declared fields. A first
-write needs a known embedding width or at least one valid vector to establish
-the mapping. After that, individual vector fields may be null. Searches and
-refreshes report partial shard failures to the caller.
+When provisioning server indexes with `DataEngine.init_schema()`, set
+`embedding.schema_dimensions` (`EMBEDDING_SCHEMA_DIMENSIONS`) to the vector
+width returned by your model. Missing widths are reported before table
+creation. Existing complete indexes and local LanceDB can be opened without
+that setting. The request parameter `request_dimensions` is independent.
+
+For Elasticsearch, keep `_source` enabled for all declared fields. Direct
+adapter writes need a known width or at least one valid vector to establish
+the mapping. After that, individual vector fields may be null. Before taking
+a rollback snapshot or looking up document routing for deletion, the engine
+refreshes the affected index. Searches and refreshes report partial shard
+failures to the caller.
 
 In `read_vector_batches`, use vector column names for both `fields` and
 `required_fields`. The latter omits rows with nulls in the named columns.
@@ -160,6 +304,10 @@ in the image block's [`metadata["image_enrichment"]`](src/aimlab/sag/modules/loa
 For image retrieval, write vectors explicitly with [ImageIndex](src/aimlab/sag/multimodal/index.py)
 on LanceDB, pgvector, Elasticsearch or OceanBase. Its methods are synchronous.
 Use a worker thread in async services.
+Within a publication, `ImageIndex.merge` identifies an asset by its directory
+and relative image path. A retry can update its URL, fingerprint and vector.
+Other images remain available unless you pass `replace=True` to replace the
+publication. Use `keep` to retain unchanged assets during replacement.
 With a multimodal model such as `qwen3-vl-embedding`, search by text, image or both.
 
 ```python

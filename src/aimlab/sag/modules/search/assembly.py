@@ -13,6 +13,7 @@ from typing import Any, cast
 
 from pydantic import JsonValue
 
+from aimlab.sag._table_location import table_location
 from aimlab.sag.modules.search._util import _record_id
 from aimlab.sag.modules.search.graph import GraphCollector
 from aimlab.sag.modules.search.planning import SearchExecutionPlan
@@ -62,17 +63,26 @@ class ResultHydrator:
         self.repositories = repositories
 
     @staticmethod
+    def _rank_metadata(
+        components: Mapping[str, float], *, llm_rank_only: bool
+    ) -> dict[str, JsonValue]:
+        # Similarity thresholds need the winning event's vector score even
+        # when the ranker returns only an order or a reciprocal rank sum.
+        if not llm_rank_only and "rrf" not in components:
+            return {}
+        metadata: dict[str, JsonValue] = {"score_source": "llm" if llm_rank_only else "rrf"}
+        if "vector" in components:
+            metadata["vector_score"] = components["vector"]
+        return metadata
+
+    @staticmethod
     def _chunk_metadata(row: Mapping[str, Any], **base: JsonValue) -> dict[str, JsonValue]:
         metadata = dict(base)
         if row.get("chunk_type") is not None:
             metadata["chunk_type"] = cast(JsonValue, row.get("chunk_type"))
         if row.get("references") is not None:
             metadata["references"] = cast(JsonValue, row.get("references"))
-        extra_data = row.get("extra_data")
-        if isinstance(extra_data, Mapping):
-            for key in ("record_group_id", "table_index", "cell_range", "sheet_name"):
-                if extra_data.get(key) is not None:
-                    metadata[key] = cast(JsonValue, extra_data[key])
+        metadata.update(table_location(row.get("extra_data")))
         return metadata
 
     async def events(
@@ -81,6 +91,7 @@ class ResultHydrator:
         scores: Mapping[str, float],
         *,
         components: Mapping[str, Mapping[str, float]] | None = None,
+        llm_rank_only: bool = False,
     ) -> tuple[SearchHit, ...]:
         rows = await self.repositories.events.get_events_by_ids(event_ids)
         record_map = {
@@ -101,7 +112,12 @@ class ResultHydrator:
                 content=str(
                     record_map[event_id].get("content") or record_map[event_id].get("summary") or ""
                 ),
-                metadata={"scores": cast(JsonValue, dict(score_components.get(event_id, {})))},
+                metadata={
+                    "scores": cast(JsonValue, dict(score_components.get(event_id, {}))),
+                    **self._rank_metadata(
+                        score_components.get(event_id, {}), llm_rank_only=llm_rank_only
+                    ),
+                },
                 chunk_id=str(record_map[event_id].get("chunk_id") or "") or None,
             )
             for event_id in event_ids
@@ -112,6 +128,9 @@ class ResultHydrator:
         self,
         event_ids: list[str],
         scores: Mapping[str, float],
+        *,
+        components: Mapping[str, Mapping[str, float]] | None = None,
+        llm_rank_only: bool = False,
     ) -> tuple[SearchHit, ...]:
         event_rows = await self.repositories.events.get_events_by_ids(
             event_ids,
@@ -154,7 +173,13 @@ class ResultHydrator:
                     score=scores.get(best_event),
                     title=str(row.get("heading") or "") or None,
                     content=str(row.get("content") or ""),
-                    metadata=self._chunk_metadata(row, event_ids=cast(JsonValue, linked_events)),
+                    metadata=self._chunk_metadata(
+                        row,
+                        event_ids=cast(JsonValue, linked_events),
+                        **self._rank_metadata(
+                            (components or {}).get(best_event, {}), llm_rank_only=llm_rank_only
+                        ),
+                    ),
                 )
             )
         logger.info(

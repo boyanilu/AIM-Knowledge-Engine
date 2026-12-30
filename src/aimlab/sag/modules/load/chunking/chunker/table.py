@@ -34,6 +34,20 @@ class MarkdownTableChunker(BaseBlockChunker):
             "table_format": "markdown",
             "source_format": block.metadata.get("source_format", "markdown"),
         }
+
+        def row_metadata(index: int) -> dict:
+            bounds = common.get("cell_range")
+            # Projected records can contain synthetic context rows. Only flat
+            # tables have a one-to-one correspondence with worksheet rows.
+            if "record_group_id" in common or not isinstance(bounds, dict):
+                return common
+            first = bounds.get("row_start")
+            last = bounds.get("row_end")
+            if not isinstance(first, int) or not isinstance(last, int) or first + index > last:
+                return common
+            row = first + index
+            return {**common, "cell_range": {**bounds, "row_start": row, "row_end": row}}
+
         sections = [
             SectionDraft(
                 order_index=order_start,
@@ -43,7 +57,7 @@ class MarkdownTableChunker(BaseBlockChunker):
                 raw_content=header_raw,
                 section_type=BlockType.TABLE.value,
                 metadata={
-                    **common,
+                    **row_metadata(0),
                     "role": "table_header",
                     "row_index": 0,
                     "start_index": block.start_index,
@@ -69,7 +83,7 @@ class MarkdownTableChunker(BaseBlockChunker):
                     raw_content=row,
                     section_type=BlockType.TABLE.value,
                     metadata={
-                        **common,
+                        **row_metadata(output_row_index),
                         "role": "table_row",
                         "row_index": output_row_index,
                         "start_index": row_start,

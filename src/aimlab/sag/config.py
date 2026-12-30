@@ -87,6 +87,14 @@ class RelationalConfig(BaseModel):
         return self
 
 
+def normalize_es_host(host: str) -> str:
+    """Lowercase an explicit HTTP scheme without changing the hostname or path."""
+    scheme, separator, endpoint = host.partition("://")
+    if separator and scheme.lower() in {"http", "https"}:
+        return f"{scheme.lower()}://{endpoint}"
+    return host
+
+
 class _ElasticsearchConnectionConfig(BaseModel):
     """Shared Elasticsearch connection fields for the typed vector configuration."""
 
@@ -100,6 +108,11 @@ class _ElasticsearchConnectionConfig(BaseModel):
     ca_certs: str | None = None
     client_cert: str | None = None
     client_key: str | None = Field(default=None, repr=False)
+
+    @field_validator("hosts")
+    @classmethod
+    def _normalize_hosts(cls, hosts: list[str]) -> list[str]:
+        return [normalize_es_host(host) for host in hosts]
 
     @model_validator(mode="after")
     def _validate_tls(self) -> _ElasticsearchConnectionConfig:
@@ -428,7 +441,7 @@ class EngineConfig(BaseModel):
     entity_types: list[EntityTypeConfig] | None = None
     # 实体类型播种模式:
     # - "append"(默认):保留库中已有全局类型,逐个追加新类型(只加新的);
-    # - "replace":先清空 scope="global" 的全部实体类型,再按 entity_types 精确播种。
+    # - "replace":按 entity_types 精确设置启用的全局类型。None 保持原集合，[] 停用全部。
     #   用于复现外部基准(如 SAG-Benchmark)需要与目标 entity_types 集合完全一致的场景。
     entity_types_mode: Literal["append", "replace"] = "append"
 

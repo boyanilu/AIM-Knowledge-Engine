@@ -261,6 +261,7 @@ async def test_litellm_extraction_request_requires_all_event_fields(monkeypatch,
     async def complete(**kwargs):
         assert "provider_response_schema" not in kwargs
         assert "validate_response_schema" not in kwargs
+        assert kwargs["timeout"] == 2.25
         provider_schema = kwargs["response_format"]["json_schema"]["schema"]
         # 模拟服务端对实际请求的 strict required 检查，包括递归事件的 $defs。
         for name, definition in [("root", provider_schema), *provider_schema["$defs"].items()]:
@@ -287,6 +288,7 @@ async def test_litellm_extraction_request_requires_all_event_fields(monkeypatch,
         [LLMMessage(role=LLMRole.USER, content="Return JSON")],
         response_schema=schema,
         provider_response_schema=provider_schema,
+        timeout=2.25,
     )
     assert result == payload
 

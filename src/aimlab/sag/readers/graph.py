@@ -7,11 +7,11 @@ from datetime import datetime
 from decimal import Decimal
 from typing import NamedTuple
 
-from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy import and_, case, func, literal, or_, select
 
 from aimlab.sag.db.models import Entity, EventEntity, SourceEvent
 
-from ._scope import PublishedQueries, any_id, check_limit, same_id
+from ._scope import PublishedQueries, any_id, check_limit, literal_match, same_id
 
 
 class GraphEvent(NamedTuple):
@@ -124,16 +124,19 @@ class GraphQueries(PublishedQueries):
             .join(Entity, same_id(Entity.id, EventEntity.entity_id))
             .where(scope, same_id(Entity.data_source_id, SourceEvent.data_source_id))
         )
+        created_time = self._time_key(SourceEvent.created_time)
         position = (
             func.row_number()
             .over(
                 partition_by=(SourceEvent.data_source_id, SourceEvent.source_id),
-                order_by=(SourceEvent.rank.asc(), SourceEvent.created_time.desc(), SourceEvent.id),
+                order_by=(SourceEvent.rank.asc(), created_time.desc(), SourceEvent.id),
             )
             .label("position")
         )
         ranked = (
-            select(*_event_columns(with_content=False), SourceEvent.created_time, position)
+            select(
+                *_event_columns(with_content=False), created_time.label("created_time"), position
+            )
             .where(scope)
             .subquery()
         )
@@ -165,15 +168,20 @@ class GraphQueries(PublishedQueries):
                 same_id(Entity.data_source_id, SourceEvent.data_source_id),
                 self._events(point=True),
             )
-            .order_by(EventEntity.weight.desc(), EventEntity.created_time.asc(), EventEntity.id)
+            .order_by(
+                EventEntity.weight.desc(), self._time_key(EventEntity.created_time), EventEntity.id
+            )
             .limit(limit)
         )
         return [Association(*row) for row in await self._session.execute(stmt)]
 
     async def entities(
-        self, *, limit: int, types: Collection[str] | None = None
+        self, *, limit: int, types: Collection[str] | None = None, name: str | None = None
     ) -> list[RankedEntity]:
+        """Filter scoped entities by literal name and rank exact matches before substrings."""
         check_limit(limit)
+        if name is not None and not name.strip():
+            return []
         heat = (
             select(
                 EventEntity.entity_id,
@@ -185,20 +193,20 @@ class GraphQueries(PublishedQueries):
             .group_by(EventEntity.entity_id, SourceEvent.data_source_id)
             .subquery()
         )
-        stmt = (
-            select(Entity.id, Entity.name, Entity.type, Entity.description, heat.c.heat)
-            .join(
-                heat,
-                and_(
-                    same_id(Entity.id, heat.c.entity_id),
-                    same_id(Entity.data_source_id, heat.c.data_source_id),
-                ),
-            )
-            .order_by(heat.c.heat.desc(), Entity.name, Entity.id)
-            .limit(limit)
+        stmt = select(Entity.id, Entity.name, Entity.type, Entity.description, heat.c.heat).join(
+            heat,
+            and_(
+                same_id(Entity.id, heat.c.entity_id),
+                same_id(Entity.data_source_id, heat.c.data_source_id),
+            ),
         )
         if types:
             stmt = stmt.where(Entity.type.in_(types))
+        if name is not None:
+            matches = await literal_match(self._session, Entity.name, name)
+            exact = await literal_match(self._session, Entity.name, name, exact=True)
+            stmt = stmt.where(matches).order_by(case((exact, 0), else_=1))
+        stmt = stmt.order_by(heat.c.heat.desc(), Entity.name, Entity.id).limit(limit)
         return [RankedEntity(*row) for row in await self._session.execute(stmt)]
 
     async def context(self, entity_id: str, *, limit: int) -> list[EventText]:
@@ -212,7 +220,7 @@ class GraphQueries(PublishedQueries):
                 same_id(Entity.data_source_id, SourceEvent.data_source_id),
                 self._events(),
             )
-            .order_by(SourceEvent.created_time.desc(), SourceEvent.id)
+            .order_by(self._time_key(SourceEvent.created_time).desc(), SourceEvent.id)
             .limit(limit)
         )
         return [EventText(*row) for row in await self._session.execute(stmt)]

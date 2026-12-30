@@ -230,7 +230,9 @@ async def test_only_admitted_writers_recreate_a_retired_range(engine, isolation)
     )
     await store.begin_delete_data_source(deletion)
     claim = await store.claim(deletion)
-    kwargs = {"execution_attempt": claim.state.attempts} if isolation else {}
+    kwargs = {"execution_attempt": claim.state.attempts}
+    with pytest.raises(OperationConflictError):
+        await store.prepare_delete(deletion)
     await store.prepare_delete(deletion, **kwargs)
     await store.mark_delete_vectors_complete(deletion, **kwargs)
     await store.delete_relations(deletion, **kwargs)

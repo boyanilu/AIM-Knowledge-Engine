@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -55,6 +56,7 @@ class _SearchExecutionState:
     seen_event_ids: set[str] = field(default_factory=set)
     event_score_cache: dict[str, float] = field(default_factory=dict)
     event_score_components: dict[str, dict[str, float]] = field(default_factory=dict)
+    llm_rank_only: bool = False
     recall_channels: dict[str, list[str]] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
     stage_stats: dict[str, Any] = field(default_factory=dict)
@@ -163,7 +165,7 @@ class BaseGraphSearchExecutor:
 
         Args:
             entity_ids: 本跳通过 ``_expand_entities_for_hop`` 扩展出的新实体 id 列表。
-            total_event_limit: 本跳最多取回的关系行总数（对应 ``plan.graph.events_per_hop``）。
+            total_event_limit: 本跳去重后的事项总配额（对应 ``plan.graph.events_per_hop``）。
 
         Returns:
             ``event_relations``：实体→事项的关系行列表，
@@ -630,11 +632,17 @@ class BaseGraphSearchExecutor:
                 # 低于阈值的事项不进入下一跳，避免图扩展沿低相关路径蔓延。
                 if plan.graph.event_threshold is not None and score < plan.graph.event_threshold:
                     continue
+                if event_id in next_scores and score <= next_scores[event_id]:
+                    continue
                 next_scores[event_id] = score
                 event_rows[event_id] = row
 
             # 更新 frontier 为本跳扩展出的新事项，供下一跳继续扩展。
             frontier = _sort_scores(next_scores)
+            if plan.executor == "production":
+                # Per-entity quotas round up. Apply the shared cap only after
+                # deduplication, in descending score order with ID as tie-breaker.
+                frontier = frontier[:total_event_limit]
             for event_id in frontier:
                 score = next_scores[event_id]
                 state.seen_event_ids.add(event_id)
@@ -722,7 +730,10 @@ class BaseGraphSearchExecutor:
         for candidate_id in candidate_ids:
             score = state.event_score_components.get(candidate_id, {}).get("vector", 0.0)
             if not score:
-                score = state.candidates.pool_score(candidate_id) or 0.0
+                pooled_score = state.candidates.pool_score(candidate_id)
+                if pooled_score is not None:
+                    score = pooled_score
+                    state.event_score_components.setdefault(candidate_id, {})["vector"] = score
             vector_scores[candidate_id] = score
         candidate_limit = plan.ranking.candidate_limit or len(vector_scores)
         coarse_ids = _sort_scores(vector_scores)[:candidate_limit]
@@ -773,9 +784,9 @@ class BaseGraphSearchExecutor:
         ordered_ids = [event_id for event_id in coarse_ids if event_id in record_map]
         # LLM ranking cannot change the order of a singleton and this ranker treats
         # an empty model result as invalid, so it cannot legitimately filter the
-        # candidate either.  Keep the deterministic recall score instead of adding
-        # latency and a provider-shaped-output failure point.
-        if method == "llm" and len(ordered_ids) == 1:
+        # candidate either. Keep the deterministic recall score unless the caller
+        # explicitly requested a selection step.
+        if method == "llm" and len(ordered_ids) == 1 and not plan.selection.enabled:
             event_id = ordered_ids[0]
             logger.info("[BASE][LLM挑选] 候选=1, 跳过模型排序")
             return (
@@ -793,16 +804,21 @@ class BaseGraphSearchExecutor:
                 )
                 component = "rerank"
             elif method == "llm":
-                ranked_ids, scores = await self._llm_rank(
-                    state.rewritten_query or request.query,
-                    ordered_ids,
-                    record_map,
-                    plan,
-                    state,
-                    llm_prompt_name=llm_prompt_name,
-                    llm_text_fields=llm_text_fields,
-                    strict_llm_rank_empty=strict_llm_rank_empty,
-                )
+                async with asyncio.timeout(plan.ranking.timeout_seconds) as budget:
+                    ranked_ids, scores = await self._llm_rank(
+                        state.rewritten_query or request.query,
+                        ordered_ids,
+                        record_map,
+                        plan,
+                        state,
+                        deadline=budget.when(),
+                        llm_prompt_name=llm_prompt_name,
+                        llm_text_fields=llm_text_fields,
+                        strict_llm_rank_empty=strict_llm_rank_empty,
+                    )
+                if budget.expired():
+                    # A provider may have returned a result during cancellation.
+                    raise TimeoutError
                 component = "llm"
             elif method == "jev":
                 ranked_ids, scores = await self._jev_rank(
@@ -872,6 +888,7 @@ class BaseGraphSearchExecutor:
                     "fallback_reason": f"{exc.code}",
                 },
             )
+        state.llm_rank_only = component == "llm" and not scores
         for event_id, score in scores.items():
             state.event_score_components.setdefault(event_id, {})[component] = score
         return ranked_ids, scores, {"method": method, "fallback_reason": None}
@@ -884,6 +901,7 @@ class BaseGraphSearchExecutor:
         plan: SearchExecutionPlan,
         state: _SearchExecutionState,
         *,
+        deadline: float | None = None,
         llm_prompt_name: str | None = None,
         llm_text_fields: str | None = None,
         strict_llm_rank_empty: bool | None = None,
@@ -895,6 +913,8 @@ class BaseGraphSearchExecutor:
         打分契约（默认模板）返回 LLM 自带分数。
         """
         limit = min(plan.ranking.rerank_top_n or len(event_ids), len(event_ids))
+        if plan.selection.enabled and plan.selection.max_candidates is not None:
+            limit = min(limit, plan.selection.max_candidates)
         event_ids = event_ids[:limit]
         atomic_variant = plan.resolved_strategy == "atomic"
         if llm_prompt_name is None:
@@ -1032,13 +1052,28 @@ class BaseGraphSearchExecutor:
                 "required": ["results"],
                 "additionalProperties": False,
             }
+        if plan.selection.enabled and plan.selection.custom_prompt:
+            # The selection uses the same indexed candidates and response schema
+            # as ranking. Append the instruction literally after template rendering.
+            messages[-1].content = f"{messages[-1].content}\n\n{plan.selection.custom_prompt}"
         logger.info("[BASE][LLM挑选] template=%s, 候选=%d", template_name, len(event_ids))
+        call_options: dict[str, Any] = {}
+        if deadline is not None:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise TimeoutError
+            # On coarse clocks, subtracting the same tick used to set the
+            # deadline can round a fractional budget slightly above its cap.
+            if plan.ranking.timeout_seconds is not None:
+                remaining = min(remaining, plan.ranking.timeout_seconds)
+            call_options["timeout"] = remaining
         try:
             response = _response_dict(
                 await self.llm.chat_with_schema(
                     messages,
                     response_schema=schema,
                     structured_output_mode=plan.structured_output_mode,
+                    **call_options,
                 )
             )
         except Exception as exc:
@@ -1168,7 +1203,12 @@ class BaseGraphSearchExecutor:
         state: _SearchExecutionState,
     ) -> tuple[SearchHit, ...]:
         # 事项去重到 chunk 后数量会缩水（父事项无 chunk_id、多事项同 chunk），需要补齐到 top_k。
-        chunks = await self._hydrator.chunks_from_events(final_event_ids, scores)
+        chunks = await self._hydrator.chunks_from_events(
+            final_event_ids,
+            scores,
+            components=state.event_score_components,
+            llm_rank_only=state.llm_rank_only,
+        )
         deficit = plan.top_k - len(chunks)
         if deficit <= 0:
             return chunks
@@ -1185,6 +1225,8 @@ class BaseGraphSearchExecutor:
                 await self._hydrator.chunks_from_events(
                     final_event_ids + extra_event_ids,
                     scores,
+                    components=state.event_score_components,
+                    llm_rank_only=state.llm_rank_only,
                 )
             )[: plan.top_k]
             logger.info(

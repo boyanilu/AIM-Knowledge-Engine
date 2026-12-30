@@ -14,7 +14,7 @@ from elasticsearch import AsyncElasticsearch
 from elasticsearch.exceptions import NotFoundError
 
 from aimlab.sag._safe_error import safe_error_summary, safe_error_type
-from aimlab.sag.config import ES_NAMESPACE_PATTERN
+from aimlab.sag.config import ES_NAMESPACE_PATTERN, normalize_es_host
 from aimlab.sag.core.storage.index_schemas import StorageMode
 from aimlab.sag.exceptions import ConfigError, StorageError, StorageModeError
 from aimlab.sag.utils import get_logger
@@ -101,9 +101,10 @@ class ElasticsearchClient:
         raw_hosts = config.hosts if isinstance(config.hosts, list) else [config.hosts]
 
         self.hosts = []
-        for host in raw_hosts:
-            if not host.startswith("http://") and not host.startswith("https://"):
-                self.hosts.append(f"{config.scheme}://{host}")
+        for raw_host in raw_hosts:
+            host = normalize_es_host(raw_host)
+            if not host.startswith(("http://", "https://")):
+                self.hosts.append(f"{config.scheme.lower()}://{host}")
             else:
                 self.hosts.append(host)
 
@@ -368,13 +369,17 @@ class ElasticsearchClient:
             logger.error("索引文档失败", extra={"error_type": safe_error_type(e)})
             raise StorageError(safe_error_summary(e, label="索引文档失败")) from e
 
-    async def refresh_indexes(self, indexes: Sequence[str]) -> None:
+    async def refresh_indexes(self, indexes: Sequence[str], *, allow_missing: bool = False) -> None:
         """Make completed writes searchable without exposing the raw ES client upstream."""
         targets = tuple(dict.fromkeys(self._physical_index(name) for name in indexes))
         if not targets:
             return
         try:
-            response = await self.client.indices.refresh(index=",".join(targets))
+            index = ",".join(targets)
+            if allow_missing:
+                response = await self.client.indices.refresh(index=index, ignore_unavailable=True)
+            else:
+                response = await self.client.indices.refresh(index=index)
             _require_complete(response)
         except Exception as exc:
             logger.error(

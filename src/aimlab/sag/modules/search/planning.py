@@ -9,7 +9,7 @@ from typing import Any, Literal, TypeVar
 from pydantic import ConfigDict
 
 from aimlab.sag.core.adapters import Capability
-from aimlab.sag.modules.search.profiles import SearchProfile
+from aimlab.sag.modules.search.profiles import SearchExecutorKind, SearchProfile
 from aimlab.sag.modules.search.registry import SearchProfileRegistry
 from aimlab.sag.pipeline.errors import SearchPlanError
 from aimlab.sag.pipeline.options import (
@@ -279,8 +279,12 @@ class SearchPlanResolver:
             unsupported.append("query.normalization=True")
         if graph.enabled and not policy.allow_graph:
             unsupported.append("graph.enabled=True")
-        if selection.enabled and not policy.allow_selection:
-            unsupported.append("selection.enabled=True")
+        if selection.enabled:
+            builtin = profile.executor in {SearchExecutorKind.PRODUCTION, SearchExecutorKind.ATOMIC}
+            if not policy.allow_selection or (builtin and ranking.method != "llm"):
+                unsupported.append("selection.enabled=True")
+            if builtin and selection.include_selection_rationale:
+                unsupported.append("selection.include_selection_rationale=True")
         if recall.candidate_pool_size and not policy.allow_candidate_pool:
             unsupported.append("recall.candidate_pool_size")
         if unsupported:

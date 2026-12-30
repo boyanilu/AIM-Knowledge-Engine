@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import String, and_, cast, false, func, literal, or_, select, tuple_, type_coerce
 from sqlalchemy.dialects.mysql import BINARY
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import BindParameter, ColumnElement
 
@@ -45,6 +46,34 @@ def check_limit(limit: int) -> None:
     # SQLite interprets a negative LIMIT as an unbounded query.
     if not isinstance(limit, int) or limit < 0:
         raise InvalidInputError("Read limit must be a nonnegative integer")
+
+
+def _register_casefold(connection: Connection) -> None:
+    # Readers can be bound to an existing host session, outside SAG's engine
+    # factory. Install once per physical SQLite connection, including pooled ones.
+    if not connection.info.get("aimlab_casefold"):
+        dbapi: Any = connection.connection.dbapi_connection
+        dbapi.create_function(
+            "aimlab_casefold",
+            1,
+            lambda value: value.casefold() if value is not None else None,
+            deterministic=True,
+        )
+        connection.info["aimlab_casefold"] = True
+
+
+async def literal_match(
+    session: AsyncSession, column: Any, pattern: str, *, exact: bool = False
+) -> Any:
+    """Case-insensitive literal matching before ordering and limiting results."""
+    if session.get_bind().dialect.name == "sqlite":
+        connection = await session.connection()
+        await connection.run_sync(_register_casefold)
+        folded = func.aimlab_casefold(column)
+        needle = pattern.casefold()
+        return folded == needle if exact else func.instr(folded, needle) > 0
+    needle = pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return column.ilike(needle if exact else f"%{needle}%", escape="\\")
 
 
 def visible_generation(
@@ -125,6 +154,13 @@ class PublishedQueries:
                 if not ids:
                     continue
             self._sources[partition] = tuple(ids) if ids is not None else None
+
+    def _time_key(self, value: Any) -> Any:
+        # SQLite CURRENT_TIMESTAMP omits the ORM's zero fraction. Strip only
+        # that spelling so real microseconds remain part of the sort key.
+        if self._session.get_bind().dialect.name == "sqlite":
+            return func.replace(value, ".000000", "")
+        return value
 
     def _where(self, model: Any, *, point: bool = False) -> Any:
         if not self._sources:

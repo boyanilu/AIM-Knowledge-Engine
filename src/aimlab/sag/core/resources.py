@@ -171,9 +171,8 @@ def build_container(
 
     prompt_manager = PromptManager(language=getattr(config, "language", "zh"))
     llm = factories.create_llm(_provider(config, "llm"), config=getattr(config, "llm", None))
-    embedding = factories.create_embedding(
-        _provider(config, "embedding"), config=getattr(config, "embedding", None)
-    )
+    embedding_config = getattr(config, "embedding", None)
+    embedding = factories.create_embedding(_provider(config, "embedding"), config=embedding_config)
     rerank = _build_rerank(config, prompt_manager, governor, adapters)
     vlm_config = getattr(config, "vlm", None)
     vlm = (
@@ -206,7 +205,11 @@ def build_container(
         llm = LimitedLLMAdapter(llm, governor)
         if vlm is not None:
             vlm = LimitedLLMAdapter(vlm, governor)
-        embedding = LimitedEmbeddingAdapter(embedding, governor)
+        embedding = LimitedEmbeddingAdapter(
+            embedding,
+            governor,
+            schema_dimensions=getattr(embedding_config, "schema_dimensions", None),
+        )
         vector = LimitedVectorStore(vector, governor)
     return ResourceContainer(
         llm=llm,

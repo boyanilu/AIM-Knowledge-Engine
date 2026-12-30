@@ -14,7 +14,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy import select
@@ -24,7 +24,9 @@ from aimlab.sag._safe_error import safe_error_type
 from aimlab.sag.db import Entity, EventEntity, SourceEvent
 from aimlab.sag.db.models import EntityType as DBEntityType
 from aimlab.sag.exceptions import ConfigError
+from aimlab.sag.modules.extract.artifacts import persistent_event
 from aimlab.sag.modules.extract.config import ExtractConfig
+from aimlab.sag.modules.extract.schema import normalized_entity_name
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("extract.parser")
@@ -85,7 +87,7 @@ class ResultParser:
         all_events = []
         for item_data in raw_items:
             events = self._parse_item_recursive(
-                item_data,
+                persistent_event(item_data),
                 index_map,
                 context,
                 parent_id=None,
@@ -96,7 +98,13 @@ class ResultParser:
         return all_events
 
     def bind_artifact(
-        self, passes, current_sections, context: ParseContext, *, ground_tables: bool = False
+        self,
+        passes,
+        current_sections,
+        context: ParseContext,
+        *,
+        ground_tables: bool = False,
+        issue_counts: dict[str, int] | None = None,
     ) -> list[SourceEvent]:
         """Bind each request pass independently; never carry old storage identities."""
         from types import SimpleNamespace
@@ -138,7 +146,9 @@ class ResultParser:
                 (getattr(item, "extra_data", None) or {}).get("record_group_id") for item in inputs
             ):
                 grounded, _ = retain_numerically_grounded_events(
-                    bound, evidence_texts=(item.content for item in inputs)
+                    bound,
+                    evidence_texts=(item.content for item in inputs),
+                    issue_counts=issue_counts,
                 )
                 bound = list(grounded)
             events.extend(bound)
@@ -169,9 +179,6 @@ class ResultParser:
         if not item_data.get("is_valid", True):
             logger.info("过滤无效事项")
             return []
-
-        # reason 仅用于给模型思考空间 + 审计，不落库；持久化前剥离。
-        item_data = {k: v for k, v in item_data.items() if k != "reason"}
 
         # 解析 references
         ref_indices = item_data.get("references", [])
@@ -380,7 +387,7 @@ class ResultParser:
         """构建实体缓存键"""
         return (
             entity_data.get("type", ""),
-            entity_data.get("name", "").strip().lower(),
+            normalized_entity_name(entity_data.get("name", "")),
         )
 
     def _merge_descriptions(self, descriptions: list[str]) -> str:
@@ -407,11 +414,10 @@ class ResultParser:
         Returns:
             Entity 对象，如果实体类型无效或名称无效则返回 None
         """
-        entity_name = entity_data.get("name", "").strip()
-        if len(entity_name) <= 1:
+        normalized_name = normalized_entity_name(entity_data.get("name", ""))
+        if not normalized_name:
             return None
 
-        normalized_name = entity_name.lower()
         if session is not None:
             return await self._get_or_create_entity_in_session(
                 entity_data,
@@ -817,9 +823,12 @@ class EntityValueParser:
                 compact_result["raw"] = text
                 return compact_result
 
+        # A four-digit metric can be a quantity. Explicit year expressions and
+        # complete dates still take the date path.
+        number_first = entity_type == "metric" and not re.fullmatch(r"\d{4}\s*年", text)
         parsers = [
-            self._parse_datetime,
-            self._parse_number,
+            self._parse_number if number_first else self._parse_datetime,
+            self._parse_datetime if number_first else self._parse_number,
             self._parse_enum,
             self._parse_bool,
         ]
@@ -865,6 +874,7 @@ class EntityValueParser:
         force_float: bool = False,
     ) -> dict[str, Any] | None:
         """解析数值类型"""
+        text = re.sub(r"(?<=[万亿])\s+(?=元$)", "", text)
         configured_unit = _value_constraints.get("unit") if _value_constraints else None
         if configured_unit:
             unit_match_result = self._try_parse_with_unit(
@@ -957,10 +967,7 @@ class EntityValueParser:
 
     def _parse_chinese_number(self, text: str) -> dict[str, Any] | None:
         """解析中文数字"""
-        if len(text) > 6:
-            return None
-
-        pattern = r"^([一二三四五六七八九十百千万亿兆]+)$"
+        pattern = r"^([零一二三四五六七八九十百千万亿兆]+)$"
         match = re.match(pattern, text)
 
         if not match:
@@ -983,107 +990,70 @@ class EntityValueParser:
         force_int: bool = False,
         force_float: bool = False,
     ) -> dict[str, Any] | None:
-        """智能单位匹配解析"""
-        quantifiers = ["个", "件", "条", "项", "批", "次", "笔", "单", "组"]
+        """Separate quantity and unit before converting to the requested scale."""
+        money_units = {"元": 0, "万元": 4, "亿元": 8}
+        unit = r"[万亿]?元" if configured_unit in money_units else re.escape(configured_unit)
+        arabic = r"[+-]?[\d,.]+(?:e[+-]?\d+)?"
+        chinese = r"[零一二三四五六七八九十百千万亿兆]+?"
+        match = re.fullmatch(
+            rf"({arabic}|{chinese})\s*[个件条项批次笔单组]?\s*({unit})", text, re.IGNORECASE
+        )
+        if not match:
+            return None
 
-        for quantifier in quantifiers + [""]:
-            pattern = rf"^([+-]?[\d,.]+(?:e[+-]?\d+)?){quantifier}{re.escape(configured_unit)}$"
-            match = re.match(pattern, text, re.IGNORECASE)
-
-            if match:
-                number_str = match.group(1).replace(",", "")
-                try:
-                    if force_int:
-                        if "." in number_str or "e" in number_str.lower():
-                            continue
-                        integer_value = int(number_str)
-                        return {
-                            "type": "int",
-                            "value": integer_value,
-                            "unit": configured_unit,
-                            "confidence": 0.95,
-                        }
-                    elif force_float:
-                        float_value = float(number_str)
-                        return {
-                            "type": "float",
-                            "value": float_value,
-                            "unit": configured_unit,
-                            "confidence": 0.95,
-                        }
-                    else:
-                        if "." in number_str or "e" in number_str.lower():
-                            float_value = float(number_str)
-                            return {
-                                "type": "float",
-                                "value": float_value,
-                                "unit": configured_unit,
-                                "confidence": 0.95,
-                            }
-                        else:
-                            integer_value = int(number_str)
-                            return {
-                                "type": "int",
-                                "value": integer_value,
-                                "unit": configured_unit,
-                                "confidence": 0.95,
-                            }
-                except ValueError:
-                    continue
-
-            # 尝试中文数字
-            cn_pattern = (
-                rf"^([一二三四五六七八九十百千万亿兆]+){quantifier}{re.escape(configured_unit)}$"
+        quantity, source_unit = match.groups()
+        is_chinese = quantity[0] in self.CN_NUM_MAP
+        if is_chinese:
+            number = self._simple_chinese_to_num(quantity)
+            if number is None:
+                return None
+            value = Decimal(number)
+        else:
+            try:
+                value = Decimal(quantity.replace(",", ""))
+            except InvalidOperation:
+                return None
+        shift = (
+            money_units[source_unit] - money_units[configured_unit]
+            if configured_unit in money_units
+            else 0
+        )
+        if value.adjusted() + shift > 308:
+            return self._numeric_text_fallback(
+                text, configured_unit, warning_code="entity_numeric_conversion_overflow"
             )
-            cn_match = re.match(cn_pattern, text)
-
-            if cn_match:
-                cn_text = cn_match.group(1)
-                try:
-                    value = self._simple_chinese_to_num(cn_text)
-                    if value is not None:
-                        if force_float:
-                            return {
-                                "type": "float",
-                                "value": float(value),
-                                "unit": configured_unit,
-                                "confidence": 0.90,
-                            }
-                        else:
-                            return {
-                                "type": "int",
-                                "value": value,
-                                "unit": configured_unit,
-                                "confidence": 0.90,
-                            }
-                except Exception as e:
-                    logging.debug(
-                        "中文数字单位匹配失败: error_type=%s",
-                        safe_error_type(e),
-                    )
-                    continue
-
-        return None
+        if shift:
+            value = value.scaleb(shift)
+        fractional = value != value.to_integral_value()
+        if force_int and fractional:
+            return self._parse_text(text)
+        as_float = force_float or (not force_int and fractional)
+        return {
+            "type": "float" if as_float else "int",
+            "value": float(value) if as_float else int(value),
+            "unit": configured_unit,
+            "confidence": 0.90 if is_chinese else 0.95,
+        }
 
     def _simple_chinese_to_num(self, cn_text: str) -> int | None:
-        """简化的中文数字转换"""
-        total = 0
-        unit = 1
-
-        for char in reversed(cn_text):
-            num = self.CN_NUM_MAP.get(char)
-            if num is None:
-                return None
-
-            if num >= 10:
-                if num > unit:
-                    unit = num
-                else:
-                    unit *= num
-            else:
-                total += num * unit
-
-        return total if total > 0 else None
+        """Split around the largest place value, including an implicit one in 十."""
+        if not cn_text or len(cn_text) > 32:
+            return None
+        largest = max(cn_text, key=lambda char: self.CN_NUM_MAP[char])
+        scale = self.CN_NUM_MAP[largest]
+        if scale < 10:
+            return scale if len(cn_text) == 1 else None
+        coefficient, _, remainder = cn_text.rpartition(largest)
+        if scale < 10000 and largest in coefficient:
+            return None
+        if not coefficient and scale == 10:
+            high: int | None = 1
+        else:
+            high = self._simple_chinese_to_num(coefficient)
+        low = self._simple_chinese_to_num(remainder.removeprefix("零")) if remainder else 0
+        if high is None or low is None or low >= scale:
+            return None
+        return high * scale + low
 
     def _parse_datetime(
         self,
@@ -1149,49 +1119,16 @@ class EntityValueParser:
             except ValueError:
                 pass
 
-        # 仅年份
-        money_patterns = [
-            r"元",
-            r"美元",
-            r"USD",
-            r"\$",
-            r"¥",
-            r"万元",
-            r"亿元",
-            r"块",
-            r"角",
-            r"分",
-            r"块钱",
-            r"毛",
-            r"EUR",
-            r"£",
-            r"RMB",
-            r"CNY",
-            r"HKD",
-            r"/月",
-            r"/年",
-            r"/天",
-            r"/周",
-            r"每月",
-            r"每年",
-            r"起",
-            r"左右",
-            r"约",
-        ]
-        has_money_indicator = any(
-            re.search(pattern, text, re.IGNORECASE) for pattern in money_patterns
-        )
-
-        pattern_year = r"^(\d{4})(?:[^\d]|$)"
-        match = re.match(pattern_year, text_clean)
-        if match and not has_money_indicator:
-            year = int(match.group(1))
-            if 1970 <= year <= 2099:
-                try:
-                    dt = datetime(year, 1, 1)
-                    return {"type": "datetime", "value": dt, "unit": None, "confidence": 0.85}
-                except ValueError:
-                    pass
+        # Only a complete year expression can be a date. A numeric prefix such
+        # as 2000 in 2000.5kg must reach the measurement parser intact.
+        match = re.fullmatch(r"(\d{4})(?:\s*年)?", text)
+        if match and 1970 <= int(match.group(1)) <= 2099:
+            return {
+                "type": "datetime",
+                "value": datetime(int(match.group(1)), 1, 1),
+                "unit": None,
+                "confidence": 0.85,
+            }
 
         return None
 

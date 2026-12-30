@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 
 from aimlab.sag._safe_error import safe_error_summary
@@ -15,6 +16,11 @@ from aimlab.sag.modules.load.chunking import (
 )
 from aimlab.sag.modules.load.chunking.tabular import project_table_record_groups
 from aimlab.sag.modules.load.chunking.tokenizer import TokenizerTokenEstimator
+from aimlab.sag.modules.load.chunking.tokenizer.budget import (
+    fitting_prefix,
+    split_text,
+    text_budget,
+)
 from aimlab.sag.pipeline._utils import content_hash
 from aimlab.sag.pipeline.context import PipelineContext
 from aimlab.sag.pipeline.contracts import (
@@ -38,8 +44,16 @@ from aimlab.sag.pipeline.events import (
 )
 from aimlab.sag.pipeline.options import ChunkOptions, EmptyPolicy
 
-CHUNKER_IMPLEMENTATION_VERSION = "explicit-5-code-formula-html-table"
-TABLE_CHUNKER_IMPLEMENTATION_VERSION = "markdown-table-1"
+CHUNKER_IMPLEMENTATION_VERSION = "explicit-6-token-windows"
+TABLE_CHUNKER_IMPLEMENTATION_VERSION = "markdown-table-2"
+
+
+@dataclass(frozen=True, slots=True)
+class _UnitPart:
+    order: int
+    unit: ParsedUnit
+    rendered: str
+    raw: str
 
 
 class ChunkStage:
@@ -187,19 +201,23 @@ class ChunkStage:
         if options.strategy == "heading_strict":
             return self._chunk_document_heading_strict(self._heading_strict_blocks(blocks), options)
 
-        section_max_tokens = max(32, min(512, options.max_tokens // 4))
-        sections = await MarkdownArticleSectionBuilder(
-            section_max_tokens=section_max_tokens,
-        ).build_sections(doc, blocks)
-        drafts = MarkdownSourceChunkAssembler(
+        assembler = MarkdownSourceChunkAssembler(
             source_chunk_max_tokens=options.max_tokens,
-        ).assemble_chunks(doc, sections)
+            overlap_tokens=options.overlap_tokens,
+        )
+        sections = await MarkdownArticleSectionBuilder(
+            section_max_tokens=max(32, min(512, assembler.text_max_tokens // 4)),
+            source_chunk_max_tokens=assembler.text_max_tokens,
+        ).build_sections(doc, blocks)
+        drafts = assembler.assemble_chunks(doc, sections)
         estimator = TokenizerTokenEstimator()
         items: list[ChunkItem] = []
+        previous_text = ""
         for draft in drafts:
             if len(draft.content.strip()) < options.min_content_length and not draft.metadata.get(
                 "keep_if_short", False
             ):
+                previous_text = ""
                 continue
             # 从 pipeline 产出的 SectionDraft 构建 SectionItem 列表
             section_items: list[SectionItem] = []
@@ -247,22 +265,15 @@ class ChunkStage:
                     )
                 )
             content = draft.content
-            # 原子语义块（表格/图片/代码/公式）不参与 overlap，避免边界插入上一块尾巴。
-            no_overlap_types = {
-                BlockType.TABLE.value,
-                BlockType.IMAGE.value,
-                BlockType.CODE.value,
-                BlockType.FORMULA.value,
-            }
-            if (
-                options.strategy == "overlap"
-                and items
-                and options.overlap_tokens
-                and draft.chunk_type not in no_overlap_types
-                and items[-1].chunk_type not in no_overlap_types
-            ):
-                overlap = self._tail_by_tokens(items[-1].content, options.overlap_tokens, estimator)
-                content = f"{overlap}\n{content}" if overlap else content
+            # Mixed chunks may include images, code or formulas after an
+            # initial text section. Never carry these across a boundary.
+            if all(section.section_type == BlockType.TEXT.value for section in section_items):
+                overlap = self._overlap(previous_text, content, options, estimator)
+                previous_text = content
+                if overlap:
+                    content = f"{overlap}\n{content}"
+            else:
+                previous_text = ""
             items.append(
                 ChunkItem(
                     client_key=f"chunk-{len(items)}",
@@ -434,39 +445,54 @@ class ChunkStage:
                 code="invalid_chunk_strategy",
             )
 
-        groups: list[list[tuple[int, ParsedUnit, str]]] = []
-        current: list[tuple[int, ParsedUnit, str]] = []
-        current_tokens = 0
-        window_start: datetime | None = None
+        recording = isinstance(parsed, ParsedRecording)
+        body_budget = text_budget(options.max_tokens, options.overlap_tokens)
+        parts: list[_UnitPart] = []
         for order, unit in enumerate(parsed.units):
             rendered = self._render_unit(unit)
-            unit_tokens = estimator.estimate_tokens(rendered)
-            split_for_tokens = bool(current and current_tokens + unit_tokens > options.max_tokens)
-            split_for_time = False
-            if strategy == "time_window" and current and window_start and unit.timestamp:
-                split_for_time = (
-                    unit.timestamp - window_start
-                ).total_seconds() > options.time_window_seconds
-            if split_for_tokens or split_for_time:
-                groups.append(current)
-                current = []
-                current_tokens = 0
-                window_start = None
-            if not current:
-                window_start = unit.timestamp
-            current.append((order, unit, rendered))
-            current_tokens += unit_tokens
-        if current:
-            groups.append(current)
+            raw = unit.raw_content if unit.raw_content is not None else unit.content
+            # The complete source unit is persisted once in ChunkSet.units.
+            # A split fragment keeps the same reference and its own excerpt.
+            label_length = len(rendered) - len(unit.content)
+            for part in split_text(rendered, body_budget, estimator):
+                excerpt = raw if part == rendered else part[label_length:]
+                parts.append(_UnitPart(order, unit, part, excerpt))
+                label_length = max(0, label_length - len(part))
 
         items: list[ChunkItem] = []
-        for group in groups:
-            content = "\n".join(rendered for _, _, rendered in group).strip()
-            if len(content) < options.min_content_length:
+        previous: list[_UnitPart] = []
+        previous_body = ""
+        start = 0
+
+        def fits(size: int) -> bool:
+            if strategy == "time_window" and self._outside_window(
+                parts[start].unit,
+                parts[start + size - 1].unit,
+                options.time_window_seconds,
+                recording,
+            ):
+                return False
+            body = self._join_parts(parts[start : start + size]).strip()
+            budget = body_budget if previous else options.max_tokens
+            return estimator.estimate_tokens(body) <= budget
+
+        while start < len(parts):
+            size = max(1, fitting_prefix(len(parts) - start, fits))
+            group = parts[start : start + size]
+            start += size
+            body = self._join_parts(group).strip()
+            if len(body) < options.min_content_length:
+                previous, previous_body = [], ""
                 continue
+            overlap = self._overlap(previous_body, body, options, estimator)
+            content = f"{overlap}\n{body}" if overlap else body
+            # A tail can span multiple short utterances. Cite only the units
+            # whose text was actually included, without duplicating message IDs.
+            included = self._overlapping_parts(previous, overlap) + group
+            referenced = {part.order: part.unit for part in included}
             refs = tuple(
                 SourceReference(
-                    reference_type="time_range" if isinstance(parsed, ParsedRecording) else "unit",
+                    reference_type="time_range" if recording else "unit",
                     key=unit.unit_key,
                     order=order,
                     start_ms=unit.start_ms,
@@ -477,30 +503,67 @@ class ChunkStage:
                         "role": unit.role,
                     },
                 )
-                for order, unit, _ in group
+                for order, unit in referenced.items()
             )
             items.append(
                 ChunkItem(
                     client_key=f"chunk-{len(items)}",
                     rank=len(items),
                     content=content,
-                    raw_content="\n".join(
-                        (unit.raw_content if unit.raw_content is not None else unit.content)
-                        for _, unit, _ in group
-                    ),
-                    chunk_type="RECORDING" if isinstance(parsed, ParsedRecording) else "CHAT",
+                    raw_content=self._join_parts(group, raw=True),
+                    chunk_type="RECORDING" if recording else "CHAT",
                     references=refs,
                     token_count=estimator.estimate_tokens(content),
                     metadata={
                         "strategy": strategy,
-                        "start_time": self._iso(group[0][1].timestamp),
-                        "end_time": self._iso(group[-1][1].timestamp),
-                        "start_ms": group[0][1].start_ms,
-                        "end_ms": group[-1][1].end_ms,
+                        "start_time": self._iso(included[0].unit.timestamp),
+                        "end_time": self._iso(group[-1].unit.timestamp),
+                        "start_ms": included[0].unit.start_ms,
+                        "end_ms": group[-1].unit.end_ms,
+                        **(
+                            {"overlap_tokens": estimator.estimate_tokens(overlap)}
+                            if overlap
+                            else {}
+                        ),
                     },
                 )
             )
+            previous, previous_body = group, body
         return items
+
+    @staticmethod
+    def _join_parts(parts: list[_UnitPart], *, raw: bool = False) -> str:
+        return "".join(
+            ("\n" if index and part.order != parts[index - 1].order else "")
+            + (part.raw if raw else part.rendered)
+            for index, part in enumerate(parts)
+        )
+
+    @staticmethod
+    def _outside_window(first: ParsedUnit, unit: ParsedUnit, seconds: int, recording: bool) -> bool:
+        if recording and first.start_ms is not None and unit.start_ms is not None:
+            return unit.start_ms - first.start_ms > seconds * 1000
+        if first.timestamp is not None and unit.timestamp is not None:
+            return (unit.timestamp - first.timestamp).total_seconds() > seconds
+        # Do not bridge two different clocks when neither provides a shared
+        # origin. Fully undated messages continue to use the token budget.
+        return (recording and (first.start_ms is None) != (unit.start_ms is None)) or (
+            (first.timestamp is None) != (unit.timestamp is None)
+        )
+
+    @staticmethod
+    def _overlapping_parts(previous: list[_UnitPart], overlap: str) -> list[_UnitPart]:
+        if not overlap:
+            return []
+        remaining = len(overlap)
+        for index in range(len(previous) - 1, -1, -1):
+            text = previous[index].rendered
+            remaining -= len(text.rstrip() if index == len(previous) - 1 else text)
+            if index and previous[index - 1].order != previous[index].order:
+                remaining -= 1  # separator between units
+            if remaining <= 0:
+                return previous[index:]
+        return previous
 
     @staticmethod
     def _render_unit(unit: ParsedUnit) -> str:
@@ -512,18 +575,29 @@ class ChunkStage:
         return value.isoformat() if value else None
 
     @staticmethod
-    def _tail_by_tokens(text: str, max_tokens: int, estimator: TokenizerTokenEstimator) -> str:
-        low, high = 0, len(text)
-        best = len(text)
-        while low <= high:
-            mid = (low + high) // 2
-            candidate = text[mid:]
-            if estimator.estimate_tokens(candidate) <= max_tokens:
-                best = mid
-                high = mid - 1
-            else:
-                low = mid + 1
-        return text[best:]
+    def _overlap(
+        previous: str, content: str, options: ChunkOptions, estimator: TokenizerTokenEstimator
+    ) -> str:
+        if not previous or not options.overlap_tokens:
+            return ""
+        length = fitting_prefix(
+            len(previous),
+            lambda count: estimator.estimate_tokens(previous[-count:]) <= options.overlap_tokens,
+        )
+        if not length:
+            return ""
+        # Tokenization at the join may differ from the sum of the individual
+        # counts. Shrink the repeated tail only, preserving all new content.
+        if estimator.estimate_tokens(f"{previous[-length:]}\n{content}") > options.max_tokens:
+            length = fitting_prefix(
+                length,
+                lambda count: (
+                    estimator.estimate_tokens(previous[-count:]) <= options.overlap_tokens
+                    and estimator.estimate_tokens(f"{previous[-count:]}\n{content}")
+                    <= options.max_tokens
+                ),
+            )
+        return previous[-length:] if length else ""
 
     @staticmethod
     def _source_version(parsed: ParsedSource) -> str:

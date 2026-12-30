@@ -216,8 +216,7 @@ class ESImageStore:
         from elasticsearch import BadRequestError
         from elasticsearch.helpers import bulk
 
-        if not scope.publication:
-            raise ImageIndexInputError("Expected exactly one image publication")
+        scope = scope.merge_scope(rows, full=replace)
         with self._client() as client:
             width = self._dimension(client)
             if width is None:
@@ -251,7 +250,9 @@ class ESImageStore:
                     chunk_size=IMAGE_BATCH_SIZE,
                     refresh=True,
                 )
-            if replace:
+            if replace or entries:
+                # Older generations keyed rows by their full URL. Prune those IDs
+                # only in this patch's asset scope after the new rows are visible.
                 terms = list(filters(scope, keep_urls=keep_urls))
                 if entries:
                     terms.append(("identity_key", [row["identity_key"] for row in entries], True))

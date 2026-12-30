@@ -126,6 +126,33 @@ async def test_custom_entity_types_seeded_and_only_new_added(tmp_path) -> None:
         assert len(types) == 13  # 仅 +party;contract 未重复
 
 
+async def test_replace_entity_types_distinguishes_empty_from_unspecified(tmp_path) -> None:
+    from sqlalchemy import select
+
+    from aimlab.sag.db.models import EntityType
+
+    async def active(types=None):
+        config = EngineConfig(
+            storage_mode="normal",
+            data_dir=str(tmp_path),
+            entity_types_mode="replace",
+            entity_types=types,
+            llm=LLMConfig(api_key="k", model="m"),
+            embedding=EmbeddingConfig(model="e"),
+        )
+        async with DataEngine(config) as engine, engine._session_factory() as session:
+            query = select(EntityType.type).where(
+                EntityType.scope == "global", EntityType.is_active
+            )
+            return set(await session.scalars(query))
+
+    assert await active(["part", "unit"]) == {"part", "unit"}
+    assert await active(["part"]) == {"part"}
+    assert await active() == {"part"}
+    assert await active([]) == set()
+    assert await active() == set()
+
+
 async def test_two_engines_have_isolated_storage_lifecycles(tmp_path) -> None:
     """同一 task 内并存两个引擎，关闭一个不影响另一个。"""
     first = DataEngine(

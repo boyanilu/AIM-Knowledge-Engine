@@ -8,11 +8,11 @@ recorded, no hydration or path analysis runs.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from aimlab.sag._async_tasks import gather_or_cancel
 from aimlab.sag.exceptions import InvalidInputError, StateError
 from aimlab.sag.modules.search.path_analyzer import PathAnalyzer
 from aimlab.sag.modules.search.tracker import Tracker, _stable_id
@@ -344,7 +344,7 @@ class GraphCollector:
         graph = self._tracker.build_answer_graph(target_ids)
         entity_ids = [node.id for node in graph.nodes if node.type == "entity"]
         graph_event_ids = [node.id for node in graph.nodes if node.type == "event"]
-        entity_rows, event_rows = await asyncio.gather(
+        entity_rows, event_rows = await gather_or_cancel(
             self._entities.get_entities_by_ids(
                 entity_ids,
                 data_source_ids=data_source_ids,
