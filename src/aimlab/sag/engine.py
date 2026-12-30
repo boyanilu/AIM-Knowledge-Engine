@@ -876,6 +876,7 @@ class DataEngine:
 
     async def _initialize_storage_schema(self, *, explicit_init: bool) -> None:
         """先扫向量与关系结构，再模式化建整表并复检。"""
+        from aimlab.sag.core.storage.index_schemas import dimensions_for_index
         from aimlab.sag.core.storage.schema import prepare_vector_schema
         from aimlab.sag.db.schema import prepare_relation_schema
 
@@ -895,6 +896,21 @@ class DataEngine:
         )
         vector_provider = getattr(self._resources.vector, "provider", None)
         may_create_vector = explicit_init or vector_provider == "lancedb"
+        # Server startup requires a complete schema. Only local LanceDB can
+        # infer a missing width lazily on the first write after startup.
+        if (
+            explicit_init
+            and vector_provider != "lancedb"
+            and self._config.embedding.schema_dimensions is None
+            and any(
+                dimensions_for_index(self._storage_mode, name, None) is None
+                for name in vector_scan.missing_objects
+            )
+        ):
+            raise ConfigError(
+                "Set embedding.schema_dimensions (EMBEDDING_SCHEMA_DIMENSIONS) to the model's "
+                "vector width before calling init_schema() on a new server index."
+            )
         if vector_scan.missing_objects and not may_create_vector:
             from aimlab.sag.exceptions import StorageInitializationRequiredError
 

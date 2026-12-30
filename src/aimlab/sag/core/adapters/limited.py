@@ -190,7 +190,9 @@ class LimitedVectorStore:
         self, operation: Callable[[], Awaitable[_T]], *, drain_on_cancel: bool = False
     ) -> _T:
         guard = self._write_guard.get()
-        if guard is None and not drain_on_cancel:
+        # A dispatched ES write can outlive its cancelled caller. Drain it
+        # before standalone compensation starts reading or deleting its IDs.
+        if guard is None and not drain_on_cancel and self.provider != "es":
             async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
                 return await operation()
         # Match deletion's lock order: range/fence first, then vector capacity.
@@ -230,6 +232,12 @@ class LimitedVectorStore:
 
     async def get_many(self, collection: str, ids: Sequence[str]) -> list[VectorRecord]:
         return await self.inner.get_many(collection, ids)
+
+    async def _refresh_for_update(self, collection: str) -> None:
+        refresh = getattr(self.inner, "_refresh_for_update", None)
+        if refresh is not None:
+            async with self._governor.slot(RuntimeResource.VECTOR_WRITE):
+                await refresh(collection)
 
     async def query(self, collection: str, request: VectorQuery) -> list[VectorHit]:
         return await self.inner.query(collection, request)

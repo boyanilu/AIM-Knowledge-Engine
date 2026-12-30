@@ -135,6 +135,99 @@ async def test_mysql_first_inputs_share_a_single_manifest(tmp_path, monkeypatch)
             assert len(readers) == 2 and results[0].source_id != results[1].source_id
 
 
+@pytest.mark.skipif(
+    os.getenv("SAG_CI_BACKEND") not in {"mysql", "postgres"}, reason="requires disposable ES"
+)
+@pytest.mark.parametrize("after_write", [False, True])
+async def test_cancel_consecutive_extract_restores_es_vectors(tmp_path, monkeypatch, after_write):
+    from contextlib import asynccontextmanager
+
+    from elasticsearch import AsyncElasticsearch
+    from sqlalchemy import select
+
+    from aimlab.sag.db import EventEntity, SourceEvent
+    from aimlab.sag.modules.extract.saver import EventSaver
+
+    namespace = str(uuid4())
+    tables = ("event_vectors_wide", "event_entity_vectors", "entity_vectors")
+    options = ExtractionOptions(contract="minimal")
+
+    @asynccontextmanager
+    async def manual_refresh(vector):
+        # Only this test's freshly provisioned indices use manual refresh.
+        indices = [f"{vector.namespace}-{name}" for name in tables]
+        async with AsyncElasticsearch(vector.hosts) as es:
+            await es.indices.put_settings(index=indices, settings={"index.refresh_interval": "-1"})
+            try:
+                yield
+            finally:
+                await es.indices.put_settings(
+                    index=indices, settings={"index.refresh_interval": None}
+                )
+
+    async def active_relation(engine):
+        async with engine.resources.relational.session_factory()() as session:
+            rows = await session.execute(
+                select(SourceEvent.id, EventEntity.id, EventEntity.entity_id)
+                .outerjoin(EventEntity, EventEntity.event_id == SourceEvent.id)
+                .where(SourceEvent.data_source_id == namespace, SourceEvent.not_deleted())
+            )
+            return rows.one()
+
+    with local_models() as models:
+        config = await _config(models, tmp_path)
+        engine = DataEngine(config, data_source_id=namespace)
+        await engine.init_schema()
+        async with manual_refresh(config.vector), engine:
+            ref = await engine.ingest(
+                "Acme Corporation completed the database migration.",
+                descriptor=SourceDescriptor(
+                    data_source_id=namespace, source_id=str(uuid4()), source_type="text"
+                ),
+            )
+            # Observe the actual seed writes without refreshing them for a baseline read.
+            vectors = {}
+            upsert = engine.resources.vector.upsert
+
+            async def record_first(collection, records):
+                vectors.setdefault(collection, records[0].vectors)
+                return await upsert(collection, records)
+
+            monkeypatch.setattr(engine.resources.vector, "upsert", record_first)
+            first = await engine.extract(ref, options)
+            original = await active_relation(engine)
+            assert original[0] == first.event_ids[0] and original[2] == first.entity_ids[0]
+            if after_write:
+                # Isolate cleanup of an unrefreshed replacement from capture of the first write.
+                await engine.resources.vector.publish(tables)
+            sync = EventSaver._sync_to_vector_store
+
+            async def cancel_sync(*args, **kwargs):
+                if after_write:
+                    await sync(*args, **kwargs)
+                else:
+                    # The first write becomes visible after capture, before compensation.
+                    await engine.resources.vector.publish(tables)
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+
+            monkeypatch.setattr(EventSaver, "_sync_to_vector_store", cancel_sync)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(engine.extract(ref, options))
+
+        async with DataEngine(config, data_source_id=namespace) as reopened:
+            assert await active_relation(reopened) == original
+            store = reopened.resources.vector
+            await store.publish(tables)
+            query = VectorQuery(
+                filters=Filter.eq("data_source_id", namespace), include_vectors=True
+            )
+            for table, expected_id in zip(tables, original, strict=True):
+                hits = await store.query(table, query)
+                assert [hit.id for hit in hits] == [expected_id], table
+                assert hits[0].vectors and hits[0].vectors == vectors[table]
+
+
 async def _check_large_manifest(engine, namespace, event_ids):
     from dataclasses import replace
 

@@ -18,6 +18,9 @@
   reuse, enforce token limits on Unicode input and refresh image references on
   retry. Local startup can inspect existing relations without modifying them.
   Server-backed stores check the physical indexes they use for retrieval.
+  Server initialization reports missing embedding widths before creating
+  tables. Elasticsearch cleanup and rollback see recent writes even when
+  automatic refresh is disabled.
 - **Upgrade** stop writers and back up the database, vector indexes and
   attachments together. No schema migration is required from 0.1.1. Updated
   processing identities may cause an explicitly reprocessed source to be
