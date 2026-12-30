@@ -22,6 +22,9 @@
   attachments together. No schema migration is required from 0.1.1. Updated
   processing identities may cause an explicitly reprocessed source to be
   chunked or embedded again. Keep readers and writers on the same version.
+  Finish pending work before switching if possible. Previously prepared
+  extractions with matching settings can resume without new model calls.
+  Earlier checkpoints may need a new operation.
   Upgrading cannot restore text or metadata overwritten by an interrupted
   0.1.1 write. Complete the original operation, reimport the source, or
   restore a backup. Reimport workbooks to recover previously omitted cells.

@@ -178,6 +178,13 @@ the owner. An early provisioning attempt raises `ResourceBusyError`.
 The [recovery tests](tests/integration/test_input_isolation_recovery.py) show how
 to resume interrupted work without duplicating writes.
 
+Before upgrading, finish outstanding work where possible. For built-in
+embeddings, an older input-isolated operation already at `extract_prepared`
+or `extracted` can finish with the previous formatter identity if every other
+runtime setting and the stored extraction inputs still match. This path
+excludes explicit reuse options. Earlier checkpoints or a changed runtime
+may require a new operation. New work always uses the current token budget.
+
 After a source enters the managed lifecycle, use `process_source` for all
 subsequent writes, including recreation after deletion. Direct `ingest`,
 `index` and `extract` cannot modify a managed source. A managed

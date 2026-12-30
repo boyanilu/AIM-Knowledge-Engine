@@ -1755,7 +1755,22 @@ class DataEngine:
                 replay.state.status != "succeeded"
                 and (replay.state.status != "failed" or replay.state.retryable)
             ):
-                runtime_fingerprint = self._input_runtime_fingerprint()
+                # A pre-0.1.2 prepared result has no deferred carrier. Its
+                # vectors already exist, so it can finish without running the
+                # new embedding formatter against any fresh input.
+                prepared_runtime = None
+                if (
+                    replay is not None
+                    and replay.state.checkpoint in {"extract_prepared", "extracted"}
+                    and "carrier" not in replay.work_payload
+                    and request.reuse_options is None
+                ):
+                    prepared_runtime = replay.request_payload.get("_input_guard", {}).get(
+                        "runtime_fingerprint"
+                    )
+                runtime_fingerprint = self._input_runtime_fingerprint(
+                    prepared_runtime=prepared_runtime
+                )
 
                 if replay is None or replay.state.checkpoint == "accepted":
 
@@ -3650,7 +3665,7 @@ class DataEngine:
             }
         )
 
-    def _input_runtime_fingerprint(self) -> str:
+    def _input_runtime_fingerprint(self, *, prepared_runtime: str | None = None) -> str:
         """Fingerprint result-affecting settings without credentials or retry limits."""
         from dataclasses import asdict
         from urllib.parse import urlsplit
@@ -3693,20 +3708,38 @@ class DataEngine:
             value["endpoint"] = semantic_endpoint(identity.endpoint)
             identities[name] = value
 
-        return fingerprint(
-            {
-                "models": identities,
-                "llm": semantic_settings(self._config.llm),
-                "embedding": semantic_settings(self._config.embedding),
-                "vlm": semantic_settings(self._config.vlm),
-                "image_min_short_edge": self._config.image_processing.min_short_edge,
-                "image_enricher": self._image_enricher.fingerprint
-                if self._image_enricher is not None
-                else None,
-                "storage_mode": self._storage_mode,
-                "language": self._config.language,
-            }
-        )
+        settings = {
+            "models": identities,
+            "llm": semantic_settings(self._config.llm),
+            "embedding": semantic_settings(self._config.embedding),
+            "vlm": semantic_settings(self._config.vlm),
+            "image_min_short_edge": self._config.image_processing.min_short_edge,
+            "image_enricher": self._image_enricher.fingerprint
+            if self._image_enricher is not None
+            else None,
+            "storage_mode": self._storage_mode,
+            "language": self._config.language,
+        }
+        current = fingerprint(settings)
+        if prepared_runtime and prepared_runtime != current:
+            from aimlab.sag.core.adapters import embedding_formatter_version
+
+            embedding = identities["embedding"]
+            if (
+                embedding is not None
+                and embedding["provider"] == "openai"
+                and embedding["formatter_version"] == embedding_formatter_version()
+            ):
+                # Match the entire historical identity. Model, endpoint, token
+                # limit, tokenizer version and extraction settings must agree.
+                embedding["formatter_version"] = (
+                    embedding["formatter_version"]
+                    .replace("/truncate.safe-budget.v2/", "/truncate.safe-budget.v1/")
+                    .replace("/utf8-bytes.v1", "/characters.v1")
+                )
+                if fingerprint(settings) == prepared_runtime:
+                    return prepared_runtime
+        return current
 
     def _operations(self) -> OperationStore:
         self._require_started()
