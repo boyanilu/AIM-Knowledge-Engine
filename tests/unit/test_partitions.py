@@ -11,6 +11,8 @@ from aimlab.sag import partitions
 from aimlab.sag.db.models import (
     Article,
     DataSource,
+    Entity,
+    EventEntity,
     SAGDataSourceManifest,
     SAGSourceManifest,
     SourceChunk,
@@ -244,6 +246,43 @@ async def test_import_replay_matches_only_representable_mysql_datetimes(sessions
         assert (await session.get(SourceEvent, "e")).start_time == datetime(2027, 1, 1)
         assert (await session.get(SourceEvent, "tail")).start_time == datetime(
             2026, 12, 31, 23, 59, 59
+        )
+
+
+@pytest.mark.parametrize("opengauss", [False, True])
+async def test_inspect_links_checks_both_owners_and_visible_events(
+    sessions, monkeypatch, opengauss
+):
+    async with sessions.begin() as session:
+        writer = PartitionWriter(session, "scope")
+        await writer.reserve("sample")
+        await writer.add("articles", id="doc", title="doc")
+        await writer.add("types", id="type", type="part", name="part")
+        for key in ("kept", "moved", "hidden", "unlinked"):
+            await writer.add(
+                "entities",
+                id=key,
+                type="part",
+                entity_type_id="type",
+                name=key,
+                normalized_name=key,
+            )
+            if key != "unlinked":
+                await writer.add("events", **_event(key))
+                await writer.add("event_entities", id=key, event_id=key, entity_id=key)
+        await writer.finish()
+        session.add(DataSource(id="Scope", name="other"))
+        (await session.get(Entity, "moved")).data_source_id = "Scope"
+        (await session.get(SourceEvent, "hidden")).status = "DELETED"
+        # A second edge for a visible event must not borrow the other owner's entity.
+        session.add(EventEntity(id="cross", event_id="kept", entity_id="moved"))
+
+    async with sessions() as session:
+        if opengauss:
+            monkeypatch.setattr(session.get_bind().dialect, "driver", "async_gaussdb")
+        assert await inspect_imported_partition(session, "scope") == (
+            {"chunks": 0, "events": 2, "entities": 3, "event_entities": 1},
+            None,
         )
 
 

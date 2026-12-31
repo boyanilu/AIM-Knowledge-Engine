@@ -21,6 +21,9 @@
   request. Full-text scores, limits and tie ordering stay per partition.
 - Skip entity ranking for absent names. Break tied openGauss entity names
   in the same byte order as SQLite, preserving case-insensitive matching.
+- Verify both ends of an imported graph link with a primary key lookup
+  on openGauss. This avoids a slow nested loop when optimizer
+  statistics are missing immediately after a bulk load.
 - Keep the returned and stored timestamps identical when deletion or lease
   expiry updates an operation twice within one database clock tick.
 - See [server databases](api.md#server-databases) for driver extras,

@@ -130,15 +130,19 @@ async def inspect_imported_partition(
         visible_generation(SourceEvent),
         SourceEvent.not_deleted(),
     )
-    links = (
-        _partition_rows("event_entities", partition_id)
-        .join(Entity, same_id(Entity.id, EventEntity.entity_id))
-        .where(
-            same_id(Entity.data_source_id, partition_id),
-            visible_generation(SourceEvent),
-            SourceEvent.not_deleted(),
-        )
+    links = _partition_rows("event_entities", partition_id).where(
+        visible_generation(SourceEvent), SourceEvent.not_deleted()
     )
+    linked_entity = same_id(Entity.id, EventEntity.entity_id)
+    same_partition = same_id(Entity.data_source_id, partition_id)
+    if session.get_bind().dialect.driver == "async_gaussdb":
+        # Before the first ANALYZE, openGauss can join every entity to every event
+        # before checking the edge. A scalar probe keeps the unique entity PK lookup
+        # on the inside. EXISTS alone can be flattened back into the same slow join.
+        owner = select(literal(1)).where(linked_entity, same_partition).correlate(EventEntity)
+        links = links.where(owner.scalar_subquery() == 1)
+    else:
+        links = links.join(Entity, linked_entity).where(same_partition)
     counts = {}
     for kind, query in (
         ("chunks", chunks),
