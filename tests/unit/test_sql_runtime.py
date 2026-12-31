@@ -122,6 +122,12 @@ async def test_oceanbase_vector_pool_upgrades_existing_stream_before_auth(monkey
     assert conn.port == 2881
 
 
+def test_dm_transport_validation_also_covers_unvalidated_copies():
+    config = RelationalConfig(provider="dm").model_copy(update={"tls": SQLTLSConfig()})
+    with pytest.raises(ValidationError, match="native DM"):
+        runtime.SqlRuntime(config).engine()
+
+
 def test_dm_schema_check_closes_wrong_connection(monkeypatch):
     pytest.importorskip("dmSQLAlchemy.dmasync")
     from dmSQLAlchemy.dmasync import DMDialectAsync_dmasync

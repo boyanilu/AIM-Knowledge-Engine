@@ -19,6 +19,8 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from aimlab.sag.exceptions import ValidationError
+
 if TYPE_CHECKING:
     from aimlab.sag.config import OceanBaseConnectionConfig, SQLTLSConfig
 
@@ -107,6 +109,8 @@ class SqlRuntime:
                     "OpenGaussDialect",
                 )
             if self.provider == "dm":
+                if tls is not None:
+                    raise ValidationError("DM uses the native DM driver SSL settings")
                 import dmPython
 
                 registry.register(
@@ -115,8 +119,6 @@ class SqlRuntime:
                     "DamengDialect",
                 )
 
-                if tls is not None:
-                    raise ValueError("The DM driver uses native DM SSL settings")
                 connect_args = {
                     "local_code": dmPython.PG_UTF8,
                     "autoCommit": False,
