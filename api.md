@@ -50,8 +50,11 @@ for lexical search.
 
 New native vector and image tables use `LOB_INROW_THRESHOLD=16384`. This
 keeps a 2,560-dimensional float32 vector in the row on OceanBase 4.3.5 and
-reduces I/O during filtered scans. No existing tables are altered. A server
-must support this table option to provision the new layout.
+reduces I/O during filtered scans. New entity, event and association tables
+also index 64-character prefixes of event and entity IDs. Comparisons still
+check the complete ID byte for byte. Existing tables keep their layout.
+To pick up both changes, rebuild into a fresh vector generation. A server
+must support the table option to provision the new layout.
 
 Call `await engine.init_schema()` to provision a new installation, then reopen
 it through the usual async context manager. Host applications can use

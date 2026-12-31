@@ -49,6 +49,9 @@ from aimlab.sag.utils import get_logger
 
 logger = get_logger("storage.oceanbase")
 
+# Positive graph lookups must reach the index before applying a binary
+# comparison. Prefix indexes preserve the full, unbounded stored identifiers.
+_GRAPH_KEYS = frozenset({"event_id", "entity_id"})
 _IDENT = re.compile(r"[^a-zA-Z0-9_]")
 
 
@@ -369,6 +372,12 @@ class OceanBaseVectorStore:
             # MySQL-mode default collations ignore case and trailing whitespace.
             return f"BINARY `{col}`" if col == "id" or col.endswith("_id") else f"`{col}`"
 
+        def _match(col: str, comparison: str) -> str:
+            predicate = f"{_exact(col)} {comparison}"
+            if col in _GRAPH_KEYS:
+                return f"(`{col}` {comparison} AND {predicate})"
+            return predicate
+
         def _clause(node: Any, *, negate: bool = False) -> str:
             if not isinstance(node, dict):
                 return ""
@@ -393,7 +402,10 @@ class OceanBaseVectorStore:
                 if not values:
                     return "1 = 1" if negate else "1 = 0"
                 keys = ", ".join(f":{_p(v)}" for v in values)
-                return f"{_exact(col)} {membership} ({keys})"
+                if negate:
+                    # Never use a collation-folded NOT IN as a prefilter.
+                    return f"{_exact(col)} NOT IN ({keys})"
+                return _match(col, f"IN ({keys})")
             if negate:
                 predicate = _clause(node)
                 return f"NOT ({predicate})" if predicate else ""
@@ -422,7 +434,7 @@ class OceanBaseVectorStore:
                 col = _col(f)
                 if v is False:
                     return f"(`{col}` = 0 OR `{col}` IS NULL)"
-                return f"{_exact(col)} = :{_p(v)}"
+                return _match(col, f"= :{_p(v)}")
             if "range" in node:
                 ((f, conds),) = node["range"].items()
                 col = _col(f)
@@ -493,6 +505,12 @@ class OceanBaseVectorStore:
             if sql_type.startswith("VECTOR("):
                 vector_columns.append(col)
         async with self._engine().begin() as conn:
+            if schema:
+                columns.extend(
+                    f"KEY `ix_{table}_{field}` (`{field}`(64))"
+                    for field in schema.keyword_fields
+                    if field in _GRAPH_KEYS
+                )
             columns.extend(await self.fulltext.keys(conn, table))
             await conn.execute(
                 text(

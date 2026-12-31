@@ -323,6 +323,20 @@ def test_translate_filter_id_alias_and_keyword() -> None:
     assert where2 == "`name` = :f1"
 
 
+def test_graph_filter_keeps_binary_identity_and_an_indexable_predicate():
+    store = OceanBaseVectorStore()
+    values = ["node", "NODE "]
+    where, params = store._translate_filter({"terms": {"entity_id": values}})
+    assert params == {"f1": "node", "f2": "NODE "}
+    assert where == "(`entity_id` IN (:f1, :f2) AND BINARY `entity_id` IN (:f1, :f2))"
+    where, _ = store._translate_filter({"term": {"event_id": "event"}})
+    assert where == "(`event_id` = :f1 AND BINARY `event_id` = :f1)"
+    excluded, _ = store._translate_filter(
+        {"bool": {"must_not": [{"terms": {"entity_id": values}}]}}
+    )
+    assert excluded == "(BINARY `entity_id` NOT IN (:f1, :f2))"
+
+
 def test_translate_filter_range_exists_mustnot_should() -> None:
     store = OceanBaseVectorStore()
     where, params = store._translate_filter({"bool": {"filter": [{"range": {"rank": {"gte": 2}}}]}})
