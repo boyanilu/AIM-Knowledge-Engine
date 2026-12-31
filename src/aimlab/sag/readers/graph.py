@@ -97,10 +97,13 @@ class GraphQueries(PublishedQueries):
             )
             .label("chunk_rank")
         )
+        ranking = select(*_event_columns(with_content=True), chunk_rank).where(
+            or_(*filters), self._events(point=True)
+        )
+        # DM loses the qualified window alias in a limited derived table
+        # when the outer query also filters that rank. A CTE keeps the name.
         ranked = (
-            select(*_event_columns(with_content=True), chunk_rank)
-            .where(or_(*filters), self._events(point=True))
-            .subquery()
+            ranking.cte() if self._session.get_bind().dialect.name == "dm" else ranking.subquery()
         )
         direct = {item_id for ids in events.values() for item_id in ids}
         condition = ranked.c.chunk_rank <= per_chunk

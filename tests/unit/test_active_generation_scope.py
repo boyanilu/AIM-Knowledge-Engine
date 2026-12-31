@@ -23,6 +23,27 @@ from aimlab.sag.core.storage.repositories.search_scope import (
 from aimlab.sag.db.models import SourceEvent
 
 
+def test_dm_binds_the_published_pairs_and_triples_as_distinct_snapshots():
+    import json
+
+    active = tuple(ActiveGeneration("p", f"input '{i}", "rev") for i in range(12000))
+    managed = tuple((g.data_source_id, g.source_id) for g in active)
+    scope = ActiveGenerationScope(("p",), active, managed, sql_dialect="dm")
+    token = set_active_generation_scope(scope)
+    try:
+        compiled = apply_active_generation_scope(select(SourceEvent.id), SourceEvent).compile()
+    finally:
+        reset_active_generation_scope(token)
+    assert str(compiled).count("JSON_TABLE") == 2
+    assert "input " not in str(compiled) and len(str(compiled)) < 2048
+    pairs, triples = [
+        json.loads(val) for key, val in compiled.params.items() if key.startswith("snapshot")
+    ]
+    assert len(pairs) == len(triples) == len(active)
+    assert pairs[-1] == ["p", "input '11999"]
+    assert triples[-1] == [*pairs[-1], "rev"]
+
+
 def test_large_snapshot_keeps_a_rewritable_filter_tree_for_custom_adapters():
     def copy(node):
         return replace(node, children=tuple(copy(child) for child in node.children))

@@ -50,7 +50,7 @@ _EFFECTIVE_TIME_INDEXES = (
 def _missing_query_indexes(
     dialect: str, existing: dict[str, list[ReflectedIndex]]
 ) -> Iterator[tuple[str, str]]:
-    if dialect not in {"sqlite", "postgresql", "mysql"}:
+    if dialect not in {"sqlite", "postgresql", "mysql", "dm"}:
         return
 
     # MySQL and OceanBase share a dialect. Functional indexes on the event

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ssl
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -19,11 +19,29 @@ from aimlab.sag.core.storage import mysql_tls, runtime
 from aimlab.sag.exceptions import ValidationError
 
 
-@pytest.mark.parametrize("provider", ["mysql", "oceanbase", "postgres"])
+@pytest.mark.parametrize("provider", ["mysql", "oceanbase", "postgres", "dm", "opengauss"])
 def test_server_url_preserves_spaces_and_literal_plus_signs(provider):
     config = RelationalConfig(provider=provider, user="team + user", password="a + b@:/%?#")
     url = make_url(runtime.SqlRuntime(config).database_url)
     assert (url.username, url.password) == (config.user, config.password)
+
+
+@pytest.mark.parametrize(
+    ("version", "mode", "ok"),
+    [("openGauss 7", "PG", True), ("PostgreSQL 16", "PG", False), ("openGauss 7", "A", False)],
+)
+def test_opengauss_requires_a_pg_compatible_database(version, mode, ok):
+    from aimlab.sag.core.storage.opengauss import OpenGaussDialect
+    from aimlab.sag.exceptions import StorageInitializationError
+
+    connection = Mock()
+    connection.exec_driver_sql.return_value.scalar_one.side_effect = [version, mode]
+    dialect = OpenGaussDialect()
+    if ok:
+        assert dialect._get_server_version_info(connection) == (9, 2, 4)
+    else:
+        with pytest.raises(StorageInitializationError):
+            dialect._get_server_version_info(connection)
 
 
 async def test_sqlite_configures_every_pool_connection(tmp_path):
@@ -102,3 +120,31 @@ async def test_oceanbase_vector_pool_upgrades_existing_stream_before_auth(monkey
     assert conn._ssl_context.check_hostname
     assert conn.db == "vectors"
     assert conn.port == 2881
+
+
+def test_dm_transport_validation_also_covers_unvalidated_copies():
+    config = RelationalConfig(provider="dm").model_copy(update={"tls": SQLTLSConfig()})
+    with pytest.raises(ValidationError, match="native DM"):
+        runtime.SqlRuntime(config).engine()
+
+
+def test_dm_schema_check_closes_wrong_connection(monkeypatch):
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from dmSQLAlchemy.dmasync import DMDialectAsync_dmasync
+
+    from aimlab.sag.core.storage.dameng import DamengDialect
+    from aimlab.sag.exceptions import StorageInitializationError
+
+    dialect = DamengDialect()
+    driver = Mock()
+    cursor = Mock()
+    driver.cursor.return_value = nullcontext(cursor)
+    cursor.fetchone.return_value = ("OTHER",)
+    monkeypatch.setattr(DMDialectAsync_dmasync, "connect", Mock(return_value=driver))
+    execute = Mock()
+    monkeypatch.setattr(dialect, "dm_do_execute", execute)
+    with pytest.raises(StorageInitializationError, match="wrong schema"):
+        dialect.connect(database="APP")
+    driver.close.assert_called_once_with()
+    assert execute.call_count == 1
+    assert "CURRENT_SCHEMA" in execute.call_args.args[1]

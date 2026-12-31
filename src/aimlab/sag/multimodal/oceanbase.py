@@ -10,7 +10,12 @@ from contextlib import contextmanager
 from typing import Any
 
 from aimlab.sag.config import OceanBaseConnectionConfig
-from aimlab.sag.core.storage.oceanbase_projection import decode_vector, needs_split, select_columns
+from aimlab.sag.core.storage.oceanbase_projection import (
+    VECTOR_TABLE_OPTIONS,
+    decode_vector,
+    needs_split,
+    select_columns,
+)
 from aimlab.sag.exceptions import DatabaseError
 
 from ._remote import KEY_FIELDS, check_generation, digest, document, filters, projection
@@ -69,7 +74,7 @@ def _create(cursor: Any, width: int, owner: str) -> None:
         f"CREATE TABLE IF NOT EXISTS document_images ({keys}, {metadata}, "
         f"`vector` VECTOR({width}) NOT NULL, PRIMARY KEY(identity_key), "
         "KEY ix_img_source(source_key), KEY ix_img_document(document_key), "
-        "KEY ix_img_pub(publication_key)) CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT=%s",
+        f"KEY ix_img_pub(publication_key)) CHARSET=utf8mb4 COLLATE=utf8mb4_bin {VECTOR_TABLE_OPTIONS} COMMENT=%s",
         (owner,),
     )
 

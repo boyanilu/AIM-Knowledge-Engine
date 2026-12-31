@@ -12,6 +12,7 @@ from aimlab.sag import DataEngine, EngineConfig
 from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EmbeddingConfig,
+    LanceDBVectorConfig,
     LLMConfig,
     OceanBaseConnectionConfig,
     OceanBaseVectorConfig,
@@ -54,6 +55,8 @@ async def _config(models, tmp_path):
         async with AsyncElasticsearch(hosts, max_retries=0) as es:
             assert (await es.info())["cluster_name"] == "sag-ci-backend"
         vector = ElasticsearchVectorConfig(hosts=hosts, namespace="aim_vectors_" + uuid4().hex)
+    elif backend in {"dm", "opengauss"}:
+        vector = LanceDBVectorConfig(path=str(tmp_path / "lancedb"))
     elif backend == "oceanbase":
         vector = OceanBaseVectorConfig(connection=OceanBaseConnectionConfig(**sql))
     else:
@@ -291,6 +294,23 @@ async def test_provision_write_restart_search_delete(tmp_path):
     )
     with local_models() as models:
         config = await _config(models, tmp_path)
+        if config.relational.provider == "dm":
+            from sqlalchemy.exc import DBAPIError
+
+            from aimlab.sag.exceptions import StorageInitializationError
+            from aimlab.sag.storage import create_relational_engine
+
+            pool = create_relational_engine(
+                config.relational.model_copy(update={"database": "wrong_schema"})
+            )
+            try:
+                # The native driver can reject the schema during login, before
+                # the dialect can check which schema the session resolved to.
+                with pytest.raises((StorageInitializationError, DBAPIError)):
+                    async with pool.connect():
+                        pytest.fail("DM silently used a different schema")
+            finally:
+                await pool.dispose()
         engine = DataEngine(config, data_source_id=namespace)
         await engine.init_schema()
         async with engine:
@@ -300,6 +320,23 @@ async def test_provision_write_restart_search_delete(tmp_path):
 
         # start() validates the existing server schema without provisioning it again.
         async with DataEngine(config, data_source_id=namespace) as reopened:
+            from aimlab.sag.readers.content import ContentQueries
+            from aimlab.sag.readers.graph import GraphQueries
+
+            async with reopened.resources.relational.session_factory()() as session:
+                reader = ContentQueries(session, {namespace: (source_id,)})
+                # The DM driver used to return no records through fetchmany.
+                outline = await reader.section_headings(limit=None)
+                assert [row.id for row in outline] == written.result["chunk_ref"]["chunk_ids"]
+                assert not await ContentQueries(session, {namespace: ()}).section_headings(limit=2)
+                evidence = await GraphQueries(session, {namespace: (source_id,)}).candidates(
+                    chunks={namespace: [row.id for row in outline]},
+                    events={},
+                    limit=5,
+                    per_chunk=1,
+                )
+                assert evidence and evidence[0].id in written.result["event_ref"]["event_ids"]
+
             scope = SearchScope(data_source_ids=(namespace,), source_ids=(source_id,))
             result = await reopened.search(
                 SearchRequest(

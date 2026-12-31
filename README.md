@@ -24,7 +24,8 @@ python -c "import aimlab.sag as sag; print(sag.__version__)"
 Choose [extras](https://github.com/boyanilu/AIM-Knowledge-Engine/blob/main/pyproject.toml) for your deployment. For example, install
 `"aimlab-sag[postgres]"` for PostgreSQL, `"aimlab-sag[mysql]"` for MySQL or
 OceanBase, `"aimlab-sag[es]"` for Elasticsearch and `"aimlab-sag[multimodal]"`
-for DashScope.
+for DashScope. The [SQL provider guide](api.md#server-databases) covers DM8
+and openGauss with LanceDB and OceanBase with native vectors.
 
 ### Run the example from source
 

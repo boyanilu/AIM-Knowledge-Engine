@@ -1,5 +1,18 @@
 # AIM Knowledge Engine changelog
 
+## 0.1.3
+
+- Add optional DM8 and openGauss relational providers and a host-owned
+  SQLAlchemy pool factory. Both providers work with the existing LanceDB
+  vector store. Fresh deployments can use separate metadata and engine
+  databases. Existing local stores keep their current configuration.
+- Add exact native OceanBase vector search for small tenants and batch
+  compatible writes. The default continues to build HNSW indexes. Switching
+  the query setting preserves existing indexes and data.
+- See [server databases](api.md#server-databases) for driver extras,
+  compatibility modes and verification. To roll back, switch the code,
+  dependencies and storage configuration together to the previous backup.
+
 ## 0.1.2
 
 - **Publication and recovery** keep the last published text, counts, version

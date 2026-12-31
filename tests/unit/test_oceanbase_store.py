@@ -125,6 +125,21 @@ async def test_existing_vector_indexes_are_discovered_by_column(existing_chunk_s
     assert store._approx_cols == {"source_chunks.content_vector", "entity_vectors.vector"}
 
 
+async def test_projection_reuses_validated_columns_until_drop(existing_chunk_store, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    store = existing_chunk_store()
+    await store.validate_declared_table("source_chunks", 16)
+    engine = MagicMock()
+    engine.begin.return_value.__aenter__.return_value = AsyncMock()
+    monkeypatch.setattr(store, "_engine", lambda: engine)
+    assert "content_vector" in await store._scalar_columns("source_chunks", True)
+    assert "content_vector" not in await store._scalar_columns("source_chunks", False)
+    engine.connect.assert_not_called()
+    await store.delete_index("source_chunks")
+    assert "source_chunks" not in store._columns
+
+
 async def test_physical_inspection_does_not_authorize_wrong_width(existing_chunk_store) -> None:
     store = existing_chunk_store(dimensions=4)
     assert await store.validate_declared_table("source_chunks") == 16
@@ -236,6 +251,44 @@ def test_knn_sql_exact_and_approximate() -> None:
     assert "ORDER BY cosine_distance(`vector`, '[1.0,2.0]') APPROXIMATE LIMIT 5" in approx
 
 
+def test_exact_mode_ignores_an_existing_hnsw_index() -> None:
+    store = OceanBaseVectorStore(use_hnsw=False)
+    store._approx_cols.add("entity_vectors.vector")
+    sql = store._knn_sql("entity_vectors", "vector", [1.0, 2.0], ["id"], "", 5)
+    assert "APPROXIMATE" not in sql
+    assert "cosine_distance" in sql
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_writes_keep_order_and_explicit_vector_nulls(monkeypatch, legacy):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, Mock
+
+    conn = AsyncMock()
+
+    @asynccontextmanager
+    async def begin():
+        yield conn
+
+    store = OceanBaseVectorStore(embedding_dimensions=len(VEC))
+    monkeypatch.setattr(store, "_engine", lambda: Mock(begin=begin))
+    monkeypatch.setattr(store, "_ensure_table", AsyncMock())
+    monkeypatch.setattr(store, "_split_width", AsyncMock(return_value=16 if legacy else None))
+    records = [(str(i), {"content_vector": VEC}) for i in range(33)]
+    records += [("0", {"content": "changed"}), ("0", {"content_vector": None})]
+    await store._write("source_chunks", records)
+    batches = [call.args[1] for call in conn.execute.await_args_list]
+    if legacy:
+        assert all(isinstance(row, dict) for row in batches)
+        rows = batches
+    else:
+        assert [len(batch) for batch in batches] == [32, 1, 1, 1]
+        rows = [row for batch in batches for row in batch]
+    assert [row["id"] for row in rows] == [key for key, _ in records]
+    assert "content_vector" not in rows[-2]
+    assert rows[-1]["content_vector"] is None
+
+
 def test_knn_sql_with_where() -> None:
     store = OceanBaseVectorStore()
     store._approx_cols.add("t.vector")
@@ -268,6 +321,20 @@ def test_translate_filter_id_alias_and_keyword() -> None:
     # ES 的 name.keyword 子字段映射到扁平 schema 的基础列 name
     where2, _ = store._translate_filter({"term": {"name.keyword": "Alice"}})
     assert where2 == "`name` = :f1"
+
+
+def test_graph_filter_keeps_binary_identity_and_an_indexable_predicate():
+    store = OceanBaseVectorStore()
+    values = ["node", "NODE "]
+    where, params = store._translate_filter({"terms": {"entity_id": values}})
+    assert params == {"f1": "node", "f2": "NODE "}
+    assert where == "(`entity_id` IN (:f1, :f2) AND BINARY `entity_id` IN (:f1, :f2))"
+    where, _ = store._translate_filter({"term": {"event_id": "event"}})
+    assert where == "(`event_id` = :f1 AND BINARY `event_id` = :f1)"
+    excluded, _ = store._translate_filter(
+        {"bool": {"must_not": [{"terms": {"entity_id": values}}]}}
+    )
+    assert excluded == "(BINARY `entity_id` NOT IN (:f1, :f2))"
 
 
 def test_translate_filter_range_exists_mustnot_should() -> None:

@@ -286,7 +286,7 @@ class PublishedPartition:
             for index, kind in enumerate(("chunks", "events")):
                 owner = _MODELS[kind].source_id
                 query = self._queries[kind].with_only_columns(owner, func.count()).group_by(owner)
-                counts = dict((await self.session.execute(query)).all())
+                counts = {row[0]: row[1] for row in await self.session.execute(query)}
                 if any(counts.get(key, 0) != item[index] for key, item in expected.items()):
                     raise ValidationError(f"Partition has incomplete {kind}")
         self._validated = True
@@ -660,13 +660,12 @@ class PartitionWriter:
             model = _MODELS[target]
             query = _partition_rows(target, self.partition).where(model.id.in_(ids))
             if field == "chunk_id":
-                chunks = dict(
-                    (
-                        await self.session.execute(
-                            query.with_only_columns(SourceChunk.id, SourceChunk.source_id)
-                        )
-                    ).all()
-                )
+                chunks = {
+                    row[0]: row[1]
+                    for row in await self.session.execute(
+                        query.with_only_columns(SourceChunk.id, SourceChunk.source_id)
+                    )
+                }
                 if any(
                     row.get(field) is not None and chunks.get(row[field]) != row["source_id"]
                     for row in rows
@@ -704,7 +703,7 @@ class PartitionWriter:
             rows = await self.session.execute(
                 query.with_only_columns(SourceEvent.id, SourceEvent.parent_id)
             )
-            saved = dict(rows.all())
+            saved = {row[0]: row[1] for row in rows}
             if saved.keys() != ids:
                 raise ValidationError("Partition has a dangling parent reference")
             updates = []
