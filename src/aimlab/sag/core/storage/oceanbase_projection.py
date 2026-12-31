@@ -10,6 +10,10 @@ from typing import Any
 
 from aimlab.sag.exceptions import StorageSchemaMismatchError
 
+# Keep a 2,560-dimensional float32 vector with its row. Reading a separate
+# LOB for every candidate dominates a filtered exact scan on OceanBase 4.3.
+VECTOR_TABLE_OPTIONS = "LOB_INROW_THRESHOLD=16384"
+
 
 def needs_split(version: str) -> bool:
     """Early vector releases lack the ARRAY_MAP cast to DOUBLE."""

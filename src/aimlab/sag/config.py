@@ -46,10 +46,12 @@ class RelationalConfig(BaseModel):
 
     - ``provider="mysql"``:host/port/user/password/database
     - ``provider="postgres"``:同上(asyncpg)
+    - ``provider="dm"``:database 指定达梦用户的模式名。
+    - ``provider="opengauss"``:openGauss PG 兼容模式。
     - ``provider="sqlite"``:文件路径、每个连接的锁等待时间，可选 WAL 模式
     """
 
-    provider: Literal["mysql", "postgres", "sqlite", "oceanbase"] = "mysql"
+    provider: Literal["mysql", "postgres", "sqlite", "oceanbase", "dm", "opengauss"] = "mysql"
     host: str = "localhost"
     port: int = 3306
     user: str = "sag2"
@@ -76,12 +78,16 @@ class RelationalConfig(BaseModel):
         provider = str(data.get("provider") or "mysql").lower()
         data["port"] = {
             "postgres": 5432,
+            "opengauss": 5432,
+            "dm": 5236,
             "oceanbase": 2881,
         }.get(provider, 3306)
         return data
 
     @model_validator(mode="after")
     def _validate_tls_provider(self) -> RelationalConfig:
+        if self.tls is not None and self.provider == "dm":
+            raise SagValidationError("DM uses the native DM driver SSL settings")
         if self.tls is not None and self.provider == "sqlite":
             raise SagValidationError("SQLite does not use SQL transport security")
         return self
@@ -202,6 +208,7 @@ class OceanBaseVectorConfig(BaseModel):
 
     provider: Literal["oceanbase"] = "oceanbase"
     connection: OceanBaseConnectionConfig
+    index_type: Literal["hnsw", "exact"] = "hnsw"
 
 
 VectorConfig = Annotated[
@@ -721,7 +728,9 @@ class EngineConfig(BaseModel):
                 provider=rel_provider,  # type: ignore[arg-type]
                 host=_opt("SAG_RELATIONAL_HOST", "DB_HOST") or "localhost",
                 port=_int("SAG_RELATIONAL_PORT", "DB_PORT")
-                or {"postgres": 5432, "oceanbase": 2881}.get(rel_provider, 3306),
+                or {"postgres": 5432, "opengauss": 5432, "dm": 5236, "oceanbase": 2881}.get(
+                    rel_provider, 3306
+                ),
                 user=_opt("SAG_RELATIONAL_USER", "DB_USER") or "sag2",
                 password=_opt("SAG_RELATIONAL_PASSWORD", "DB_PASSWORD") or "sag2",
                 database=_opt("SAG_RELATIONAL_DATABASE", "DB_NAME") or "sag2",
@@ -735,7 +744,9 @@ class EngineConfig(BaseModel):
                     _float("SAG_RELATIONAL_COMMAND_TIMEOUT", "DB_COMMAND_TIMEOUT") or 30.0
                 ),
                 pool_timeout=(_float("SAG_RELATIONAL_POOL_TIMEOUT", "DB_POOL_TIMEOUT") or 30.0),
-                tls=_sql_tls("SAG_RELATIONAL", "DB", postgres=rel_provider == "postgres"),
+                tls=_sql_tls(
+                    "SAG_RELATIONAL", "DB", postgres=rel_provider in {"postgres", "opengauss"}
+                ),
             )
 
         vector: VectorConfig
@@ -800,6 +811,8 @@ class EngineConfig(BaseModel):
             )
         elif vector_provider == "oceanbase":
             vector = OceanBaseVectorConfig(
+                index_type=_opt("SAG_VECTOR_OB_INDEX_TYPE", "OCEANBASE_VECTOR_INDEX_TYPE")
+                or "hnsw",  # type: ignore[arg-type]
                 connection=OceanBaseConnectionConfig(
                     host=_req("SAG_VECTOR_OB_HOST", "OCEANBASE_VECTOR_HOST"),
                     port=_int("SAG_VECTOR_OB_PORT", "OCEANBASE_VECTOR_PORT") or 2881,
@@ -815,7 +828,7 @@ class EngineConfig(BaseModel):
                     or 5,
                     pool_recycle=_int("SAG_VECTOR_OB_POOL_RECYCLE", "OCEANBASE_VECTOR_POOL_RECYCLE")
                     or 3600,
-                )
+                ),
             )
         else:
             from aimlab.sag.exceptions import ConfigError

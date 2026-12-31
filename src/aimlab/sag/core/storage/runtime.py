@@ -10,6 +10,8 @@ import ssl
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from sqlalchemy.dialects import registry
+from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -49,6 +51,16 @@ class SqlRuntime:
         if provider == "sqlite":
             return f"sqlite+aiosqlite:///{self.config.path}"
 
+        if provider in ("dm", "opengauss"):
+            return URL.create(
+                "dm+aim_async" if provider == "dm" else "opengauss+async_gaussdb",
+                username=self.config.user,
+                password=self.config.password,
+                host=self.config.host,
+                port=self.config.port,
+                database=self.config.database,
+            ).render_as_string(hide_password=False)
+
         # SQLAlchemy treats '+' literally in URL credentials, unlike query strings.
         user = quote(self.config.user, safe="")
         password = quote(self.config.password, safe="")
@@ -87,8 +99,31 @@ class SqlRuntime:
         else:
             options: dict[str, Any] = {}
             tls = getattr(self.config, "tls", None)
-            if self.provider in ("postgres", "postgresql"):
-                connect_args: dict[str, Any] = {
+            connect_args: dict[str, Any]
+            if self.provider == "opengauss":
+                registry.register(
+                    "opengauss.async_gaussdb",
+                    "aimlab.sag.core.storage.opengauss",
+                    "OpenGaussDialect",
+                )
+            if self.provider == "dm":
+                import dmPython
+
+                registry.register(
+                    "dm.aim_async",
+                    "aimlab.sag.core.storage.dameng",
+                    "DamengDialect",
+                )
+
+                if tls is not None:
+                    raise ValueError("The DM driver uses native DM SSL settings")
+                connect_args = {
+                    "local_code": dmPython.PG_UTF8,
+                    "autoCommit": False,
+                    "login_timeout": int(self.config.connect_timeout),
+                }
+            elif self.provider in ("postgres", "postgresql", "opengauss"):
+                connect_args = {
                     "server_settings": {"timezone": "UTC"},
                     "timeout": float(getattr(self.config, "connect_timeout", 10.0)),
                     "command_timeout": float(getattr(self.config, "command_timeout", 30.0)),
@@ -178,6 +213,9 @@ def mysql_connect(config: OceanBaseConnectionConfig) -> Any:
         password=config.password,
         database=config.database,
         charset="utf8mb4",
+        # The initial server status can disagree with @@autocommit on OB.
+        # Set it explicitly before image publication can issue any DML.
+        init_command="SET SESSION autocommit=0",
         autocommit=False,
         **options,
     )

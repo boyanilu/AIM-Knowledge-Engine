@@ -7,6 +7,8 @@
 
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncEngine
+
 from aimlab.sag._partition import (
     delete_unpublished_partition_rows,
     partition_exists,
@@ -50,8 +52,17 @@ from aimlab.sag.core.storage.generations import (
     vector_generation_name,
 )
 from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
+from aimlab.sag.core.storage.runtime import SqlRuntime
 from aimlab.sag.db.schema import SchemaValidationResult, inspect_existing_relations
 from aimlab.sag.exceptions import SagError
+
+
+def create_relational_engine(config: RelationalConfig) -> AsyncEngine:
+    """Create a separate host-owned connection pool using the same SQL dialects.
+
+    The caller owns disposal and DDL. This does not initialize an engine schema.
+    """
+    return SqlRuntime(config).engine()
 
 
 def build_storage(
@@ -90,6 +101,7 @@ __all__ = [
     "VectorRecord",
     "VectorTableResult",
     "build_storage",
+    "create_relational_engine",
     "delete_unpublished_partition_rows",
     "discard_vector_generation",
     "inspect_existing_relations",

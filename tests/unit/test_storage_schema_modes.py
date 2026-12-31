@@ -53,16 +53,20 @@ def test_relation_manifests_use_separate_metadata_with_same_business_tables() ->
 
 
 @pytest.mark.parametrize("mode", ("normal", "lite"))
-def test_postgresql_ddl_metadata_uses_schema_unique_index_names(mode: str) -> None:
+@pytest.mark.parametrize("dialect", ("postgresql", "dm"))
+def test_ddl_metadata_uses_schema_unique_index_names(mode: str, dialect: str) -> None:
     from aimlab.sag.db.schema import _ddl_metadata, mode_metadata
 
     contract_metadata = mode_metadata(mode)  # type: ignore[arg-type]
-    ddl_metadata = _ddl_metadata(mode, "postgresql")  # type: ignore[arg-type]
+    ddl_metadata = _ddl_metadata(mode, dialect)  # type: ignore[arg-type]
 
     assert ddl_metadata is not contract_metadata
     relation_names = set(ddl_metadata.tables)
     index_names: list[str] = []
     for table in ddl_metadata.sorted_tables:
+        if dialect == "dm":
+            keys = [(tuple(idx.columns.keys()), idx.unique) for idx in table.indexes]
+            assert len(keys) == len(set(keys))
         for index in table.indexes:
             assert index.name is not None
             assert index.name not in relation_names

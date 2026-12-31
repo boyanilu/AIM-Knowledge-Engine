@@ -38,7 +38,12 @@ from aimlab.sag.core.storage.index_schemas import (
 )
 from aimlab.sag.core.storage.lexical import split_lexical
 from aimlab.sag.core.storage.oceanbase_lexical import OceanBaseFullText, ranked_matches
-from aimlab.sag.core.storage.oceanbase_projection import decode_vector, needs_split, select_columns
+from aimlab.sag.core.storage.oceanbase_projection import (
+    VECTOR_TABLE_OPTIONS,
+    decode_vector,
+    needs_split,
+    select_columns,
+)
 from aimlab.sag.exceptions import ConfigError, StorageModeError, StorageSchemaMismatchError
 from aimlab.sag.utils import get_logger
 
@@ -114,13 +119,16 @@ class OceanBaseVectorStore:
         runtime: Any | None = None,
         storage_mode: str = "normal",
         embedding_dimensions: int | None = None,
+        use_hnsw: bool = True,
     ) -> None:
         if storage_mode not in ("normal", "lite"):
             raise StorageModeError("storage_mode 必须是 normal 或 lite")
         self._storage_mode = cast(StorageMode, storage_mode)
         self._embedding_dimensions = embedding_dimensions
         self._runtime = runtime
+        self._use_hnsw = use_hnsw
         self._ready_tables: set[str] = set()
+        self._columns: dict[str, tuple[tuple[str, str], ...]] = {}
         self.fulltext = OceanBaseFullText()
         self._split_widths: dict[str, int | None] = {}
         self._approx_cols: set[str] = set()  # "table.col" 已成功建向量索引 → 可用 APPROXIMATE
@@ -151,6 +159,8 @@ class OceanBaseVectorStore:
         if index not in INDEX_SCHEMAS:
             return None
         table = _table_ident(index)
+        self._columns.pop(table, None)
+        self._ready_tables.discard(table)
         if not await self._table_exists(table):
             return None
         async with self._engine().connect() as conn:
@@ -213,9 +223,8 @@ class OceanBaseVectorStore:
         # A dimension probe must not authorize writes with a different model width.
         configured = dimensions_for_index(self._storage_mode, index, self._embedding_dimensions)
         if configured is None or configured == dimensions:
+            self._columns[table] = tuple((key, kind) for key, (kind, _) in actual.items())
             self._ready_tables.add(table)
-        else:
-            self._ready_tables.discard(table)
         return dimensions
 
     async def _load_vector_indexes(self, table: str) -> None:
@@ -329,7 +338,11 @@ class OceanBaseVectorStore:
         where_sql = f"WHERE {where} AND {predicate}" if where else f"WHERE {predicate}"
         # OceanBase can trim the ANN candidates before applying the visibility
         # predicate. An excluded nearest neighbor must not consume the limit.
-        approx = "APPROXIMATE " if not where and f"{table}.{col}" in self._approx_cols else ""
+        approx = (
+            "APPROXIMATE "
+            if self._use_hnsw and not where and f"{table}.{col}" in self._approx_cols
+            else ""
+        )
         return (
             # _score 对齐 ES ``similarity="cosine"`` 的 (1 + cos) / 2 语义，
             # 见 index_schemas.cosine_distance_to_score。
@@ -483,11 +496,13 @@ class OceanBaseVectorStore:
             columns.extend(await self.fulltext.keys(conn, table))
             await conn.execute(
                 text(
-                    f"CREATE TABLE IF NOT EXISTS `{table}` ({', '.join(columns)}) DEFAULT CHARSET=utf8mb4"
+                    f"CREATE TABLE IF NOT EXISTS `{table}` ({', '.join(columns)}) DEFAULT CHARSET=utf8mb4 "
+                    f"{VECTOR_TABLE_OPTIONS}"
                 )
             )
-            for col in vector_columns:
-                await self._try_create_vector_index(conn, table, col)
+            if self._use_hnsw:
+                for col in vector_columns:
+                    await self._try_create_vector_index(conn, table, col)
         self._ready_tables.add(table)
 
     async def _try_create_vector_index(self, conn: Any, table: str, col: str) -> None:
@@ -557,6 +572,10 @@ class OceanBaseVectorStore:
             else ()
         )
         async with self._engine().begin() as conn:
+            # Batch only adjacent rows of exactly the same shape. Omitted fields
+            # and explicit NULL vectors have different semantics on updates.
+            pending: list[dict[str, Any]] = []
+            previous = ""
             for did, doc in rows:
                 cols = ["id"]
                 placeholders = [":id"]
@@ -582,7 +601,18 @@ class OceanBaseVectorStore:
                 sql = self._upsert_sql(
                     table, cols, placeholders, insert_only=insert_only, rebind=rebind
                 )
-                await conn.execute(text(sql), params)
+                # Older servers rebind vector values in the UPDATE suffix,
+                # which aiomysql's multi-row INSERT optimization cannot repeat.
+                if rebind or len(rows) == 1:
+                    await conn.execute(text(sql), params)
+                    continue
+                if pending and (previous != sql or len(pending) >= 32):
+                    await conn.execute(text(previous), pending)
+                    pending = []
+                previous = sql
+                pending.append(params)
+            if pending:
+                await conn.execute(text(previous), pending)
 
     # ── kNN ─────────────────────────────────────────────────
     async def vector_search(
@@ -621,7 +651,7 @@ class OceanBaseVectorStore:
         **kwargs: Any,
     ) -> Any:
         table = _table_ident(index)
-        if not await self._table_exists(table):
+        if table not in self._ready_tables and not await self._table_exists(table):
             return {"total": 0, "max_score": 0, "hits": []} if return_full_response else []
         where, params = self._translate_filter(query)
         sort = tuple(kwargs.pop("sort", ()))
@@ -688,23 +718,28 @@ class OceanBaseVectorStore:
             return bool(r.scalar())
 
     async def _scalar_columns(self, table: str, include_vector: bool) -> list[str]:
-        async with self._engine().connect() as conn:
-            rows = (
-                await conn.execute(
+        # Projections belong to this runtime and generation. Reuse only
+        # after creation or full schema validation, never across a drop.
+        columns = self._columns.get(table)
+        if columns is None:
+            async with self._engine().connect() as conn:
+                rows = await conn.execute(
                     text(
                         "SELECT column_name, data_type FROM information_schema.columns "
                         "WHERE table_name = :t AND table_schema = DATABASE()"
                     ),
                     {"t": table},
                 )
-            ).fetchall()
+                columns = tuple((str(c), str(dtype)) for c, dtype in rows.fetchall())
+            if table in self._ready_tables:
+                self._columns[table] = columns
         return [
-            c for c, dtype in rows if include_vector or not str(dtype).lower().startswith("vector")
+            c for c, dtype in columns if include_vector or not dtype.lower().startswith("vector")
         ]
 
     async def count_documents(self, index: str, query: dict[str, Any] | None = None) -> int:
         table = _table_ident(index)
-        if not await self._table_exists(table):
+        if table not in self._ready_tables and not await self._table_exists(table):
             return 0
         where, params = self._translate_filter(query)
         where_sql = f"WHERE {where}" if where else ""
@@ -727,7 +762,7 @@ class OceanBaseVectorStore:
         required_fields: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         table = _table_ident(index)
-        if not doc_ids or not await self._table_exists(table):
+        if not doc_ids or (table not in self._ready_tables and not await self._table_exists(table)):
             return []
         if fields is not None and include_vector and index in INDEX_SCHEMAS:
             declared = INDEX_SCHEMAS[index].vector_fields
@@ -792,6 +827,7 @@ class OceanBaseVectorStore:
         async with self._engine().begin() as conn:
             await conn.execute(text(f"DROP TABLE IF EXISTS `{_table_ident(index)}`"))
         self._ready_tables.discard(_table_ident(index))
+        self._columns.pop(_table_ident(index), None)
         self._split_widths.pop(_table_ident(index), None)
         self.fulltext.forget(index)
         self._approx_cols = {
