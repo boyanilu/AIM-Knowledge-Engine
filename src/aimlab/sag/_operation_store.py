@@ -15,6 +15,7 @@ from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.attributes import flag_modified
 
 from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag._extraction_progress import extraction_progress_summary
@@ -48,6 +49,14 @@ from aimlab.sag.operations import (
 
 def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _set_receipt_time(row: SAGOperation, now: datetime) -> None:
+    # Equal timestamps are common on second-resolution clocks. Include the
+    # sampled value in the UPDATE even then, or onupdate can advance it at
+    # flush after we have already built the public receipt.
+    row.updated_time = now
+    flag_modified(row, "updated_time")
 
 
 def _semantic_payload(request: Any) -> dict[str, Any]:
@@ -2011,7 +2020,7 @@ class OperationStore:
             }
             row.checkpoint = OperationCheckpoint.DELETE_HIDDEN.value
             row.work_payload = work
-            row.updated_time = now
+            _set_receipt_time(row, now)
             row.heartbeat_at = now
             row.lease_expires_at = now + timedelta(seconds=context.lease_seconds)
             result = self._public(row)
@@ -2225,7 +2234,7 @@ class OperationStore:
             work["deleted_entities"] = int(work.get("deleted_entities") or 0) + deleted_entities
             now = await database_utcnow(session)
             row.work_payload = work
-            row.updated_time = now
+            _set_receipt_time(row, now)
             row.heartbeat_at = now
             row.lease_expires_at = now + timedelta(seconds=context.lease_seconds)
             result = self._public(row)
@@ -2374,7 +2383,7 @@ class OperationStore:
             if row.checkpoint == OperationCheckpoint.DELETE_HIDDEN.value:
                 now = await database_utcnow(session)
                 row.checkpoint = OperationCheckpoint.VECTORS_DELETED.value
-                row.updated_time = now
+                _set_receipt_time(row, now)
                 row.heartbeat_at = now
                 row.lease_expires_at = now + timedelta(seconds=context.lease_seconds)
             result = self._public(row)
@@ -2481,7 +2490,7 @@ class OperationStore:
             now = await database_utcnow(session)
             row.checkpoint = OperationCheckpoint.RELATIONS_DELETED.value
             row.work_payload = work
-            row.updated_time = now
+            _set_receipt_time(row, now)
             row.heartbeat_at = now
             row.lease_expires_at = now + timedelta(seconds=context.lease_seconds)
             result = self._public(row)
@@ -2555,7 +2564,7 @@ class OperationStore:
             row.owner_id = None
             row.heartbeat_at = now
             row.lease_expires_at = None
-            row.updated_time = now
+            _set_receipt_time(row, now)
             result = self._public(row)
             await session.commit()
             return result
@@ -2687,7 +2696,7 @@ class OperationStore:
                 row.retryable = not superseded
                 row.owner_id = None
                 row.lease_expires_at = None
-                row.updated_time = now
+                _set_receipt_time(row, now)
                 result = self._public(row)
                 await session.commit()
                 return result

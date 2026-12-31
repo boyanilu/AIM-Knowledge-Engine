@@ -14,6 +14,8 @@
   as parameters to reuse SQL statements without caching the coordinates.
 - Skip entity ranking for absent names. Break tied openGauss entity names
   in the same byte order as SQLite, preserving case-insensitive matching.
+- Keep the returned and stored timestamps identical when deletion or lease
+  expiry updates an operation twice within one database clock tick.
 - See [server databases](api.md#server-databases) for driver extras,
   compatibility modes and verification. To roll back, switch the code,
   dependencies and storage configuration together to the previous backup.

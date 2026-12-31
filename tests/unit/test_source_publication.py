@@ -259,7 +259,10 @@ async def test_late_failure_cannot_reverse_delete_takeover(tmp_path):
 
 
 @pytest.mark.parametrize("historical", [False, True])
-async def test_range_delete_retires_accepted_command_before_first_claim(tmp_path, historical):
+async def test_range_delete_retires_accepted_command_before_first_claim(
+    tmp_path, historical, monkeypatch
+):
+    previous = datetime(2025, 1, 2, 3, 4, 5)
     request = _process(1, "Pending")
     async with DataEngine(_config(tmp_path), data_source_id="P") as engine:
         await engine._ensure_source()
@@ -273,8 +276,15 @@ async def test_range_delete_retires_accepted_command_before_first_claim(tmp_path
                 row = await session.get(SAGOperation, "command-1")
                 row.status = "accepted"
                 row.error_code = row.error_message = row.retryable = None
+                row.created_time = row.updated_time = previous
     async with DataEngine(_config(tmp_path), data_source_id="P") as reopened:
-        receipt = await reopened.get_operation_status("command-1")
+        with monkeypatch.context() as clock:
+            if historical:
+                # The stored value equals the sampled clock, but SQL onupdate runs later.
+                clock.setattr(operation_store, "database_utcnow", AsyncMock(return_value=previous))
+            receipt = await reopened.get_operation_status("command-1")
+        if historical:
+            assert receipt.updated_at == previous.replace(tzinfo=UTC)
         assert receipt.status == "failed" and receipt.attempts == 0
         assert receipt.failure_code == "stale_fence" and receipt.retryable is False
         assert (await reopened._operations().execution("command-1")).state == receipt
