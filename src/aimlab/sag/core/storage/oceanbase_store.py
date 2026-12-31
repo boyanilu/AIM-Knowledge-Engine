@@ -25,6 +25,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import text
 
 from aimlab.sag._safe_error import safe_error_type
+from aimlab.sag.config import OceanBaseConnectionConfig
 from aimlab.sag.core.storage.index_schemas import (
     INDEX_SCHEMAS,
     MODE_INDEX_NAMES,
@@ -670,6 +671,42 @@ class OceanBaseVectorStore:
             return [_decode_row(index, dict(r._mapping)) for r in result.fetchall()]
 
     # ── search(列级 BM25 加权以及精确过滤)───────────
+    @property
+    def entity_batch_connection(self) -> OceanBaseConnectionConfig | None:
+        """Only initialized stores with a verified full-text schema can share reads."""
+        connection = getattr(self._runtime, "config", None)
+        if (
+            self.fulltext.unavailable_reason is None
+            and "entity_vectors" in self._ready_tables
+            and isinstance(connection, OceanBaseConnectionConfig)
+        ):
+            return connection
+        return None
+
+    async def entity_matches_by_source(
+        self, needle: str, limit: int, sources: list[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Rank the entity repository's name query independently in each partition."""
+        table = "entity_vectors"
+        where, params = self._translate_filter({"terms": {"data_source_id": sources}})
+        cols = await self._scalar_columns(table, False)
+        sql = ranked_matches(
+            table,
+            needle,
+            [("normalized_name", 3.0), ("name", 2.0)],
+            params,
+            projection=_select_columns(table, cols, await self._split_width(table, cols)),
+            where=where,
+            limit=int(limit),
+            per_source=True,
+        )
+        results: dict[str, list[dict[str, Any]]] = {sid: [] for sid in sources}
+        async with self._engine().connect() as conn:
+            for row in await conn.execute(text(sql), params):
+                hit = _decode_row(table, dict(row._mapping))
+                results[hit["data_source_id"]].append(hit)
+        return results
+
     async def search(
         self,
         index: str,

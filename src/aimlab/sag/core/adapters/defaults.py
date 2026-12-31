@@ -353,6 +353,10 @@ class _VectorStoreOperations:
                 )
                 raw_hits = self._response_hits(response)
 
+        return self._vector_hits(raw_hits, request)
+
+    @staticmethod
+    def _vector_hits(raw_hits: list[dict[str, Any]], request: VectorQuery) -> list[VectorHit]:
         hits: list[VectorHit] = []
         for raw_hit in raw_hits:
             record_id, payload, vectors = _split_document(raw_hit)
@@ -1212,6 +1216,19 @@ class OceanBaseVectorStoreAdapter(_VectorStoreOperations):
         if self.lexical_unavailable_reason is None:
             available.add(Capability.LEXICAL_SEARCH)
         return frozenset(available)
+
+    async def query(self, collection: str, request: VectorQuery) -> list[VectorHit]:
+        if (
+            collection == "entity_vectors"
+            and request.text
+            and self.lexical_unavailable_reason is None
+        ):
+            from aimlab.sag.core.storage.oceanbase_batch import batch_matches
+
+            matches = await batch_matches(self._raw(), request)
+            if matches is not None:
+                return self._vector_hits(matches, request)
+        return await super().query(collection, request)
 
     async def detect_lexical_support(self) -> bool:
         """Read-only capability check for clients that have no running engine."""

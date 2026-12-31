@@ -52,6 +52,7 @@ from aimlab.sag.core.storage.generations import (
     vector_generation_name,
 )
 from aimlab.sag.core.storage.index_schemas import valid_cosine_vector
+from aimlab.sag.core.storage.oceanbase_batch import batch_oceanbase_entity_queries
 from aimlab.sag.core.storage.runtime import SqlRuntime
 from aimlab.sag.db.schema import SchemaValidationResult, inspect_existing_relations
 from aimlab.sag.exceptions import SagError
@@ -100,6 +101,7 @@ __all__ = [
     "VectorQuery",
     "VectorRecord",
     "VectorTableResult",
+    "batch_oceanbase_entity_queries",
     "build_storage",
     "create_relational_engine",
     "delete_unpublished_partition_rows",
