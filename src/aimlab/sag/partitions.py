@@ -328,7 +328,15 @@ class PublishedPartition:
         events = (
             self._queries["events"].with_only_columns(SourceEvent.id, SourceEvent.parent_id).cte()
         )
-        parent = events.alias()
+        dialect = self.session.get_bind().dialect
+        if dialect.name == "sqlite" and (dialect.server_version_info or ()) >= (3, 35, 0):
+            # Otherwise the recursive step can repeat the publication and link
+            # checks for every ancestor. Keep only the two keys in the work table.
+            events = events.prefix_with("MATERIALIZED", dialect="sqlite")
+            # Selecting from the prefixed CTE keeps a single definition in SQLAlchemy.
+            parent = select(events.c.id).subquery()
+        else:
+            parent = events.alias()
         roots = (
             select(events.c.id, literal(0).label("depth"))
             .select_from(events.outerjoin(parent, same_id(parent.c.id, events.c.parent_id)))

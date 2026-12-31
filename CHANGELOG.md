@@ -24,6 +24,8 @@
 - Verify both ends of an imported graph link with a primary key lookup
   on openGauss. This avoids a slow nested loop when optimizer
   statistics are missing immediately after a bulk load.
+- Reuse a filtered set of event and parent IDs during recursive SQLite
+  exports on SQLite 3.35 and later. Older versions keep the existing query.
 - Keep the returned and stored timestamps identical when deletion or lease
   expiry updates an operation twice within one database clock tick.
 - See [server databases](api.md#server-databases) for driver extras,

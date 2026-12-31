@@ -334,6 +334,17 @@ async def test_import_inspection_uses_exact_owner_and_visible_generation(session
         await PublishedPartition(session, "scope", ["a"]).validate({"a": (1, 0)})
 
 
+async def test_sqlite_event_walk_materializes_only_on_supported_versions(sessions, monkeypatch):
+    async with sessions() as session:
+        dialect = session.get_bind().dialect
+        view = PublishedPartition(session, "scope", ["a"], linked_events_only=True)
+        for version in (None, (3, 34, 1), (3, 35, 0)):
+            monkeypatch.setattr(dialect, "server_version_info", version)
+            query = view._projection("events", peers=True)
+            sql = str(query.compile(dialect=dialect))
+            assert sql.count("AS MATERIALIZED") == (1 if version == (3, 35, 0) else 0)
+
+
 async def test_event_projection_only_exposes_parents_in_the_same_publication(sessions):
     async with sessions.begin() as session:
         session.add(DataSource(id="scope", name="sample"))
