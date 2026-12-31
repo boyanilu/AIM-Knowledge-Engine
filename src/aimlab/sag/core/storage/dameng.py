@@ -29,7 +29,7 @@ from sqlalchemy import (
     case,
     type_coerce,
 )
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, reflection
 from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.sql.elements import False_, Label, True_
 from sqlalchemy.sql.selectable import Exists
@@ -213,6 +213,21 @@ class DamengDialect(DMDialectAsync_dmasync):
         with dbapi_connection.cursor() as cursor:
             self.dm_do_execute(cursor, "SELECT 1 FROM DUAL", ())
             return bool(cursor.fetchone())
+
+    @reflection.cache
+    def has_table(
+        self, connection: Connection, table_name: str, schema: str | None = None, **kw: Any
+    ) -> bool:
+        # dmSQLAlchemy reaches through the deprecated DBAPI connection proxy
+        # for each check. Use the same user-visible tables and views via SQLAlchemy.
+        owner = self.denormalize_name(schema or self.default_schema_name)
+        name = self.denormalize_name(table_name)
+        result = connection.exec_driver_sql(
+            "SELECT 1 FROM all_tables WHERE owner = ? AND table_name = ? "
+            "UNION ALL SELECT 1 FROM all_views WHERE owner = ? AND view_name = ?",
+            (owner, name, owner, name),
+        )
+        return result.first() is not None
 
     def get_columns(
         self, connection: Connection, table_name: str, schema: str | None = None, **kw: Any
