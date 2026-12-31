@@ -355,6 +355,10 @@ async def test_entity_names_are_filtered_and_exact_matches_ranked_before_limit(s
     assert await graph.entities(limit=1, name="  ") == []
     assert await graph.entities(limit=1, name="CAD", types=["other"]) == []
     assert await GraphQueries(session, {"b": None}).entities(limit=1, name="CAD") == []
+    # A name in the partition is not proof that it occurs in a permitted input.
+    other = GraphQueries(session, {"a": ["unpublished"]})
+    assert await other.entities(limit=1, name="CAD") == []
+    assert await GraphQueries(session, {"a": ()}).entities(limit=1, name="CAD") == []
 
 
 async def test_negative_limits_cannot_disable_sql_row_bounds(session):

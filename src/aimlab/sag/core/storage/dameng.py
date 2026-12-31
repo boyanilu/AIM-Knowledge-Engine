@@ -11,6 +11,7 @@ from dmSQLAlchemy.dmasync import (
     AsyncAdapt_dmasync_cursor,
     DMDialectAsync_dmasync,
     DMExecutionContextAsync_dmasync,
+    connect_async,
 )
 from dmSQLAlchemy.dmpython import DMCompiler_dmPython
 from dmSQLAlchemy.json import JSONIndexType
@@ -34,6 +35,7 @@ from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.sql.elements import False_, Label, True_
 from sqlalchemy.sql.selectable import Exists
 from sqlalchemy.types import NullType, TypeEngine
+from sqlalchemy.util.concurrency import await_only
 
 from aimlab.sag.exceptions import StorageInitializationError
 
@@ -193,7 +195,23 @@ class DamengDialect(DMDialectAsync_dmasync):
         schema = kwargs.get("database")
         if not schema:
             raise StorageInitializationError("DM requires the application schema name")
-        dbapi = super().connect(*args, **kwargs)
+        # DM can log in and then reject the schema on its first cursor,
+        # before SQLAlchemy has received a connection it can close. Track
+        # the native session per attempt, never on the shared dialect.
+        creator = kwargs.pop("async_creator_fn", connect_async)
+        native: Any = None
+
+        async def open_session(*a: Any, **kw: Any) -> Any:
+            nonlocal native
+            native = await creator(*a, **kw)
+            return native
+
+        try:
+            dbapi = super().connect(*args, async_creator_fn=open_session, **kwargs)
+        except BaseException:
+            if native is not None:
+                await_only(native.close())
+            raise
         try:
             with dbapi.cursor() as cursor:
                 # Verify the resolved schema before issuing application DDL or DML.
