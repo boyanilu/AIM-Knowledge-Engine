@@ -6,6 +6,8 @@
   SQLAlchemy pool factory. Both providers work with the existing LanceDB
   vector store. Fresh deployments can use separate metadata and engine
   databases. Existing local stores keep their current configuration.
+- Check DM8 tables and views using the active SQLAlchemy connection, avoiding
+  repeated driver deprecation warnings during schema checks.
 - Add exact native OceanBase vector search for small tenants and batch
   compatible writes. The default continues to build HNSW indexes. Switching
   the query setting preserves existing indexes and data.

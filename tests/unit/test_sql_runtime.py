@@ -148,3 +148,20 @@ def test_dm_schema_check_closes_wrong_connection(monkeypatch):
     driver.close.assert_called_once_with()
     assert execute.call_count == 1
     assert "CURRENT_SCHEMA" in execute.call_args.args[1]
+
+
+def test_dm_table_checks_use_the_scoped_connection_and_include_views():
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from aimlab.sag.core.storage.dameng import DamengDialect
+
+    dialect = DamengDialect()
+    dialect.default_schema_name = "app"
+    connection = Mock(spec=["exec_driver_sql"])
+    connection.exec_driver_sql.return_value.first.side_effect = [(1,), None]
+    assert dialect.has_table(connection, "documents")
+    sql, params = connection.exec_driver_sql.call_args.args
+    assert "all_tables" in sql and "all_views" in sql
+    assert params == ("APP", "DOCUMENTS", "APP", "DOCUMENTS")
+    assert not dialect.has_table(connection, "MixedCase", schema="another")
+    params = connection.exec_driver_sql.call_args.args[1]
+    assert params == ("ANOTHER", "MixedCase", "ANOTHER", "MixedCase")
