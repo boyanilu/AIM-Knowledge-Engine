@@ -150,6 +150,28 @@ def test_dm_schema_check_closes_wrong_connection(monkeypatch):
     assert "CURRENT_SCHEMA" in execute.call_args.args[1]
 
 
+async def test_dm_closes_native_connection_if_driver_initialization_fails(monkeypatch):
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from dmSQLAlchemy.dmasync import DMDialectAsync_dmasync
+    from sqlalchemy.util.concurrency import await_only, greenlet_spawn
+
+    from aimlab.sag.core.storage.dameng import DamengDialect
+
+    native = SimpleNamespace(close=AsyncMock())
+    creator = AsyncMock(return_value=native)
+
+    def reject(self, *, async_creator_fn, **kwargs):
+        # DM can open a session but fail to create the first cursor.
+        await_only(async_creator_fn(**kwargs))
+        raise RuntimeError("cursor initialization failed")
+
+    monkeypatch.setattr(DMDialectAsync_dmasync, "connect", reject)
+    with pytest.raises(RuntimeError, match="cursor initialization failed"):
+        await greenlet_spawn(DamengDialect().connect, database="APP", async_creator_fn=creator)
+    creator.assert_awaited_once_with(database="APP")
+    native.close.assert_awaited_once_with()
+
+
 def test_dm_table_checks_use_the_scoped_connection_and_include_views():
     pytest.importorskip("dmSQLAlchemy.dmasync")
     from aimlab.sag.core.storage.dameng import DamengDialect

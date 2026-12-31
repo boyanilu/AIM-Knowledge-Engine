@@ -7,7 +7,8 @@
   vector store. Fresh deployments can use separate metadata and engine
   databases. Existing local stores keep their current configuration.
 - Check DM8 tables and views using the active SQLAlchemy connection, avoiding
-  repeated driver deprecation warnings during schema checks.
+  repeated driver deprecation warnings during schema checks. Close the DM8
+  session if driver initialization fails after login.
 - Add exact native OceanBase vector search for small tenants and batch
   compatible writes. The default continues to build HNSW indexes. Switching
   the query setting preserves existing indexes and data. Bind query vectors
