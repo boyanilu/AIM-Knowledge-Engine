@@ -14,6 +14,11 @@
   compatible writes. The default continues to build HNSW indexes. Switching
   the query setting preserves existing indexes and data. Bind query vectors
   as parameters to reuse SQL statements without caching the coordinates.
+- Skip case conversion across chunk bodies when a literal search term
+  contains only CJK ideographs and ASCII digits. Keep the existing case
+  handling and wildcard escaping for other patterns.
+- Let hosts batch concurrent OceanBase entity name searches within one
+  request. Full-text scores, limits and tie ordering stay per partition.
 - Skip entity ranking for absent names. Break tied openGauss entity names
   in the same byte order as SQLite, preserving case-insensitive matching.
 - Keep the returned and stored timestamps identical when deletion or lease

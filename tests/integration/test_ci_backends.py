@@ -304,6 +304,43 @@ async def _check_entity_name_tie(session, graph, namespace, event_id):
     assert [row.name for row in rows] == ["Valve_A", "Valve_a"]
 
 
+async def _check_entity_batch(store, namespace):
+    from unittest.mock import patch
+
+    from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+    from aimlab.sag.storage import batch_oceanbase_entity_queries
+
+    # The fallback has the same results. Verify a successful grouped read.
+    grouped = []
+    original = OceanBaseVectorStore.entity_matches_by_source
+
+    async def track(*args):
+        rows = await original(*args)
+        grouped.append(set(rows))
+        return rows
+
+    async def query(partition):
+        return await store.query(
+            "entity_vectors",
+            VectorQuery(
+                filters=Filter.one_of("data_source_id", [partition]),
+                text="Acme Corporation",
+                text_fields=("normalized_name^3", "name^2"),
+                limit=1,
+            ),
+        )
+
+    expected = await query(namespace)
+    assert expected
+    with (
+        patch.object(OceanBaseVectorStore, "entity_matches_by_source", track),
+        batch_oceanbase_entity_queries(concurrency=2),
+    ):
+        found, empty = await asyncio.gather(query(namespace), query(namespace + " "))
+    assert grouped == [{namespace, namespace + " "}]
+    assert found == expected and empty == []
+
+
 async def test_provision_write_restart_search_delete(tmp_path):
     if not {"SAG_CI_BACKEND", "SAG_CI_SQL_PORT", "SAG_CI_ES_PORT"}.intersection(os.environ):
         pytest.skip("requires disposable backend services")
@@ -311,7 +348,7 @@ async def test_provision_write_restart_search_delete(tmp_path):
     request = ProcessSourceRequest(
         context=_context(namespace, 1),
         source=TextSource(
-            text="Acme Corporation completed the database migration.",
+            text="Acme Corporation completed the database migration. 项目2026",
             descriptor=SourceDescriptor(
                 data_source_id=namespace, source_id=source_id, source_type="text", title="Acme"
             ),
@@ -356,6 +393,9 @@ async def test_provision_write_restart_search_delete(tmp_path):
                 # The DM driver used to return no records through fetchmany.
                 outline = await reader.section_headings(limit=None)
                 assert [row.id for row in outline] == written.result["chunk_ref"]["chunk_ids"]
+                [hit] = await reader.grep_with_locations("项目2026", limit=1)
+                assert hit.id == outline[0].id
+                assert not await reader.grep("项目2025", limit=1)
                 assert not await ContentQueries(session, {namespace: ()}).section_headings(limit=2)
                 evidence = await GraphQueries(session, {namespace: (source_id,)}).candidates(
                     chunks={namespace: [row.id for row in outline]},
@@ -409,6 +449,8 @@ async def test_provision_write_restart_search_delete(tmp_path):
             lexical = VectorQuery(filters=filters, text="migration", limit=5)
             [word] = await store.query("source_chunks", lexical)
             assert word.id == stored.id
+            if config.relational.provider == "oceanbase":
+                await _check_entity_batch(store, namespace)
 
             # Exercise the bound engine entry point as well as the image store.
             images = ImageIndex.open(config.vector)

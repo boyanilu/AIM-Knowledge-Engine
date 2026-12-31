@@ -110,8 +110,11 @@ def ranked_matches(
     where: str,
     limit: int,
     offset: int = 0,
+    per_source: bool = False,
 ) -> str:
     """One native full-text scan per field, with exact MAX aggregation before paging."""
+    if per_source and (table != "entity_vectors" or offset):
+        raise InvalidInputError("Per-source ranking requires the first page of entity matches")
     if not fields:
         raise InvalidInputError("OceanBase 全文检索至少需要一个索引字段")
     # NGRAM splits English and identifiers too. On plain ASCII queries require
@@ -129,6 +132,9 @@ def ranked_matches(
     # Joining MATCH predicates with OR yields a table scan on OceanBase 4.3.5.
     # With max aggregation, the winners must be in a field's top (offset + limit)
     # when every branch uses the same filters and deterministic tie-breaker.
+    # A global field limit could discard every hit for a smaller partition.
+    owner = ", BINARY `data_source_id` AS partition_id" if per_source else ""
+    page = "" if per_source else f" ORDER BY _score DESC, `id` ASC LIMIT {offset + limit}"
     candidates: list[str] = []
     filters = f"({where}) AND " if where else ""
     for i, (field, boost) in enumerate(fields):
@@ -139,9 +145,8 @@ def ranked_matches(
         boundary = f" AND LOWER(`{column}`) REGEXP :words" if exact_terms else ""
         params[f"boost_{i}"] = boost
         statement = (
-            f"SELECT `id`, :boost_{i} * {clause} AS _score FROM `{table}` "
-            f"WHERE {filters}{clause}{boundary} ORDER BY _score DESC, `id` ASC "
-            f"LIMIT {offset + limit}"
+            f"SELECT `id`{owner}, :boost_{i} * {clause} AS _score FROM `{table}` "
+            f"WHERE {filters}{clause}{boundary}{page}"
         )
         candidates.append(statement)
     union = (
@@ -149,6 +154,16 @@ def ranked_matches(
         if len(candidates) > 1
         else candidates[0]
     )
+    if per_source:
+        return (
+            f"SELECT {projection}, ranked._score AS _score FROM ("
+            "SELECT matched_id, partition_id, _score, ROW_NUMBER() OVER ("
+            "PARTITION BY partition_id ORDER BY _score DESC, matched_id ASC) AS hit_rank FROM ("
+            f"SELECT `id` AS matched_id, partition_id, MAX(_score) AS _score FROM ({union}) AS candidates "
+            "GROUP BY partition_id, `id`) AS matches"
+            f") AS ranked JOIN `{table}` AS records ON records.`id` = ranked.matched_id "
+            f"WHERE ranked.hit_rank <= {limit} ORDER BY ranked.partition_id, ranked.hit_rank"
+        )
     return (
         f"SELECT {projection}, ranked._score AS _score FROM ("
         f"SELECT `id` AS matched_id, MAX(_score) AS _score FROM ({union}) AS candidates "

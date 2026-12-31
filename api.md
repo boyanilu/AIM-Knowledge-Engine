@@ -48,6 +48,16 @@ change the physical indexes. Size the tenant for the actual vector count and
 width, including any parallel rebuild. Full-text indexes are still required
 for lexical search.
 
+When dispatching one search across concurrent source readers, a host may
+wrap task creation and completion in
+`with batch_oceanbase_entity_queries(concurrency=workers):` from
+`aimlab.sag.storage`. Set `workers` to the smaller of the reader count
+and the concurrency limit. Matching entity name queries with identical
+connection settings share a full-text scan. Each partition retains its own
+limit, scores and tie order. A full group starts immediately. Other groups
+wait up to 50 ms. Use a separate context for each request. No queries are
+shared outside the context or across distinct connection settings.
+
 New native vector and image tables use `LOB_INROW_THRESHOLD=16384`. This
 keeps a 2,560-dimensional float32 vector in the row on OceanBase 4.3.5 and
 reduces I/O during filtered scans. New entity, event and association tables
