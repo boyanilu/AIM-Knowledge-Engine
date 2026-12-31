@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from decimal import Decimal
+from itertools import groupby
 from typing import Any
 
 from dmSQLAlchemy.dmasync import (
@@ -274,34 +275,72 @@ class DamengDialect(DMDialectAsync_dmasync):
             raise NoSuchTableError(table_name)
         return columns
 
-    def get_indexes(
-        self, connection: Connection, table_name: str, schema: str | None = None, **kw: Any
-    ) -> list[dict[str, Any]]:
-        # Preserve composite key order. The native inspector can return columns
-        # in catalog scan order, including for a UNIQUE index.
+    @reflection.cache
+    def _schema_indexes(
+        self, connection: Connection, owner: str, **kw: Any
+    ) -> dict[str, list[dict[str, Any]]]:
+        # DM8 scans the catalog even for a single table. Fetch the schema
+        # once per Inspector, with no cache across validation passes.
         rows = connection.exec_driver_sql(
-            "SELECT i.index_name, i.uniqueness, c.column_name "
+            "SELECT i.table_name, i.index_name, i.uniqueness, c.column_name "
             "FROM all_indexes i JOIN all_ind_columns c ON "
             "i.owner = c.index_owner AND i.index_name = c.index_name "
-            "WHERE i.table_owner = ? AND i.table_name = ? "
-            "ORDER BY i.index_name, c.column_position",
-            (
-                self.denormalize_name(schema or self.default_schema_name),
-                self.denormalize_name(table_name),
-            ),
+            "WHERE i.table_owner = ? "
+            "ORDER BY i.table_name, i.index_name, c.column_position",
+            (owner,),
         )
-        indexes: dict[str, dict[str, Any]] = {}
-        for name, kind, column in rows:
-            index = indexes.setdefault(
-                name,
+        indexes: dict[str, list[dict[str, Any]]] = {}
+        for (table, name, kind), columns in groupby(rows, key=lambda row: row[:3]):
+            indexes.setdefault(table, []).append(
                 {
                     "name": self.normalize_name(name),
                     "unique": kind == "UNIQUE",
-                    "column_names": [],
-                },
+                    "column_names": [self.normalize_name(row[3]) for row in columns],
+                }
             )
-            index["column_names"].append(self.normalize_name(column))
-        return list(indexes.values())
+        return indexes
+
+    def get_indexes(
+        self, connection: Connection, table_name: str, schema: str | None = None, **kw: Any
+    ) -> list[dict[str, Any]]:
+        owner = self.denormalize_name(schema or self.default_schema_name)
+        indexes = self._schema_indexes(connection, owner, info_cache=kw.get("info_cache"))
+        return indexes.get(self.denormalize_name(table_name), [])
+
+    @reflection.cache
+    def _schema_constraints(
+        self, connection: Connection, owner: str, **kw: Any
+    ) -> dict[str, list[tuple[Any, ...]]]:
+        # The driver's multi-table method caches results across connections.
+        # Keep its per-table row contract but scope the cache to the Inspector.
+        rows = connection.exec_driver_sql(
+            "SELECT k.table_name, k.constraint_name, k.constraint_type, c.column_name, "
+            "r.table_name, r.column_name, r.owner, c.position, r.position, k.delete_rule "
+            "FROM user_constraints k JOIN user_cons_columns c "
+            "ON c.owner = k.owner AND c.constraint_name = k.constraint_name "
+            "LEFT JOIN user_cons_columns r ON r.owner = k.r_owner "
+            "AND r.constraint_name = k.r_constraint_name AND r.position = c.position "
+            "WHERE k.owner = ? AND k.constraint_type IN ('P', 'U', 'R') "
+            "ORDER BY k.table_name, k.constraint_name, c.position",
+            (owner,),
+        )
+        grouped: dict[str, list[tuple[Any, ...]]] = {}
+        for row in rows:
+            grouped.setdefault(row[0], []).append(tuple(row[1:]))
+        return grouped
+
+    def _get_constraint_data(
+        self,
+        connection: Connection,
+        table_name: str,
+        schema: str | None = None,
+        dblink: str = "",
+        **kw: Any,
+    ) -> Any:
+        owner = self.denormalize_name(schema or self.default_schema_name)
+        if dblink or owner != self.denormalize_name(self.default_schema_name):
+            return super()._get_constraint_data(connection, table_name, schema, dblink, **kw)
+        return self._schema_constraints(connection, owner, **kw).get(table_name, [])
 
     def get_foreign_keys(
         self, connection: Connection, table_name: str, schema: str | None = None, **kw: Any

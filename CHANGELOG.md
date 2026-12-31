@@ -8,7 +8,8 @@
   databases. Existing local stores keep their current configuration.
 - Check DM8 tables and views using the active SQLAlchemy connection, avoiding
   repeated driver deprecation warnings during schema checks. Close the DM8
-  session if driver initialization fails after login.
+  session if driver initialization fails after login. Read DM8 indexes and
+  constraints in batches per schema inspection, preserving key column order.
 - Add exact native OceanBase vector search for small tenants and batch
   compatible writes. The default continues to build HNSW indexes. Switching
   the query setting preserves existing indexes and data. Bind query vectors

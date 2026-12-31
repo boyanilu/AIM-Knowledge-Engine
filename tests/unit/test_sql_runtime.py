@@ -187,3 +187,64 @@ def test_dm_table_checks_use_the_scoped_connection_and_include_views():
     assert not dialect.has_table(connection, "MixedCase", schema="another")
     params = connection.exec_driver_sql.call_args.args[1]
     assert params == ("ANOTHER", "MixedCase", "ANOTHER", "MixedCase")
+
+
+def test_dm_orders_composite_indexes_and_caches_only_within_one_schema_inspection():
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from aimlab.sag.core.storage.dameng import DamengDialect
+
+    dialect = DamengDialect()
+    dialect.default_schema_name = "app"
+    connection = Mock(spec=["exec_driver_sql"])
+    connection.exec_driver_sql.side_effect = [
+        [
+            ("ARTICLE", "IDX_NAME", "NONUNIQUE", "NAME"),
+            ("ARTICLE", "IDX_OWNER", "UNIQUE", "USER_ID"),
+            ("ARTICLE", "IDX_OWNER", "UNIQUE", "ARTICLE_ID"),
+            ("Other", "IDX_TYPE", "NONUNIQUE", "KIND"),
+        ],
+        [],
+        [],
+    ]
+    cache: dict = {}
+    article = dialect.get_indexes(connection, "article", info_cache=cache)
+    assert article == [
+        {"name": "idx_name", "unique": False, "column_names": ["name"]},
+        {"name": "idx_owner", "unique": True, "column_names": ["user_id", "article_id"]},
+    ]
+    assert dialect.get_indexes(connection, "Other", info_cache=cache) == [
+        {"name": "idx_type", "unique": False, "column_names": ["kind"]}
+    ]
+    assert dialect.get_indexes(connection, "empty", info_cache=cache) == []
+    sql, params = connection.exec_driver_sql.call_args.args
+    assert "ORDER BY i.table_name, i.index_name, c.column_position" in sql
+    assert params == ("APP",)
+    connection.exec_driver_sql.assert_called_once()
+    assert dialect.get_indexes(connection, "article", schema="other", info_cache=cache) == []
+    assert connection.exec_driver_sql.call_args.args[1] == ("OTHER",)
+    assert dialect.get_indexes(connection, "article", info_cache={}) == []
+    assert connection.exec_driver_sql.call_count == 3
+
+
+def test_dm_constraint_rows_stay_ordered_and_scoped_to_one_inspector():
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from aimlab.sag.core.storage.dameng import DamengDialect
+
+    dialect = DamengDialect()
+    dialect.default_schema_name = "app"
+    first = ("FK_ED", "R", "SOURCE", "DOC", "SOURCE_ID", "APP", 1, 1, "CASCADE")
+    second = ("FK_ED", "R", "DOC_ID", "DOC", "ID", "APP", 2, 2, "CASCADE")
+    pk = ("PK_DOC", "P", "ID", None, None, None, 1, None, None)
+    connection = Mock(spec=["exec_driver_sql"])
+    connection.exec_driver_sql.side_effect = [
+        [("DOC", *pk), ("EVENT", *first), ("EVENT", *second)],
+        [],
+    ]
+    cache: dict = {}
+    assert dialect._get_constraint_data(connection, "DOC", info_cache=cache) == [pk]
+    assert dialect._get_constraint_data(connection, "EVENT", info_cache=cache) == [first, second]
+    sql, params = connection.exec_driver_sql.call_args.args
+    assert "r.position = c.position" in sql
+    assert params == ("APP",)
+    connection.exec_driver_sql.assert_called_once()
+    assert dialect._get_constraint_data(connection, "DOC", info_cache={}) == []
