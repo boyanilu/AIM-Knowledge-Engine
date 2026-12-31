@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from array import array
 
 import pytest
@@ -13,7 +14,7 @@ import pytest
 from aimlab.sag.core.storage import oceanbase_store as ob
 from aimlab.sag.core.storage.oceanbase_projection import needs_split
 from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
-from aimlab.sag.exceptions import StorageSchemaMismatchError
+from aimlab.sag.exceptions import InvalidInputError, StorageSchemaMismatchError
 
 VEC = [0.1 * i for i in range(16)]  # 长度 16 > 8 → 判定为向量
 
@@ -31,6 +32,14 @@ def test_helpers_types_and_literal() -> None:
     assert ob._vec_literal([1, 2]) == "[1.0,2.0]"
     assert ob._ident("name.keyword") == "name_keyword"
     assert ob._doc_id({"chunk_id": "c1"}) == "c1"
+
+
+def test_vector_json_preserves_float_values_and_rejects_nonfinite() -> None:
+    values = [-0.0, 1.0, 1.0000001192092896, -1.25e-30, 1.0e30]
+    assert json.loads(ob._vec_literal(tuple(values))) == values
+    for invalid in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(InvalidInputError, match="finite"):
+            ob._vec_literal([1.0, invalid])
 
 
 def test_vector_ddl_uses_declared_width_and_table_local_index_names() -> None:
@@ -214,11 +223,9 @@ def test_legacy_sql_keeps_distance_and_binds_vectors_on_update() -> None:
         "entity_vectors", ["id", "name", "vector"], [":id", ":name", ":vector"], rebind=("vector",)
     )
     assert sql.endswith("ON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `vector` = :vector")
-    knn = OceanBaseVectorStore()._knn_sql(
-        "entity_vectors", "vector", [1.0, 2.0], ["id", "vector"], "", 1, 2
-    )
+    knn = OceanBaseVectorStore()._knn_sql("entity_vectors", "vector", ["id", "vector"], "", 1, 2)
     assert "AS `__low_vector`" in knn
-    assert knn.endswith("ORDER BY cosine_distance(`vector`, '[1.0,2.0]') LIMIT 1")
+    assert knn.endswith("ORDER BY cosine_distance(`vector`, :query_vector) LIMIT 1")
 
 
 def test_upsert_sql_mysql_on_duplicate_key() -> None:
@@ -237,24 +244,24 @@ def test_upsert_sql_mysql_on_duplicate_key() -> None:
 def test_knn_sql_exact_and_approximate() -> None:
     store = OceanBaseVectorStore()
     # 无索引 → 精确(无 APPROXIMATE 关键字)
-    exact = store._knn_sql("entity_vectors", "vector", [1.0, 2.0], ["id", "name"], "", 5)
-    assert "cosine_distance(`vector`, '[1.0,2.0]')" in exact
+    exact = store._knn_sql("entity_vectors", "vector", ["id", "name"], "", 5)
+    assert "cosine_distance(`vector`, :query_vector)" in exact
     # _score 归一到 ES 的 (1 + cos) / 2 尺度，而非裸余弦
     assert (
-        "(1 - (LEAST(2, GREATEST(0, cosine_distance(`vector`, '[1.0,2.0]'))) / 2)) AS _score"
+        "(1 - (LEAST(2, GREATEST(0, cosine_distance(`vector`, :query_vector))) / 2)) AS _score"
     ) in exact
-    assert "ORDER BY cosine_distance(`vector`, '[1.0,2.0]') LIMIT 5" in exact
+    assert "ORDER BY cosine_distance(`vector`, :query_vector) LIMIT 5" in exact
     assert "APPROXIMATE" not in exact
     # 有向量索引 → APPROXIMATE(ANN)
     store._approx_cols.add("entity_vectors.vector")
-    approx = store._knn_sql("entity_vectors", "vector", [1.0, 2.0], ["id"], "", 5)
-    assert "ORDER BY cosine_distance(`vector`, '[1.0,2.0]') APPROXIMATE LIMIT 5" in approx
+    approx = store._knn_sql("entity_vectors", "vector", ["id"], "", 5)
+    assert "ORDER BY cosine_distance(`vector`, :query_vector) APPROXIMATE LIMIT 5" in approx
 
 
 def test_exact_mode_ignores_an_existing_hnsw_index() -> None:
     store = OceanBaseVectorStore(use_hnsw=False)
     store._approx_cols.add("entity_vectors.vector")
-    sql = store._knn_sql("entity_vectors", "vector", [1.0, 2.0], ["id"], "", 5)
+    sql = store._knn_sql("entity_vectors", "vector", ["id"], "", 5)
     assert "APPROXIMATE" not in sql
     assert "cosine_distance" in sql
 
@@ -289,10 +296,31 @@ async def test_writes_keep_order_and_explicit_vector_nulls(monkeypatch, legacy):
     assert rows[-1]["content_vector"] is None
 
 
+async def test_knn_binds_each_query_vector_separately() -> None:
+    from unittest.mock import AsyncMock, MagicMock, Mock
+
+    runtime = MagicMock()
+    conn = runtime.engine.return_value.connect.return_value.__aenter__.return_value
+    conn.execute = AsyncMock(return_value=Mock())
+    conn.execute.return_value.fetchall.return_value = []
+    store = OceanBaseVectorStore(runtime=runtime)
+    store._ready_tables.add("entity_vectors")
+    store._columns["entity_vectors"] = (("id", "varchar"), ("vector", "vector"))
+    for vec in ([1.0, 2.0], [3.0, 4.0]):
+        await store.vector_search(
+            "entity_vectors", "vector", vec, filter_query={"term": {"data_source_id": "a"}}
+        )
+    first, second = (call.args for call in conn.execute.await_args_list)
+    assert str(first[0]) == str(second[0])
+    assert str(first[0]).count(":query_vector") == 2
+    assert first[1] == {"f1": "a", "query_vector": "[1.0,2.0]"}
+    assert second[1] == {"f1": "a", "query_vector": "[3.0,4.0]"}
+
+
 def test_knn_sql_with_where() -> None:
     store = OceanBaseVectorStore()
     store._approx_cols.add("t.vector")
-    sql = store._knn_sql("t", "vector", [1.0], ["id"], "`data_source_id` = :f1", 3)
+    sql = store._knn_sql("t", "vector", ["id"], "`data_source_id` = :f1", 3)
     assert "WHERE `data_source_id` = :f1 AND `vector` IS NOT NULL" in sql
     assert "APPROXIMATE" not in sql
 

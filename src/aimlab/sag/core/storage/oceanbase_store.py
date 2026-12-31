@@ -15,11 +15,13 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any, cast
 
+from pydantic import TypeAdapter
 from sqlalchemy import text
 
 from aimlab.sag._safe_error import safe_error_type
@@ -44,7 +46,12 @@ from aimlab.sag.core.storage.oceanbase_projection import (
     needs_split,
     select_columns,
 )
-from aimlab.sag.exceptions import ConfigError, StorageModeError, StorageSchemaMismatchError
+from aimlab.sag.exceptions import (
+    ConfigError,
+    InvalidInputError,
+    StorageModeError,
+    StorageSchemaMismatchError,
+)
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("storage.oceanbase")
@@ -52,6 +59,7 @@ logger = get_logger("storage.oceanbase")
 # Positive graph lookups must reach the index before applying a binary
 # comparison. Prefix indexes preserve the full, unbounded stored identifiers.
 _GRAPH_KEYS = frozenset({"event_id", "entity_id"})
+_VECTOR_JSON = TypeAdapter(list[float])
 _IDENT = re.compile(r"[^a-zA-Z0-9_]")
 
 
@@ -67,7 +75,11 @@ def _table_ident(index: str) -> str:
 
 def _vec_literal(vec: VectorValue) -> str:
     """OceanBase 向量字面量:字符串 ``'[f0,f1,...]'``。"""
-    return "[" + ",".join(repr(float(x)) for x in vec) + "]"
+    values = list(map(float, vec))
+    # Do not allow a JSON serializer to replace a non-finite coordinate with null.
+    if not all(map(math.isfinite, values)):
+        raise InvalidInputError("OceanBase vectors require finite coordinates")
+    return _VECTOR_JSON.dump_json(values).decode("ascii")
 
 
 def _col_type(value: Any, *, declared: bool = False) -> str:
@@ -328,14 +340,16 @@ class OceanBaseVectorStore:
         self,
         table: str,
         col: str,
-        vector: list[float],
         select_cols: list[str],
         where: str,
         size: int,
         split_width: int | None = None,
     ) -> str:
-        """kNN SQL。向量字面量内联(满足 OB "与常量向量比较" 的 APPROXIMATE 约束)。"""
-        qv = _vec_literal(vector)
+        """Keep coordinates out of the SQLAlchemy statement cache.
+
+        The MySQL driver sends a quoted constant for the query parameter, including
+        for OceanBase's APPROXIMATE search.
+        """
         select_sql = _select_columns(table, select_cols, split_width)
         predicate = f"`{col}` IS NOT NULL"
         where_sql = f"WHERE {where} AND {predicate}" if where else f"WHERE {predicate}"
@@ -350,9 +364,9 @@ class OceanBaseVectorStore:
             # _score 对齐 ES ``similarity="cosine"`` 的 (1 + cos) / 2 语义，
             # 见 index_schemas.cosine_distance_to_score。
             f"SELECT {select_sql}, "
-            f"(1 - (LEAST(2, GREATEST(0, cosine_distance(`{col}`, '{qv}'))) / 2)) AS _score "
+            f"(1 - (LEAST(2, GREATEST(0, cosine_distance(`{col}`, :query_vector))) / 2)) AS _score "
             f"FROM `{table}` {where_sql} "
-            f"ORDER BY cosine_distance(`{col}`, '{qv}') {approx}LIMIT {int(size)}"
+            f"ORDER BY cosine_distance(`{col}`, :query_vector) {approx}LIMIT {int(size)}"
         )
 
     def _translate_filter(self, fq: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
@@ -649,9 +663,8 @@ class OceanBaseVectorStore:
             return []
         where, params = self._translate_filter(filter_query)
         cols = await self._scalar_columns(table, include_vector)
-        sql = self._knn_sql(
-            table, col, vector, cols, where, size, await self._split_width(table, cols)
-        )
+        sql = self._knn_sql(table, col, cols, where, size, await self._split_width(table, cols))
+        params["query_vector"] = _vec_literal(vector)
         async with self._engine().connect() as conn:
             result = await conn.execute(text(sql), params)
             return [_decode_row(index, dict(r._mapping)) for r in result.fetchall()]

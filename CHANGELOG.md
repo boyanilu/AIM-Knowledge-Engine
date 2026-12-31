@@ -10,7 +10,10 @@
   repeated driver deprecation warnings during schema checks.
 - Add exact native OceanBase vector search for small tenants and batch
   compatible writes. The default continues to build HNSW indexes. Switching
-  the query setting preserves existing indexes and data.
+  the query setting preserves existing indexes and data. Bind query vectors
+  as parameters to reuse SQL statements without caching the coordinates.
+- Skip entity ranking for absent names. Break tied openGauss entity names
+  in the same byte order as SQLite, preserving case-insensitive matching.
 - See [server databases](api.md#server-databases) for driver extras,
   compatibility modes and verification. To roll back, switch the code,
   dependencies and storage configuration together to the previous backup.

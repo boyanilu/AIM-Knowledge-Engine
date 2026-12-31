@@ -276,6 +276,34 @@ async def _check_large_manifest(engine, namespace, event_ids):
     return active_generation_vector_filter(large)
 
 
+async def _check_entity_name_tie(session, graph, namespace, event_id):
+    from sqlalchemy import select
+
+    from aimlab.sag.db.models import Entity, EventEntity
+
+    # Same heat in two categories. Byte order must win even with a locale
+    # that places lowercase first. The surrounding read session rolls back.
+    type_id = await session.scalar(
+        select(Entity.entity_type_id).where(Entity.data_source_id == namespace).limit(1)
+    )
+    for kind, name in (("part", "Valve_a"), ("label", "Valve_A")):
+        key = str(uuid4())
+        session.add(
+            Entity(
+                id=key,
+                data_source_id=namespace,
+                entity_type_id=type_id,
+                type=kind,
+                name=name,
+                normalized_name=name.lower(),
+            )
+        )
+        session.add(EventEntity(id=str(uuid4()), event_id=event_id, entity_id=key))
+    await session.flush()
+    rows = await graph.entities(limit=2, name="valve_a")
+    assert [row.name for row in rows] == ["Valve_A", "Valve_a"]
+
+
 async def test_provision_write_restart_search_delete(tmp_path):
     if not {"SAG_CI_BACKEND", "SAG_CI_SQL_PORT", "SAG_CI_ES_PORT"}.intersection(os.environ):
         pytest.skip("requires disposable backend services")
@@ -336,6 +364,12 @@ async def test_provision_write_restart_search_delete(tmp_path):
                     per_chunk=1,
                 )
                 assert evidence and evidence[0].id in written.result["event_ref"]["event_ids"]
+                graph = GraphQueries(session, {namespace: (source_id,)})
+                assert not await graph.entities(limit=1, name="missing company")
+                company = await graph.entities(limit=1, name="acme corporation")
+                assert company and company[0].name == "Acme Corporation"
+                if config.relational.provider == "opengauss":
+                    await _check_entity_name_tie(session, graph, namespace, evidence[0].id)
 
             scope = SearchScope(data_source_ids=(namespace,), source_ids=(source_id,))
             result = await reopened.search(
