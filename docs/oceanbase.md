@@ -35,6 +35,27 @@ Direct `VECTOR` text output retains only six significant digits. The compatibili
 path reconstructs float32 values on the client, increasing transfer costs for wide
 vectors. Ordinary nearest-neighbor queries operate on the stored column.
 
+## Bulk imports on small tenants
+
+Check the target tenant while running a representative import. On a small
+OceanBase CE 4.3.5 tenant, write throttling can delay a vector batch long
+enough to hit the query timeout. Check both MemStore usage and the tenant's
+write limits when error 4012 occurs. Other slow statements can also time out.
+
+```sql
+SELECT TENANT_ID, ACTIVE_SPAN, MEMSTORE_USED, MEMSTORE_LIMIT, FREEZE_TRIGGER, FREEZE_CNT
+FROM oceanbase.GV$OB_MEMSTORE;
+SHOW PARAMETERS LIKE 'writing_throttling_trigger_percentage';
+SHOW VARIABLES LIKE 'ob_query_timeout';
+```
+
+Check that compaction is keeping up and the tenant has space for the import.
+If write pressure persists, pause competing imports and ask the administrator
+to review the tenant's memory and disk capacity. Resume from the last verified
+checkpoint once there is headroom. The engine leaves tenant settings and
+compaction scheduling to the administrator. See [OceanBase's guidance on
+write throttling](https://docs.oceanbase.com/oceanbase-database/V4.3.5-before-you-begin-with-oceanbase).
+
 ## Lexical search
 
 In normal mode, 4.3.5.1 (BP1) and later validate seven single-column NGRAM(2)
