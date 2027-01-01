@@ -391,19 +391,25 @@ async def test_filtered_tree_rebases_descendants_before_restore_and_rebuild(sess
         writer = PartitionWriter(session, "tree")
         await writer.reserve("tree")
         await writer.add("articles", id="doc", title="doc")
+        await writer.add("articles", id="other", title="other")
         for depth, key in enumerate(("root", "parent", "child")):
             await writer.add("events", **_event(key, level=depth))
+        other = _event("outside")
+        other.update(source_id="other", article_id="other")
+        await writer.add("events", **other)
         await writer.add("types", id="type", type="part", name="part")
-        await writer.add(
-            "entities",
-            id="e",
-            type="part",
-            entity_type_id="type",
-            name="valve",
-            normalized_name="valve",
-        )
+        for key in ("valve", "unlinked", "outside"):
+            await writer.add(
+                "entities",
+                id=key,
+                type="part",
+                entity_type_id="type",
+                name=key,
+                normalized_name=key,
+            )
         for key in ("child", "parent"):
-            await writer.add("event_entities", id="link-" + key, event_id=key, entity_id="e")
+            await writer.add("event_entities", id="link-" + key, event_id=key, entity_id="valve")
+        await writer.add("event_entities", id="other-link", event_id="outside", entity_id="outside")
         await writer.finish([("parent", "root"), ("child", "parent")])
 
     async with sessions() as session:
@@ -414,6 +420,17 @@ async def test_filtered_tree_rebases_descendants_before_restore_and_rebuild(sess
             "child": 2,
         }
         view = PublishedPartition(session, "tree", ["doc"], linked_events_only=True)
+        # Keep both edges but export their shared entity only once.
+        for selected in (full, view):
+            assert await selected.count("entities") == 1
+            assert [r["id"] async for r in selected.rows("entities")] == ["valve"]
+            assert [key async for batch in selected.id_batches("entities") for key in batch] == [
+                "valve"
+            ]
+            assert [r["id"] async for r in selected.rows("event_entities", peers=True)] == [
+                "link-child",
+                "link-parent",
+            ]
         # IDs sort child before parent, regardless of the insertion order.
         assert [
             (r["id"], r["parent_id"], r["level"]) async for r in view.rows("events", peers=True)
