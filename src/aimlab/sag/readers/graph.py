@@ -97,10 +97,13 @@ class GraphQueries(PublishedQueries):
             )
             .label("chunk_rank")
         )
+        ranking = select(*_event_columns(with_content=True), chunk_rank).where(
+            or_(*filters), self._events(point=True)
+        )
+        # DM loses the qualified window alias in a limited derived table
+        # when the outer query also filters that rank. A CTE keeps the name.
         ranked = (
-            select(*_event_columns(with_content=True), chunk_rank)
-            .where(or_(*filters), self._events(point=True))
-            .subquery()
+            ranking.cte() if self._session.get_bind().dialect.name == "dm" else ranking.subquery()
         )
         direct = {item_id for ids in events.values() for item_id in ids}
         condition = ranked.c.chunk_rank <= per_chunk
@@ -180,7 +183,7 @@ class GraphQueries(PublishedQueries):
     ) -> list[RankedEntity]:
         """Filter scoped entities by literal name and rank exact matches before substrings."""
         check_limit(limit)
-        if name is not None and not name.strip():
+        if not self._sources or not limit or (name is not None and not name.strip()):
             return []
         heat = (
             select(
@@ -204,9 +207,27 @@ class GraphQueries(PublishedQueries):
             stmt = stmt.where(Entity.type.in_(types))
         if name is not None:
             matches = await literal_match(self._session, Entity.name, name)
+            # An absent name is common when searching several partitions in turn.
+            # Skip the heat aggregation only on a miss. A match still needs the
+            # full publication and input checks in the ranked query below.
+            candidate = (
+                select(literal(1))
+                .select_from(Entity)
+                .where(any_id(Entity.data_source_id, tuple(self._sources)), matches)
+                .limit(1)
+            )
+            if await self._session.scalar(candidate) is None:
+                return []
             exact = await literal_match(self._session, Entity.name, name, exact=True)
             stmt = stmt.where(matches).order_by(case((exact, 0), else_=1))
-        stmt = stmt.order_by(heat.c.heat.desc(), Entity.name, Entity.id).limit(limit)
+        # openGauss locale ordering can put lowercase first in a tie. Use the
+        # same UTF-8 byte order as SQLite without changing case-insensitive matching.
+        sort_name = (
+            Entity.name.collate("C")
+            if self._session.get_bind().dialect.driver == "async_gaussdb"
+            else Entity.name
+        )
+        stmt = stmt.order_by(heat.c.heat.desc(), sort_name, Entity.id).limit(limit)
         return [RankedEntity(*row) for row in await self._session.execute(stmt)]
 
     async def context(self, entity_id: str, *, limit: int) -> list[EventText]:

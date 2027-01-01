@@ -13,6 +13,74 @@ To share clients and concurrency limits across sources, create one
 `async with runtime.bind(data_source_id) as engine` for each source and call
 `await runtime.aclose()` after closing all handles.
 
+## Server databases
+
+Install the selected driver extra from the same engine revision. The default
+local installation keeps SQLite and LanceDB. Use a separate empty database
+or schema for each installation and for each incompatible vector width.
+
+| Relational provider | Extra | Server setup | Vector provider |
+| --- | --- | --- | --- |
+| `dm` | `dm` | DM8, case-sensitive database, UTF-8, ordinary application schema, port 5236 | `lancedb` |
+| `opengauss` | `opengauss` | openGauss 7 with `DBCOMPATIBILITY = 'PG'`, port 5432 | `lancedb` |
+| `oceanbase` | `mysql` | MySQL-mode tenant with vector and full-text support, port 2881 | `oceanbase` |
+
+Set `SAG_RELATIONAL_PROVIDER`, `SAG_RELATIONAL_HOST`, `SAG_RELATIONAL_USER`,
+`SAG_RELATIONAL_PASSWORD` and `SAG_RELATIONAL_DATABASE`. Override the default
+port with `SAG_RELATIONAL_PORT`. For DM, use the schema name in the database
+field. The driver checks the current schema on each new connection. Configure
+DM SSL in the native driver. The generic TLS option is rejected on DM.
+openGauss uses the async-gaussdb client and accepts the PostgreSQL TLS
+options. The server must identify itself as openGauss in PG compatibility mode.
+
+Set `SAG_VECTOR_PROVIDER=lancedb` and an isolated `SAG_VECTOR_LANCEDB_PATH`
+for local vector storage. For native OceanBase set `SAG_VECTOR_PROVIDER=oceanbase`
+and supply `SAG_VECTOR_OB_HOST`, `SAG_VECTOR_OB_PORT`, `SAG_VECTOR_OB_USER`,
+`SAG_VECTOR_OB_PASSWORD` and `SAG_VECTOR_OB_DATABASE` independently. The
+relation and vector pools may point to the same OceanBase database.
+
+OceanBase defaults to `SAG_VECTOR_OB_INDEX_TYPE=hnsw`. To run on a smaller
+tenant, set `exact` before provisioning. This skips the HNSW build and uses
+exact cosine ranking on native vector columns. Filtered searches always use
+exact ranking so excluded versions cannot take a candidate's place. Changing
+this setting leaves existing indexes intact. Provision a fresh generation to
+change the physical indexes. Size the tenant for the actual vector count and
+width, including any parallel rebuild. Full-text indexes are still required
+for lexical search.
+
+When dispatching one search across concurrent source readers, a host may
+wrap task creation and completion in
+`with batch_oceanbase_entity_queries(concurrency=workers):` from
+`aimlab.sag.storage`. Set `workers` to the smaller of the reader count
+and the concurrency limit. Matching entity name queries with identical
+connection settings share a full-text scan. Each partition retains its own
+limit, scores and tie order. A full group starts immediately. Other groups
+wait up to 50 ms. Use a separate context for each request. No queries are
+shared outside the context or across distinct connection settings.
+
+New native vector and image tables use `LOB_INROW_THRESHOLD=16384`. This
+keeps a 2,560-dimensional float32 vector in the row on OceanBase 4.3.5 and
+reduces I/O during filtered scans. New entity, event and association tables
+also index 64-character prefixes of event and entity IDs. Comparisons still
+check the complete ID byte for byte. Existing tables keep their layout.
+To pick up both changes, rebuild into a fresh vector generation. A server
+must support the table option to provision the new layout.
+
+Call `await engine.init_schema()` to provision a new installation, then reopen
+it through the usual async context manager. Host applications can use
+`aimlab.sag.storage.create_relational_engine(config)` to open a separate
+SQLAlchemy pool. The host owns its schema and must call `await pool.dispose()`.
+Changing connection settings alone does not copy data. Back up the old
+installation and verify an export and restore before switching.
+
+For an offline integration check against **disposable loopback services** set
+`SAG_CI_BACKEND` to the relational provider and set `SAG_CI_SQL_PORT`,
+`SAG_CI_SQL_USER`, `SAG_CI_SQL_PASSWORD`, `SAG_CI_SQL_DATABASE`. Install the
+selected extra with `dev`, then run
+`uv run --no-sync python -m pytest tests/integration/test_ci_backends.py -k provision_write_restart_search_delete`.
+This writes test data and checks publication, isolation, restart, text and
+image search, and deletion using local model fixtures.
+
 ## Index and search a file
 
 Set `SAG_STORAGE_MODE=normal`, `OPENAI_API_KEY`, `LLM_MODEL` and `EMBEDDING_MODEL`.

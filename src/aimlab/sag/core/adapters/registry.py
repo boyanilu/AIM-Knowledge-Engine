@@ -28,6 +28,8 @@ _BUILTINS: dict[str, dict[str, Callable[..., Any]]] = {
         "oceanbase": defaults.OceanBaseVectorStoreAdapter,
     },
     "relational": {
+        "dm": lambda **kw: defaults.SqlAlchemyRelationalStore(provider="dm", **kw),
+        "opengauss": lambda **kw: defaults.SqlAlchemyRelationalStore(provider="opengauss", **kw),
         "mysql": lambda **kw: defaults.SqlAlchemyRelationalStore(provider="mysql", **kw),
         "postgres": lambda **kw: defaults.SqlAlchemyRelationalStore(provider="postgres", **kw),
         "sqlite": lambda **kw: defaults.SqlAlchemyRelationalStore(provider="sqlite", **kw),

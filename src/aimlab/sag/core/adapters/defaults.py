@@ -353,6 +353,10 @@ class _VectorStoreOperations:
                 )
                 raw_hits = self._response_hits(response)
 
+        return self._vector_hits(raw_hits, request)
+
+    @staticmethod
+    def _vector_hits(raw_hits: list[dict[str, Any]], request: VectorQuery) -> list[VectorHit]:
         hits: list[VectorHit] = []
         for raw_hit in raw_hits:
             record_id, payload, vectors = _split_document(raw_hit)
@@ -1213,6 +1217,19 @@ class OceanBaseVectorStoreAdapter(_VectorStoreOperations):
             available.add(Capability.LEXICAL_SEARCH)
         return frozenset(available)
 
+    async def query(self, collection: str, request: VectorQuery) -> list[VectorHit]:
+        if (
+            collection == "entity_vectors"
+            and request.text
+            and self.lexical_unavailable_reason is None
+        ):
+            from aimlab.sag.core.storage.oceanbase_batch import batch_matches
+
+            matches = await batch_matches(self._raw(), request)
+            if matches is not None:
+                return self._vector_hits(matches, request)
+        return await super().query(collection, request)
+
     async def detect_lexical_support(self) -> bool:
         """Read-only capability check for clients that have no running engine."""
         return await self._raw().detect_lexical_support()
@@ -1240,6 +1257,7 @@ class OceanBaseVectorStoreAdapter(_VectorStoreOperations):
             self._runtime = SqlRuntime(self._config.connection)
             self._client = OceanBaseVectorStore(
                 runtime=self._runtime,
+                use_hnsw=self._config.index_type == "hnsw",
                 storage_mode=self._storage_mode,
                 embedding_dimensions=self._embedding_dimensions,
             )
@@ -1287,7 +1305,9 @@ class SqlAlchemyRelationalStore:
         from aimlab.sag.core.storage.runtime import SqlRuntime
 
         self._config = config or RelationalConfig(
-            provider=cast(Literal["mysql", "postgres", "sqlite", "oceanbase"], provider),
+            provider=cast(
+                Literal["mysql", "postgres", "sqlite", "oceanbase", "dm", "opengauss"], provider
+            ),
             path="./.zleap/sag.db" if provider == "sqlite" else "",
         )
         self.provider = self._config.provider

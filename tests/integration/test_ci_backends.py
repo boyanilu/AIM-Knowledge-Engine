@@ -12,6 +12,7 @@ from aimlab.sag import DataEngine, EngineConfig
 from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EmbeddingConfig,
+    LanceDBVectorConfig,
     LLMConfig,
     OceanBaseConnectionConfig,
     OceanBaseVectorConfig,
@@ -54,6 +55,8 @@ async def _config(models, tmp_path):
         async with AsyncElasticsearch(hosts, max_retries=0) as es:
             assert (await es.info())["cluster_name"] == "sag-ci-backend"
         vector = ElasticsearchVectorConfig(hosts=hosts, namespace="aim_vectors_" + uuid4().hex)
+    elif backend in {"dm", "opengauss"}:
+        vector = LanceDBVectorConfig(path=str(tmp_path / "lancedb"))
     elif backend == "oceanbase":
         vector = OceanBaseVectorConfig(connection=OceanBaseConnectionConfig(**sql))
     else:
@@ -273,6 +276,71 @@ async def _check_large_manifest(engine, namespace, event_ids):
     return active_generation_vector_filter(large)
 
 
+async def _check_entity_name_tie(session, graph, namespace, event_id):
+    from sqlalchemy import select
+
+    from aimlab.sag.db.models import Entity, EventEntity
+
+    # Same heat in two categories. Byte order must win even with a locale
+    # that places lowercase first. The surrounding read session rolls back.
+    type_id = await session.scalar(
+        select(Entity.entity_type_id).where(Entity.data_source_id == namespace).limit(1)
+    )
+    for kind, name in (("part", "Valve_a"), ("label", "Valve_A")):
+        key = str(uuid4())
+        session.add(
+            Entity(
+                id=key,
+                data_source_id=namespace,
+                entity_type_id=type_id,
+                type=kind,
+                name=name,
+                normalized_name=name.lower(),
+            )
+        )
+        session.add(EventEntity(id=str(uuid4()), event_id=event_id, entity_id=key))
+    await session.flush()
+    rows = await graph.entities(limit=2, name="valve_a")
+    assert [row.name for row in rows] == ["Valve_A", "Valve_a"]
+
+
+async def _check_entity_batch(store, namespace):
+    from unittest.mock import patch
+
+    from aimlab.sag.core.storage.oceanbase_store import OceanBaseVectorStore
+    from aimlab.sag.storage import batch_oceanbase_entity_queries
+
+    # The fallback has the same results. Verify a successful grouped read.
+    grouped = []
+    original = OceanBaseVectorStore.entity_matches_by_source
+
+    async def track(*args):
+        rows = await original(*args)
+        grouped.append(set(rows))
+        return rows
+
+    async def query(partition):
+        return await store.query(
+            "entity_vectors",
+            VectorQuery(
+                filters=Filter.one_of("data_source_id", [partition]),
+                text="Acme Corporation",
+                text_fields=("normalized_name^3", "name^2"),
+                limit=1,
+            ),
+        )
+
+    expected = await query(namespace)
+    assert expected
+    with (
+        patch.object(OceanBaseVectorStore, "entity_matches_by_source", track),
+        batch_oceanbase_entity_queries(concurrency=2),
+    ):
+        found, empty = await asyncio.gather(query(namespace), query(namespace + " "))
+    assert grouped == [{namespace, namespace + " "}]
+    assert found == expected and empty == []
+
+
 async def test_provision_write_restart_search_delete(tmp_path):
     if not {"SAG_CI_BACKEND", "SAG_CI_SQL_PORT", "SAG_CI_ES_PORT"}.intersection(os.environ):
         pytest.skip("requires disposable backend services")
@@ -280,7 +348,7 @@ async def test_provision_write_restart_search_delete(tmp_path):
     request = ProcessSourceRequest(
         context=_context(namespace, 1),
         source=TextSource(
-            text="Acme Corporation completed the database migration.",
+            text="Acme Corporation completed the database migration. 项目2026",
             descriptor=SourceDescriptor(
                 data_source_id=namespace, source_id=source_id, source_type="text", title="Acme"
             ),
@@ -291,6 +359,23 @@ async def test_provision_write_restart_search_delete(tmp_path):
     )
     with local_models() as models:
         config = await _config(models, tmp_path)
+        if config.relational.provider == "dm":
+            from sqlalchemy.exc import DBAPIError
+
+            from aimlab.sag.exceptions import StorageInitializationError
+            from aimlab.sag.storage import create_relational_engine
+
+            pool = create_relational_engine(
+                config.relational.model_copy(update={"database": "wrong_schema"})
+            )
+            try:
+                # The native driver can reject the schema during login, before
+                # the dialect can check which schema the session resolved to.
+                with pytest.raises((StorageInitializationError, DBAPIError)):
+                    async with pool.connect():
+                        pytest.fail("DM silently used a different schema")
+            finally:
+                await pool.dispose()
         engine = DataEngine(config, data_source_id=namespace)
         await engine.init_schema()
         async with engine:
@@ -300,6 +385,32 @@ async def test_provision_write_restart_search_delete(tmp_path):
 
         # start() validates the existing server schema without provisioning it again.
         async with DataEngine(config, data_source_id=namespace) as reopened:
+            from aimlab.sag.readers.content import ContentQueries
+            from aimlab.sag.readers.graph import GraphQueries
+
+            async with reopened.resources.relational.session_factory()() as session:
+                reader = ContentQueries(session, {namespace: (source_id,)})
+                # The DM driver used to return no records through fetchmany.
+                outline = await reader.section_headings(limit=None)
+                assert [row.id for row in outline] == written.result["chunk_ref"]["chunk_ids"]
+                [hit] = await reader.grep_with_locations("项目2026", limit=1)
+                assert hit.id == outline[0].id
+                assert not await reader.grep("项目2025", limit=1)
+                assert not await ContentQueries(session, {namespace: ()}).section_headings(limit=2)
+                evidence = await GraphQueries(session, {namespace: (source_id,)}).candidates(
+                    chunks={namespace: [row.id for row in outline]},
+                    events={},
+                    limit=5,
+                    per_chunk=1,
+                )
+                assert evidence and evidence[0].id in written.result["event_ref"]["event_ids"]
+                graph = GraphQueries(session, {namespace: (source_id,)})
+                assert not await graph.entities(limit=1, name="missing company")
+                company = await graph.entities(limit=1, name="acme corporation")
+                assert company and company[0].name == "Acme Corporation"
+                if config.relational.provider == "opengauss":
+                    await _check_entity_name_tie(session, graph, namespace, evidence[0].id)
+
             scope = SearchScope(data_source_ids=(namespace,), source_ids=(source_id,))
             result = await reopened.search(
                 SearchRequest(
@@ -338,6 +449,8 @@ async def test_provision_write_restart_search_delete(tmp_path):
             lexical = VectorQuery(filters=filters, text="migration", limit=5)
             [word] = await store.query("source_chunks", lexical)
             assert word.id == stored.id
+            if config.relational.provider == "oceanbase":
+                await _check_entity_batch(store, namespace)
 
             # Exercise the bound engine entry point as well as the image store.
             images = ImageIndex.open(config.vector)

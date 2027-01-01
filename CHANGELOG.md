@@ -1,5 +1,37 @@
 # AIM Knowledge Engine changelog
 
+## 0.1.3
+
+- Add optional DM8 and openGauss relational providers and a host-owned
+  SQLAlchemy pool factory. Both providers work with the existing LanceDB
+  vector store. Fresh deployments can use separate metadata and engine
+  databases. Existing local stores keep their current configuration.
+- Check DM8 tables and views using the active SQLAlchemy connection, avoiding
+  repeated driver deprecation warnings during schema checks. Close the DM8
+  session if driver initialization fails after login. Read DM8 indexes and
+  constraints in batches per schema inspection, preserving key column order.
+- Add exact native OceanBase vector search for small tenants and batch
+  compatible writes. The default continues to build HNSW indexes. Switching
+  the query setting preserves existing indexes and data. Bind query vectors
+  as parameters to reuse SQL statements without caching the coordinates.
+- Skip case conversion across chunk bodies when a literal search term
+  contains only CJK ideographs and ASCII digits. Keep the existing case
+  handling and wildcard escaping for other patterns.
+- Let hosts batch concurrent OceanBase entity name searches within one
+  request. Full-text scores, limits and tie ordering stay per partition.
+- Skip entity ranking for absent names. Break tied openGauss entity names
+  in the same byte order as SQLite, preserving case-insensitive matching.
+- Verify both ends of an imported graph link with a primary key lookup
+  on openGauss. This avoids a slow nested loop when optimizer
+  statistics are missing immediately after a bulk load.
+- Reuse a filtered set of event and parent IDs during recursive SQLite
+  exports on SQLite 3.35 and later. Older versions keep the existing query.
+- Keep the returned and stored timestamps identical when deletion or lease
+  expiry updates an operation twice within one database clock tick.
+- See [server databases](api.md#server-databases) for driver extras,
+  compatibility modes and verification. To roll back, switch the code,
+  dependencies and storage configuration together to the previous backup.
+
 ## 0.1.2
 
 - **Publication and recovery** keep the last published text, counts, version

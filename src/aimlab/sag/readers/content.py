@@ -145,7 +145,15 @@ class ContentQueries(PublishedQueries):
 
     async def _grep_query(self, pattern: str, limit: int):
         check_limit(limit)
-        matches = await literal_match(self._session, SourceChunk.content, pattern)
+        # Unicode case folding cannot add, remove or change these ideographs
+        # or ASCII digits. Avoid folding the entire body for each lookup term.
+        if re.fullmatch(r"[0-9\u3400-\u4dbf\u4e00-\u9fff]+", pattern):
+            if self._session.get_bind().dialect.name == "sqlite":
+                matches = func.instr(SourceChunk.content, pattern) > 0
+            else:
+                matches = SourceChunk.content.like(f"%{pattern}%")
+        else:
+            matches = await literal_match(self._session, SourceChunk.content, pattern)
         return (
             select(SourceChunk.id, SourceChunk.heading, SourceChunk.content, SourceChunk.source_id)
             .where(self._where(SourceChunk), matches)

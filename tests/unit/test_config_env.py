@@ -24,7 +24,7 @@ from aimlab.sag.exceptions import ConfigError, ValidationError
 
 @pytest.mark.parametrize(
     ("provider", "port"),
-    [("mysql", 3306), ("postgres", 5432), ("oceanbase", 2881)],
+    [("mysql", 3306), ("postgres", 5432), ("oceanbase", 2881), ("dm", 5236), ("opengauss", 5432)],
 )
 def test_relational_config_uses_provider_default_port(provider: str, port: int) -> None:
     assert RelationalConfig(provider=provider).port == port
@@ -245,6 +245,30 @@ def test_postgres_tls_contract_is_compatible_and_sqlite_rejects_tls() -> None:
     assert caught.value.details["errors"][0]["type"] == "value_error"
 
 
+@pytest.mark.parametrize(("provider", "port"), [("dm", 5236), ("opengauss", 5432)])
+def test_server_with_lancedb(clean_env, provider, port):
+    for key, value in {
+        "STORAGE_MODE": "normal",
+        "OPENAI_API_KEY": "local",
+        "LLM_MODEL": "local",
+        "EMBEDDING_MODEL": "local",
+        "SAG_RELATIONAL_PROVIDER": provider,
+        "SAG_RELATIONAL_DATABASE": "kb",
+        "SAG_VECTOR_PROVIDER": "lancedb",
+    }.items():
+        clean_env.setenv(key, value)
+    config = EngineConfig.from_env()
+    assert (config.relational.provider, config.relational.database) == (provider, "kb")
+    assert config.relational.port == port and config.vector.provider == "lancedb"
+    clean_env.setenv("SAG_RELATIONAL_TLS_MODE", "verify-full")
+    clean_env.setenv("SAG_RELATIONAL_TLS_CA_FILE", "test.pem")
+    if provider == "dm":
+        with pytest.raises(ValidationError):
+            EngineConfig.from_env()
+    else:
+        assert EngineConfig.from_env().relational.tls.ca_file == "test.pem"
+
+
 def test_mysql_and_oceanbase_tls_are_independent(clean_env) -> None:
     for key, value in {
         "STORAGE_MODE": "normal",
@@ -265,6 +289,9 @@ def test_mysql_and_oceanbase_tls_are_independent(clean_env) -> None:
     assert config.relational.tls.mode == "require"
     assert config.vector.connection.tls.mode == "verify-full"
     assert config.vector.connection.tls.ca_file == "ca.pem"
+    assert config.vector.index_type == "hnsw"
+    clean_env.setenv("SAG_VECTOR_OB_INDEX_TYPE", "exact")
+    assert EngineConfig.from_env().vector.index_type == "exact"
     clean_env.setenv("SAG_VECTOR_OB_TLS_CLIENT_CERT_FILE", "client.pem")
     with pytest.raises(ValidationError):
         EngineConfig.from_env()

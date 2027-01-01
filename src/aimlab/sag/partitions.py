@@ -130,15 +130,19 @@ async def inspect_imported_partition(
         visible_generation(SourceEvent),
         SourceEvent.not_deleted(),
     )
-    links = (
-        _partition_rows("event_entities", partition_id)
-        .join(Entity, same_id(Entity.id, EventEntity.entity_id))
-        .where(
-            same_id(Entity.data_source_id, partition_id),
-            visible_generation(SourceEvent),
-            SourceEvent.not_deleted(),
-        )
+    links = _partition_rows("event_entities", partition_id).where(
+        visible_generation(SourceEvent), SourceEvent.not_deleted()
     )
+    linked_entity = same_id(Entity.id, EventEntity.entity_id)
+    same_partition = same_id(Entity.data_source_id, partition_id)
+    if session.get_bind().dialect.driver == "async_gaussdb":
+        # Before the first ANALYZE, openGauss can join every entity to every event
+        # before checking the edge. A scalar probe keeps the unique entity PK lookup
+        # on the inside. EXISTS alone can be flattened back into the same slow join.
+        owner = select(literal(1)).where(linked_entity, same_partition).correlate(EventEntity)
+        links = links.where(owner.scalar_subquery() == 1)
+    else:
+        links = links.join(Entity, linked_entity).where(same_partition)
     counts = {}
     for kind, query in (
         ("chunks", chunks),
@@ -286,7 +290,7 @@ class PublishedPartition:
             for index, kind in enumerate(("chunks", "events")):
                 owner = _MODELS[kind].source_id
                 query = self._queries[kind].with_only_columns(owner, func.count()).group_by(owner)
-                counts = dict((await self.session.execute(query)).all())
+                counts = {row[0]: row[1] for row in await self.session.execute(query)}
                 if any(counts.get(key, 0) != item[index] for key, item in expected.items()):
                     raise ValidationError(f"Partition has incomplete {kind}")
         self._validated = True
@@ -322,14 +326,25 @@ class PublishedPartition:
     def _event_depths(self) -> Any:
         """Walk only retained edges, independent of record order or stored depths."""
         events = (
-            self._queries["events"].with_only_columns(SourceEvent.id, SourceEvent.parent_id).cte()
+            self._queries["events"]
+            .with_only_columns(SourceEvent.id, SourceEvent.parent_id)
+            .cte("visible_event_keys")
         )
-        parent = events.alias()
+        dialect = self.session.get_bind().dialect
+        if dialect.name == "sqlite" and (dialect.server_version_info or ()) >= (3, 35, 0):
+            # Otherwise the recursive step can repeat the publication and link
+            # checks for every ancestor. Keep only the two keys in the work table.
+            events = events.prefix_with("MATERIALIZED", dialect="sqlite")
+            # prefix_with clones the CTE. An anonymous label on that clone can
+            # collide with a later subquery when Python reuses the original id.
+            parent = select(events.c.id).subquery("visible_parent_keys")
+        else:
+            parent = events.alias("visible_parent_keys")
         roots = (
             select(events.c.id, literal(0).label("depth"))
             .select_from(events.outerjoin(parent, same_id(parent.c.id, events.c.parent_id)))
             .where(parent.c.id.is_(None))
-            .cte(recursive=True)
+            .cte("event_depths", recursive=True)
         )
         return roots.union_all(
             select(events.c.id, roots.c.depth + 1).select_from(
@@ -660,13 +675,12 @@ class PartitionWriter:
             model = _MODELS[target]
             query = _partition_rows(target, self.partition).where(model.id.in_(ids))
             if field == "chunk_id":
-                chunks = dict(
-                    (
-                        await self.session.execute(
-                            query.with_only_columns(SourceChunk.id, SourceChunk.source_id)
-                        )
-                    ).all()
-                )
+                chunks = {
+                    row[0]: row[1]
+                    for row in await self.session.execute(
+                        query.with_only_columns(SourceChunk.id, SourceChunk.source_id)
+                    )
+                }
                 if any(
                     row.get(field) is not None and chunks.get(row[field]) != row["source_id"]
                     for row in rows
@@ -704,7 +718,7 @@ class PartitionWriter:
             rows = await self.session.execute(
                 query.with_only_columns(SourceEvent.id, SourceEvent.parent_id)
             )
-            saved = dict(rows.all())
+            saved = {row[0]: row[1] for row in rows}
             if saved.keys() != ids:
                 raise ValidationError("Partition has a dangling parent reference")
             updates = []

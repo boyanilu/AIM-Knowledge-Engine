@@ -11,6 +11,8 @@ from aimlab.sag import partitions
 from aimlab.sag.db.models import (
     Article,
     DataSource,
+    Entity,
+    EventEntity,
     SAGDataSourceManifest,
     SAGSourceManifest,
     SourceChunk,
@@ -247,6 +249,43 @@ async def test_import_replay_matches_only_representable_mysql_datetimes(sessions
         )
 
 
+@pytest.mark.parametrize("opengauss", [False, True])
+async def test_inspect_links_checks_both_owners_and_visible_events(
+    sessions, monkeypatch, opengauss
+):
+    async with sessions.begin() as session:
+        writer = PartitionWriter(session, "scope")
+        await writer.reserve("sample")
+        await writer.add("articles", id="doc", title="doc")
+        await writer.add("types", id="type", type="part", name="part")
+        for key in ("kept", "moved", "hidden", "unlinked"):
+            await writer.add(
+                "entities",
+                id=key,
+                type="part",
+                entity_type_id="type",
+                name=key,
+                normalized_name=key,
+            )
+            if key != "unlinked":
+                await writer.add("events", **_event(key))
+                await writer.add("event_entities", id=key, event_id=key, entity_id=key)
+        await writer.finish()
+        session.add(DataSource(id="Scope", name="other"))
+        (await session.get(Entity, "moved")).data_source_id = "Scope"
+        (await session.get(SourceEvent, "hidden")).status = "DELETED"
+        # A second edge for a visible event must not borrow the other owner's entity.
+        session.add(EventEntity(id="cross", event_id="kept", entity_id="moved"))
+
+    async with sessions() as session:
+        if opengauss:
+            monkeypatch.setattr(session.get_bind().dialect, "driver", "async_gaussdb")
+        assert await inspect_imported_partition(session, "scope") == (
+            {"chunks": 0, "events": 2, "entities": 3, "event_entities": 1},
+            None,
+        )
+
+
 async def test_import_inspection_uses_exact_owner_and_visible_generation(sessions):
     async with sessions.begin() as session:
         session.add(DataSource(id="scope", name="sample"))
@@ -293,6 +332,20 @@ async def test_import_inspection_uses_exact_owner_and_visible_generation(session
         article.extra_data = {"sag_pipeline": {"generation_id": "published"}}
         await session.flush()
         await PublishedPartition(session, "scope", ["a"]).validate({"a": (1, 0)})
+
+
+async def test_sqlite_event_walk_keeps_distinct_relations_across_versions(sessions, monkeypatch):
+    async with sessions() as session:
+        dialect = session.get_bind().dialect
+        view = PublishedPartition(session, "scope", ["a"], linked_events_only=True)
+        for version in (None, (3, 34, 1), (3, 35, 0)):
+            monkeypatch.setattr(dialect, "server_version_info", version)
+            query = view._projection("events", peers=True)
+            sql = str(query.compile(dialect=dialect))
+            assert sql.count("AS MATERIALIZED") == (1 if version == (3, 35, 0) else 0)
+            assert "visible_event_keys LEFT OUTER JOIN" in sql
+            assert "visible_parent_keys.id = visible_event_keys.parent_id" in sql
+            assert "event_depths JOIN visible_event_keys" in sql
 
 
 async def test_event_projection_only_exposes_parents_in_the_same_publication(sessions):

@@ -115,7 +115,7 @@ def mode_tables(storage_mode: StorageMode) -> list[Table]:
 def _ddl_metadata(storage_mode: StorageMode, dialect_name: str) -> MetaData:
     """为需要 schema 级唯一索引名的方言构造独立 DDL metadata。"""
     metadata = mode_metadata(storage_mode)
-    if dialect_name not in {"postgresql", "sqlite"}:
+    if dialect_name not in {"postgresql", "sqlite", "dm"}:
         return metadata
 
     ddl_metadata = MetaData(naming_convention=metadata.naming_convention)
@@ -134,7 +134,15 @@ def _ddl_metadata(storage_mode: StorageMode, dialect_name: str) -> MetaData:
                 tuple(column.name for column in index.columns),
             ),
         )
+        seen_columns: set[tuple[tuple[str, ...], bool]] = set()
         for index in indexes:
+            if dialect_name == "dm":
+                # DM rejects duplicate physical indexes even with different names.
+                signature = (tuple(column.name for column in index.columns), index.unique)
+                if signature in seen_columns:
+                    table.indexes.remove(index)
+                    continue
+                seen_columns.add(signature)
             if index.name is None:
                 continue
             if index.name not in seen_relation_names:

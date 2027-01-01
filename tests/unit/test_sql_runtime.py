@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ssl
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -19,11 +19,29 @@ from aimlab.sag.core.storage import mysql_tls, runtime
 from aimlab.sag.exceptions import ValidationError
 
 
-@pytest.mark.parametrize("provider", ["mysql", "oceanbase", "postgres"])
+@pytest.mark.parametrize("provider", ["mysql", "oceanbase", "postgres", "dm", "opengauss"])
 def test_server_url_preserves_spaces_and_literal_plus_signs(provider):
     config = RelationalConfig(provider=provider, user="team + user", password="a + b@:/%?#")
     url = make_url(runtime.SqlRuntime(config).database_url)
     assert (url.username, url.password) == (config.user, config.password)
+
+
+@pytest.mark.parametrize(
+    ("version", "mode", "ok"),
+    [("openGauss 7", "PG", True), ("PostgreSQL 16", "PG", False), ("openGauss 7", "A", False)],
+)
+def test_opengauss_requires_a_pg_compatible_database(version, mode, ok):
+    from aimlab.sag.core.storage.opengauss import OpenGaussDialect
+    from aimlab.sag.exceptions import StorageInitializationError
+
+    connection = Mock()
+    connection.exec_driver_sql.return_value.scalar_one.side_effect = [version, mode]
+    dialect = OpenGaussDialect()
+    if ok:
+        assert dialect._get_server_version_info(connection) == (9, 2, 4)
+    else:
+        with pytest.raises(StorageInitializationError):
+            dialect._get_server_version_info(connection)
 
 
 async def test_sqlite_configures_every_pool_connection(tmp_path):
@@ -102,3 +120,131 @@ async def test_oceanbase_vector_pool_upgrades_existing_stream_before_auth(monkey
     assert conn._ssl_context.check_hostname
     assert conn.db == "vectors"
     assert conn.port == 2881
+
+
+def test_dm_transport_validation_also_covers_unvalidated_copies():
+    config = RelationalConfig(provider="dm").model_copy(update={"tls": SQLTLSConfig()})
+    with pytest.raises(ValidationError, match="native DM"):
+        runtime.SqlRuntime(config).engine()
+
+
+def test_dm_schema_check_closes_wrong_connection(monkeypatch):
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from dmSQLAlchemy.dmasync import DMDialectAsync_dmasync
+
+    from aimlab.sag.core.storage.dameng import DamengDialect
+    from aimlab.sag.exceptions import StorageInitializationError
+
+    dialect = DamengDialect()
+    driver = Mock()
+    cursor = Mock()
+    driver.cursor.return_value = nullcontext(cursor)
+    cursor.fetchone.return_value = ("OTHER",)
+    monkeypatch.setattr(DMDialectAsync_dmasync, "connect", Mock(return_value=driver))
+    execute = Mock()
+    monkeypatch.setattr(dialect, "dm_do_execute", execute)
+    with pytest.raises(StorageInitializationError, match="wrong schema"):
+        dialect.connect(database="APP")
+    driver.close.assert_called_once_with()
+    assert execute.call_count == 1
+    assert "CURRENT_SCHEMA" in execute.call_args.args[1]
+
+
+async def test_dm_closes_native_connection_if_driver_initialization_fails(monkeypatch):
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from dmSQLAlchemy.dmasync import DMDialectAsync_dmasync
+    from sqlalchemy.util.concurrency import await_only, greenlet_spawn
+
+    from aimlab.sag.core.storage.dameng import DamengDialect
+
+    native = SimpleNamespace(close=AsyncMock())
+    creator = AsyncMock(return_value=native)
+
+    def reject(self, *, async_creator_fn, **kwargs):
+        # DM can open a session but fail to create the first cursor.
+        await_only(async_creator_fn(**kwargs))
+        raise RuntimeError("cursor initialization failed")
+
+    monkeypatch.setattr(DMDialectAsync_dmasync, "connect", reject)
+    with pytest.raises(RuntimeError, match="cursor initialization failed"):
+        await greenlet_spawn(DamengDialect().connect, database="APP", async_creator_fn=creator)
+    creator.assert_awaited_once_with(database="APP")
+    native.close.assert_awaited_once_with()
+
+
+def test_dm_table_checks_use_the_scoped_connection_and_include_views():
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from aimlab.sag.core.storage.dameng import DamengDialect
+
+    dialect = DamengDialect()
+    dialect.default_schema_name = "app"
+    connection = Mock(spec=["exec_driver_sql"])
+    connection.exec_driver_sql.return_value.first.side_effect = [(1,), None]
+    assert dialect.has_table(connection, "documents")
+    sql, params = connection.exec_driver_sql.call_args.args
+    assert "all_tables" in sql and "all_views" in sql
+    assert params == ("APP", "DOCUMENTS", "APP", "DOCUMENTS")
+    assert not dialect.has_table(connection, "MixedCase", schema="another")
+    params = connection.exec_driver_sql.call_args.args[1]
+    assert params == ("ANOTHER", "MixedCase", "ANOTHER", "MixedCase")
+
+
+def test_dm_orders_composite_indexes_and_caches_only_within_one_schema_inspection():
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from aimlab.sag.core.storage.dameng import DamengDialect
+
+    dialect = DamengDialect()
+    dialect.default_schema_name = "app"
+    connection = Mock(spec=["exec_driver_sql"])
+    connection.exec_driver_sql.side_effect = [
+        [
+            ("ARTICLE", "IDX_NAME", "NONUNIQUE", "NAME"),
+            ("ARTICLE", "IDX_OWNER", "UNIQUE", "USER_ID"),
+            ("ARTICLE", "IDX_OWNER", "UNIQUE", "ARTICLE_ID"),
+            ("Other", "IDX_TYPE", "NONUNIQUE", "KIND"),
+        ],
+        [],
+        [],
+    ]
+    cache: dict = {}
+    article = dialect.get_indexes(connection, "article", info_cache=cache)
+    assert article == [
+        {"name": "idx_name", "unique": False, "column_names": ["name"]},
+        {"name": "idx_owner", "unique": True, "column_names": ["user_id", "article_id"]},
+    ]
+    assert dialect.get_indexes(connection, "Other", info_cache=cache) == [
+        {"name": "idx_type", "unique": False, "column_names": ["kind"]}
+    ]
+    assert dialect.get_indexes(connection, "empty", info_cache=cache) == []
+    sql, params = connection.exec_driver_sql.call_args.args
+    assert "ORDER BY i.table_name, i.index_name, c.column_position" in sql
+    assert params == ("APP",)
+    connection.exec_driver_sql.assert_called_once()
+    assert dialect.get_indexes(connection, "article", schema="other", info_cache=cache) == []
+    assert connection.exec_driver_sql.call_args.args[1] == ("OTHER",)
+    assert dialect.get_indexes(connection, "article", info_cache={}) == []
+    assert connection.exec_driver_sql.call_count == 3
+
+
+def test_dm_constraint_rows_stay_ordered_and_scoped_to_one_inspector():
+    pytest.importorskip("dmSQLAlchemy.dmasync")
+    from aimlab.sag.core.storage.dameng import DamengDialect
+
+    dialect = DamengDialect()
+    dialect.default_schema_name = "app"
+    first = ("FK_ED", "R", "SOURCE", "DOC", "SOURCE_ID", "APP", 1, 1, "CASCADE")
+    second = ("FK_ED", "R", "DOC_ID", "DOC", "ID", "APP", 2, 2, "CASCADE")
+    pk = ("PK_DOC", "P", "ID", None, None, None, 1, None, None)
+    connection = Mock(spec=["exec_driver_sql"])
+    connection.exec_driver_sql.side_effect = [
+        [("DOC", *pk), ("EVENT", *first), ("EVENT", *second)],
+        [],
+    ]
+    cache: dict = {}
+    assert dialect._get_constraint_data(connection, "DOC", info_cache=cache) == [pk]
+    assert dialect._get_constraint_data(connection, "EVENT", info_cache=cache) == [first, second]
+    sql, params = connection.exec_driver_sql.call_args.args
+    assert "r.position = c.position" in sql
+    assert params == ("APP",)
+    connection.exec_driver_sql.assert_called_once()
+    assert dialect._get_constraint_data(connection, "DOC", info_cache={}) == []

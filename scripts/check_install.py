@@ -22,8 +22,9 @@ def check_package() -> None:
         raise SystemExit(f"Unexpected AIM engine version: {dist.version}, {aimlab.sag.__version__}")
     if dist.metadata.get_all("Author") != ["aimlab"] or "Author-email" in dist.metadata:
         raise SystemExit("Expected aimlab as the sole package author")
-    if "postgres" not in dist.metadata.get_all("Provides-Extra", []):
-        raise SystemExit("Missing aimlab-sag[postgres]")
+    for provider in ("postgres", "mysql", "dm", "opengauss"):
+        if provider not in dist.metadata.get_all("Provides-Extra", []):
+            raise SystemExit(f"Missing aimlab-sag[{provider}]")
     if any(path.parts[:2] == ("zleap", "sag") for path in dist.files or []):
         raise SystemExit("The AIM wheel must not package the upstream namespace")
     requirements = [Requirement(item) for item in dist.requires or []]

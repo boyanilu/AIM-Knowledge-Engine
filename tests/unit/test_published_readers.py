@@ -355,6 +355,10 @@ async def test_entity_names_are_filtered_and_exact_matches_ranked_before_limit(s
     assert await graph.entities(limit=1, name="  ") == []
     assert await graph.entities(limit=1, name="CAD", types=["other"]) == []
     assert await GraphQueries(session, {"b": None}).entities(limit=1, name="CAD") == []
+    # A name in the partition is not proof that it occurs in a permitted input.
+    other = GraphQueries(session, {"a": ["unpublished"]})
+    assert await other.entities(limit=1, name="CAD") == []
+    assert await GraphQueries(session, {"a": ()}).entities(limit=1, name="CAD") == []
 
 
 async def test_negative_limits_cannot_disable_sql_row_bounds(session):
@@ -518,6 +522,20 @@ async def test_timeline_and_neighbors_count_only_visible_pairs(session):
     total, rows = await events.events_for_entity("entity", as_of=as_of, limit=1)
     assert total == 2 and len(rows) == 1
     assert await events.entity_event_counts(["entity"], as_of=as_of) == {"entity": 2}
+
+
+async def test_chunk_search_for_ideographs_and_digits_skips_casefold_without_losing_scope(session):
+    reader = ContentQueries(session, {"a": ("doc",)})
+    for chunk_id in ("c-tail", "c-stale", "c-different"):
+        chunk = await session.get(SourceChunk, chunk_id)
+        chunk.content = "泵站42ß甲 㐀2026阀"
+    await session.flush()
+    for value in ("泵站42", "42", "㐀2026阀", "甲"):
+        assert [hit.id for hit in await reader.grep(value, limit=1)] == ["c-tail"]
+        assert "aimlab_casefold" not in str(await reader._grep_query(value, 1))
+    assert [hit.id for hit in await reader.grep("42SS甲", limit=1)] == ["c-tail"]
+    for missing in ("泵站43", "42甲", "泵站%", "站_2"):
+        assert not await reader.grep(missing, limit=1)
 
 
 async def test_sqlite_grep_casefolds_unicode_before_limit_and_keeps_literals(session):

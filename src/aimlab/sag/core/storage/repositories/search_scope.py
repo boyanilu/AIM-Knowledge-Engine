@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import (
     String,
+    Text,
     TupleType,
     and_,
     bindparam,
@@ -18,6 +20,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    text,
     tuple_,
     type_coerce,
 )
@@ -289,6 +292,21 @@ class _ScopeID(String):
 
 
 def _snapshot_values(values: list[Any], dialect: str = "", *, paired: bool = False) -> Any:
+    if dialect == "dm" and paired:
+        # DM expands composite IN literals into a large expression tree even
+        # when they are bound. Keep one immutable snapshot in a single CLOB.
+        # Only fixed, positional column names are interpolated.
+        names = [f"k{i}" for i in range(len(values[0]))]
+        columns_sql = ", ".join(
+            f"{name} VARCHAR(2048) PATH '$[{i}]'" for i, name in enumerate(names)
+        )
+        statement = text(
+            f"SELECT {', '.join(names)} FROM JSON_TABLE(CAST(:snapshot AS CLOB), "
+            f"'$[*]' COLUMNS ({columns_sql}))"
+        ).bindparams(
+            bindparam("snapshot", json.dumps(values, ensure_ascii=False), type_=Text(), unique=True)
+        )
+        return statement.columns(**{name: String() for name in names})
     if dialect == "postgresql":
         # PostgreSQL expands row IN lists as a deep OR tree. Parallel unnest
         # projects equal-length arrays as paired rows with constant SQL size.
