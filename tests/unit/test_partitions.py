@@ -334,7 +334,7 @@ async def test_import_inspection_uses_exact_owner_and_visible_generation(session
         await PublishedPartition(session, "scope", ["a"]).validate({"a": (1, 0)})
 
 
-async def test_sqlite_event_walk_materializes_only_on_supported_versions(sessions, monkeypatch):
+async def test_sqlite_event_walk_keeps_distinct_relations_across_versions(sessions, monkeypatch):
     async with sessions() as session:
         dialect = session.get_bind().dialect
         view = PublishedPartition(session, "scope", ["a"], linked_events_only=True)
@@ -343,6 +343,9 @@ async def test_sqlite_event_walk_materializes_only_on_supported_versions(session
             query = view._projection("events", peers=True)
             sql = str(query.compile(dialect=dialect))
             assert sql.count("AS MATERIALIZED") == (1 if version == (3, 35, 0) else 0)
+            assert "visible_event_keys LEFT OUTER JOIN" in sql
+            assert "visible_parent_keys.id = visible_event_keys.parent_id" in sql
+            assert "event_depths JOIN visible_event_keys" in sql
 
 
 async def test_event_projection_only_exposes_parents_in_the_same_publication(sessions):

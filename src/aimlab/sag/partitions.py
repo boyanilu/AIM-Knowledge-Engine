@@ -326,22 +326,25 @@ class PublishedPartition:
     def _event_depths(self) -> Any:
         """Walk only retained edges, independent of record order or stored depths."""
         events = (
-            self._queries["events"].with_only_columns(SourceEvent.id, SourceEvent.parent_id).cte()
+            self._queries["events"]
+            .with_only_columns(SourceEvent.id, SourceEvent.parent_id)
+            .cte("visible_event_keys")
         )
         dialect = self.session.get_bind().dialect
         if dialect.name == "sqlite" and (dialect.server_version_info or ()) >= (3, 35, 0):
             # Otherwise the recursive step can repeat the publication and link
             # checks for every ancestor. Keep only the two keys in the work table.
             events = events.prefix_with("MATERIALIZED", dialect="sqlite")
-            # Selecting from the prefixed CTE keeps a single definition in SQLAlchemy.
-            parent = select(events.c.id).subquery()
+            # prefix_with clones the CTE. An anonymous label on that clone can
+            # collide with a later subquery when Python reuses the original id.
+            parent = select(events.c.id).subquery("visible_parent_keys")
         else:
-            parent = events.alias()
+            parent = events.alias("visible_parent_keys")
         roots = (
             select(events.c.id, literal(0).label("depth"))
             .select_from(events.outerjoin(parent, same_id(parent.c.id, events.c.parent_id)))
             .where(parent.c.id.is_(None))
-            .cte(recursive=True)
+            .cte("event_depths", recursive=True)
         )
         return roots.union_all(
             select(events.c.id, roots.c.depth + 1).select_from(
