@@ -1,5 +1,14 @@
 # AIM Knowledge Engine changelog
 
+## 0.1.4
+
+- Convert the DM8 login timeout from seconds to milliseconds when opening
+  a connection. The default now gives the driver 10,000 ms to log in.
+  Positive sub-millisecond limits round up to 1 ms. This change applies
+  to both metadata and engine connections created by AIM. It leaves SQL
+  execution, stored data, and retrieval unchanged. No migration is required.
+  Reinstall 0.1.3 to roll back, keeping in mind its shorter login timeout.
+
 ## 0.1.3
 
 - Add optional DM8 and openGauss relational providers and a host-owned

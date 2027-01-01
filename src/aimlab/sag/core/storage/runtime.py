@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import ssl
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -122,7 +123,9 @@ class SqlRuntime:
                 connect_args = {
                     "local_code": dmPython.PG_UTF8,
                     "autoCommit": False,
-                    "login_timeout": int(self.config.connect_timeout),
+                    # dmPython expects milliseconds. A positive fractional timeout
+                    # must not truncate to zero.
+                    "login_timeout": math.ceil(self.config.connect_timeout * 1000),
                 }
             elif self.provider in ("postgres", "postgresql", "opengauss"):
                 connect_args = {
