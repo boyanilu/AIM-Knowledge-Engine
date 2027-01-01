@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ssl
+import sys
 from contextlib import AsyncExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -120,6 +121,18 @@ async def test_oceanbase_vector_pool_upgrades_existing_stream_before_auth(monkey
     assert conn._ssl_context.check_hostname
     assert conn.db == "vectors"
     assert conn.port == 2881
+
+
+@pytest.mark.parametrize(
+    ("seconds", "milliseconds"),
+    [(10.0, 10_000), (1.25, 1_250), (0.0001, 1)],
+)
+def test_dm_login_timeout_uses_milliseconds(monkeypatch, seconds, milliseconds):
+    monkeypatch.setitem(sys.modules, "dmPython", SimpleNamespace(PG_UTF8=1))
+    engine = Mock()
+    monkeypatch.setattr(runtime, "create_async_engine", engine)
+    runtime.SqlRuntime(RelationalConfig(provider="dm", connect_timeout=seconds)).engine()
+    assert engine.call_args.kwargs["connect_args"]["login_timeout"] == milliseconds
 
 
 def test_dm_transport_validation_also_covers_unvalidated_copies():
