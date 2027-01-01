@@ -1,5 +1,16 @@
 # AIM Knowledge Engine changelog
 
+## 0.1.5
+
+- Reduce the work needed to count and export entities in published
+  partitions. Large OceanBase exports could time out while checking each
+  entity for a matching link. Linked-only exports now join the distinct
+  identifiers of entities associated with visible events. Links no
+  longer need a second check that their event has a link.
+- Selection, publication boundaries, row order and the archive format stay
+  the same. No migration or reindexing is required. Reinstall 0.1.4 to
+  roll back.
+
 ## 0.1.4
 
 - Convert the DM8 login timeout from seconds to milliseconds when opening

@@ -44,7 +44,7 @@ from aimlab.sag.db.models import (
     SourceEvent,
 )
 from aimlab.sag.exceptions import ValidationError
-from aimlab.sag.readers._scope import any_id, same_id, visible_generation
+from aimlab.sag.readers._scope import _key, any_id, same_id, visible_generation
 
 _BATCH = 384
 _MODELS: dict[str, Any] = {
@@ -241,21 +241,38 @@ class PublishedPartition:
             .exists()
         )
         self._unlinked = events.where(~linked)
-        if linked_events_only:
-            events = events.where(linked)
+        # An edge already proves that its event has a link. Check the
+        # publication here, and apply the linked-only filter to events below.
         links = select(EventEntity).where(
             events.with_only_columns(SourceEvent.id)
             .where(same_id(SourceEvent.id, EventEntity.event_id))
             .correlate(EventEntity)
             .exists()
         )
-        entities = select(Entity).where(
-            same_id(Entity.data_source_id, partition),
-            links.with_only_columns(EventEntity.entity_id)
-            .where(same_id(EventEntity.entity_id, Entity.id))
-            .correlate(Entity)
-            .exists(),
-        )
+        entities = select(Entity).where(same_id(Entity.data_source_id, partition))
+        if linked_events_only:
+            events = events.where(linked)
+            # Resolve visible links once for an export. Looking them up per
+            # entity can time out on OceanBase. Include the exact key in
+            # DISTINCT so collations cannot fold case or trailing spaces.
+            entity_ids = (
+                links.with_only_columns(
+                    EventEntity.entity_id, _key(EventEntity.entity_id).label("exact_id")
+                )
+                .distinct()
+                .subquery()
+            )
+            entities = entities.join(
+                entity_ids,
+                and_(Entity.id == entity_ids.c.entity_id, _key(Entity.id) == entity_ids.c.exact_id),
+            )
+        else:
+            entities = entities.where(
+                links.with_only_columns(EventEntity.entity_id)
+                .where(same_id(EventEntity.entity_id, Entity.id))
+                .correlate(Entity)
+                .exists()
+            )
         self._queries: dict[str, Any] = {
             "articles": published(Article),
             "sections": published(ArticleSection),
