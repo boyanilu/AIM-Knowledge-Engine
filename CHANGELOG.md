@@ -16,6 +16,9 @@
   the previous configuration with its matching data and publication state.
 - Skip the extra entity lookup for each graph expansion hop when the
   caller requests only ranked results. Expansion and ranking still run.
+- Handle long file paths when deriving external IDs for database writes.
+  Keep existing IDs for paths within the storage limit and preserve
+  explicit identifiers.
 
 ## 0.1.5
 

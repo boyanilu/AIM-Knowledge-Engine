@@ -155,6 +155,11 @@ of a rejected event moves to the closest retained ancestor or becomes a root.
 
 ## Parse and chunk sources
 
+- For `FileSource` the default external ID is the file path. If the path
+  exceeds the 191-character database limit, the engine uses `path-sha256:`
+  followed by the SHA-256 hex digest of the UTF-8 path. It still reads the
+  original file. To keep a stable identity across moves, set
+  `SourceDescriptor.external_id` explicitly (up to 191 characters).
 - For a `ConversationSource` or `RecordingSource` with only a locator, register
   a reader under `chat` or `recording` in `PipelineContext.source_readers`.
   `ParseOptions.reader` overrides the name. The reader must return the matching
