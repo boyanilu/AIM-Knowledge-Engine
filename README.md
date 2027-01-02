@@ -26,6 +26,9 @@ Choose [extras](https://github.com/boyanilu/AIM-Knowledge-Engine/blob/main/pypro
 OceanBase, `"aimlab-sag[es]"` for Elasticsearch and `"aimlab-sag[multimodal]"`
 for DashScope. The [SQL provider guide](api.md#server-databases) covers DM8
 and openGauss with LanceDB and OceanBase with native vectors.
+See the [search backend guide](docs/search-backends.md) for ParadeDB
+(`postgres` extra) and Milvus, Qdrant and Infinity (`remote` extra) in
+this checkout. Each supports dense, lexical and image retrieval.
 
 ### Run the example from source
 

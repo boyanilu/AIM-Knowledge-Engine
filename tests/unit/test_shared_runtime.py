@@ -2,14 +2,23 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from aimlab.sag import DataEngine, EngineConfig, EngineRuntime
-from aimlab.sag.config import EmbeddingConfig, LLMConfig, RerankConfig, RuntimeLimits
+from aimlab.sag.config import (
+    EmbeddingConfig,
+    InfinityVectorConfig,
+    LLMConfig,
+    MilvusVectorConfig,
+    ParadeDBVectorConfig,
+    PostgresConnectionConfig,
+    RerankConfig,
+    RuntimeLimits,
+)
 from aimlab.sag.core.adapters import AdapterRegistry, defaults, registry
-from aimlab.sag.exceptions import ConfigError, StateError
+from aimlab.sag.exceptions import ConfigError, StateError, ValidationError
 from aimlab.sag.runtime import RuntimeResource
 
 # Schema creation touches real SQLite and LanceDB files on Windows runners.
@@ -24,6 +33,74 @@ def _config(path):
         embedding=EmbeddingConfig(model="local", schema_dimensions=16),
         runtime_limits=RuntimeLimits(embedding_concurrency=2),
     )
+
+
+def test_remote_runtime_scope_includes_namespace_generation_and_credentials(tmp_path):
+    from aimlab.sag.config import QdrantVectorConfig
+    from aimlab.sag.storage import vector_generation_name
+
+    vector = QdrantVectorConfig(url="https://remote.example", api_key="test-key")
+    config = _config(tmp_path).model_copy(update={"vector": vector})
+    runtime = EngineRuntime(config)
+    assert runtime.matches(config)
+    assert runtime.matches(config.model_copy(update={"language": "zh"}))
+    for changed in (
+        {"namespace": "second"},
+        {"generation": vector_generation_name("1" * 32)},
+        {"url": "https://other.example"},
+        {"api_key": "other-key"},
+    ):
+        assert not runtime.matches(
+            config.model_copy(update={"vector": vector.model_copy(update=changed)})
+        )
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        ParadeDBVectorConfig(
+            connection=PostgresConnectionConfig(user="test", password="", database="vectors")
+        ),
+        MilvusVectorConfig(url="https://vector.example"),
+        InfinityVectorConfig(url="https://vector.example"),
+    ],
+    ids=["paradedb", "milvus", "infinity"],
+)
+async def test_fixed_index_language_allows_per_source_prompt_overrides(
+    tmp_path, monkeypatch, vector
+):
+    config = _config(tmp_path).model_copy(update={"vector": vector})
+    with pytest.raises(ValidationError):
+        type(vector).model_validate({**vector.model_dump(), "index_language": "unknown"})
+    with pytest.raises(ConfigError, match="language"):
+        EngineRuntime(config).bind(language="zh")
+
+    fixed = vector.model_copy(update={"index_language": "zh"})
+    pinned = config.model_copy(update={"vector": fixed})
+    runtime = EngineRuntime(pinned)
+    assert runtime.matches(pinned.model_copy(update={"language": "zh"}))
+    assert not runtime.matches(config)
+    assert not runtime.matches(
+        config.model_copy(update={"vector": vector.model_copy(update={"index_language": "en"})})
+    )
+    monkeypatch.setattr(runtime, "_initialize_schema", AsyncMock())
+    async with (
+        runtime.bind("one", language="en", health_check=False) as english,
+        runtime.bind("two", language="zh", health_check=False) as chinese,
+    ):
+        assert english.resources.vector is chinese.resources.vector
+        assert english.resources.prompts.language == "en"
+        assert chinese.resources.prompts.language == "zh"
+
+    # Direct factories, including the one used for retirement, honor the pinned
+    # analyzer even if the caller supplies a different prompt language.
+    monkeypatch.setattr("httpx.Client", Mock())
+    adapter = AdapterRegistry().create_vector_store(vector.provider, config=fixed, language="en")
+    try:
+        backend = adapter._raw()
+        assert (backend._language if vector.provider == "paradedb" else backend.language) == "zh"
+    finally:
+        await adapter.close()
 
 
 async def test_binding_shares_limits_and_pools_but_keeps_prompts_and_source_state_local(tmp_path):

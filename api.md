@@ -19,6 +19,14 @@ Install the selected driver extra from the same engine revision. The default
 local installation keeps SQLite and LanceDB. Use a separate empty database
 or schema for each installation and for each incompatible vector width.
 
+For [ParadeDB, Milvus, Qdrant and Infinity](docs/search-backends.md), pass
+`ParadeDBVectorConfig`, `MilvusVectorConfig`, `QdrantVectorConfig` or
+`InfinityVectorConfig` to `EngineConfig(vector=...)`. These providers store
+both text and image vectors. Keep the analyzer stable with `index_language`
+on ParadeDB, Milvus and Infinity. Qdrant uses a fixed sparse encoder.
+Each HTTP deployment needs a separate collection namespace and coordinated
+writes. The guide covers credentials, limitations and recovery.
+
 | Relational provider | Extra | Server setup | Vector provider |
 | --- | --- | --- | --- |
 | `dm` | `dm` | DM8, case-sensitive database, UTF-8, ordinary application schema, port 5236 | `lancedb` |
@@ -370,7 +378,8 @@ Parsing can succeed even when an image fails. Check `status` and `error_code`
 in the image block's [`metadata["image_enrichment"]`](src/aimlab/sag/modules/load/images/analyzer.py).
 
 For image retrieval, write vectors explicitly with [ImageIndex](src/aimlab/sag/multimodal/index.py)
-on LanceDB, pgvector, Elasticsearch or OceanBase. Its methods are synchronous.
+on LanceDB, pgvector, Elasticsearch, OceanBase, ParadeDB, Milvus, Qdrant or
+Infinity. Its methods are synchronous.
 Use a worker thread in async services.
 Within a publication, `ImageIndex.merge` identifies an asset by its directory
 and relative image path. A retry can update its URL, fingerprint and vector.

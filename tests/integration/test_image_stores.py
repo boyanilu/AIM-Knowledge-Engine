@@ -2,6 +2,7 @@
 
 import os
 from array import array
+from contextlib import closing
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -9,13 +10,19 @@ import pytest
 
 from aimlab.sag.config import (
     ElasticsearchVectorConfig,
+    InfinityVectorConfig,
     LanceDBVectorConfig,
+    MilvusVectorConfig,
     OceanBaseConnectionConfig,
     OceanBaseVectorConfig,
+    ParadeDBVectorConfig,
     PgVectorConfig,
     PostgresConnectionConfig,
+    QdrantVectorConfig,
 )
+from aimlab.sag.core.storage.remote_backend import make_backend
 from aimlab.sag.multimodal import (
+    IMAGE_TABLE_NAME,
     ImageIndex,
     ImageIndexDimensionMismatch,
     ImageScope,
@@ -24,12 +31,50 @@ from aimlab.sag.multimodal import (
 pytestmark = pytest.mark.integration
 
 
-@pytest.fixture(params=["lancedb", "pgvector", "elasticsearch", "oceanbase"])
+_HTTP_CONFIGS = {
+    "milvus": MilvusVectorConfig,
+    "qdrant": QdrantVectorConfig,
+    "infinity": InfinityVectorConfig,
+}
+
+
+@pytest.fixture(
+    params=["lancedb", "pgvector", "elasticsearch", "oceanbase", "paradedb", *_HTTP_CONFIGS]
+)
 def reopen(request, tmp_path):
     """Server tests require explicit loopback ports and disposable databases."""
     backend = request.param
     if backend == "lancedb":
         yield lambda: ImageIndex.open(LanceDBVectorConfig(path=str(tmp_path / "images")))
+        return
+    if backend in _HTTP_CONFIGS:
+        port_key = f"SAG_TEST_IMAGE_{backend.upper()}_PORT"
+        if not (port := os.getenv(port_key)):
+            pytest.skip(f"set {port_key} for the disposable {backend} service")
+        remote = _HTTP_CONFIGS[backend](
+            url=f"http://127.0.0.1:{int(port)}",
+            namespace="devimages",
+            generation="aim_vectors_" + uuid4().hex,
+        )
+        try:
+            yield lambda: ImageIndex.open(remote)
+        finally:
+            with closing(make_backend(remote)) as client:
+                client.drop(IMAGE_TABLE_NAME)
+        return
+    if backend == "paradedb":
+        if not (port := os.getenv("SAG_TEST_IMAGE_PARADEDB_PORT")):
+            pytest.skip("set SAG_TEST_IMAGE_PARADEDB_PORT for a disposable ParadeDB database")
+        parade = ParadeDBVectorConfig(
+            connection=PostgresConnectionConfig(
+                host="127.0.0.1",
+                port=int(port),
+                database=os.environ["SAG_TEST_IMAGE_PARADEDB_DATABASE"],
+                user=os.environ["SAG_TEST_IMAGE_PARADEDB_USER"],
+                password=os.environ["SAG_TEST_IMAGE_PARADEDB_PASSWORD"],
+            )
+        )
+        yield lambda: ImageIndex.open(parade)
         return
     if backend == "elasticsearch":
         if not (port := os.getenv("SAG_TEST_IMAGE_ES_PORT")):
@@ -133,6 +178,29 @@ def test_publication_filter_precision_and_replay(reopen):
     finally:
         index.delete_documents([doc])
     assert not list(reopen().rows(ImageScope(document_ids=(doc,))))
+
+
+@pytest.mark.parametrize("reopen", ["paradedb", *_HTTP_CONFIGS], indirect=True)
+def test_replacement_retains_one_directory_when_two_assets_share_a_url(reopen):
+    doc = uuid4().hex
+    publication = ("source-" + doc, doc, "live")
+    shared = {
+        "id": f"{doc}:figure.png",
+        "source_id": publication[0],
+        "document_id": doc,
+        "image_path": "figure.png",
+        "image_url": f"/{doc}/figure.png?publication=live",
+        "input_fingerprint": "same",
+        "vector": [1, 0, 0, 0],
+    }
+    index = reopen()
+    try:
+        index.merge(publication, 4, [{**shared, "assets_dir": d} for d in ("left", "right")])
+        keep = {("left", "figure.png"): "same"}
+        index.merge(publication, 4, [], replace=True, keep=keep)
+        assert not reopen().verify(publication, 4, keep)
+    finally:
+        index.delete_documents([doc])
 
 
 def test_upload_recovery_ranks_matching_assets_with_a_shared_display_id(reopen):

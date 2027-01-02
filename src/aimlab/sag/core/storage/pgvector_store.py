@@ -13,20 +13,24 @@ from __future__ import annotations
 
 import json
 import re
+from array import array
 from collections.abc import Collection, Sequence
+from datetime import UTC, date, datetime
 from typing import Any, cast
 
+from pydantic_core import to_json
 from sqlalchemy import bindparam, text
 
 from aimlab.sag._safe_error import safe_error_type
 from aimlab.sag.core.storage.index_schemas import (
+    INDEX_SCHEMAS,
     StorageMode,
     VectorValue,
     is_sql_vector_value,
     sql_schema_sample,
 )
 from aimlab.sag.core.storage.index_schemas import is_vector as _is_vector
-from aimlab.sag.exceptions import ConfigError, StorageModeError
+from aimlab.sag.exceptions import ConfigError, InvalidInputError, StorageModeError
 from aimlab.sag.utils import get_logger
 
 logger = get_logger("storage.pgvector")
@@ -36,6 +40,7 @@ _IDENT = re.compile(r"[^a-zA-Z0-9_]")
 # pgvector limits HNSW on full-precision vector columns to 2,000 dimensions.
 # Wider vectors use the same cosine query with an exact scan, without lossy casts.
 _HNSW_MAX_DIMENSIONS = 2_000
+_INSERT_BATCH_SIZE = 128
 
 
 def _ident(name: str) -> str:
@@ -52,13 +57,27 @@ def _vec_literal(vec: VectorValue) -> str:
     return "[" + ",".join(repr(float(x)) for x in vec) + "]"
 
 
+def _utc_bound(value: Any) -> datetime:
+    """Bind ISO dates and datetimes consistently with SqlRuntime's UTC session."""
+    try:
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    except ValueError as exc:
+        raise InvalidInputError("Expected an ISO-8601 date or timestamp") from exc
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _comparison_column(col: str, dates: Sequence[str]) -> str:
+    """Existing tables keep ISO strings, potentially with mixed UTC offsets."""
+    if col in dates:
+        return f"""CAST(NULLIF("{col}", '') AS timestamptz)"""
+    return f'"{col}"'
+
+
 def _decode_vectors(
     index: str, rows: list[dict[str, Any]], columns: Collection[str] | None = None
 ) -> None:
     """Without a pgvector codec, asyncpg returns vector columns as text."""
     if columns is None:
-        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
-
         schema = INDEX_SCHEMAS.get(index)
         if schema is None:
             return
@@ -66,7 +85,7 @@ def _decode_vectors(
     for row in rows:
         for col in columns:
             if isinstance(value := row.get(col), str):
-                row[col] = json.loads(value)
+                row[col] = array("f", json.loads(value)).tolist()
 
 
 def _col_type(value: Any, *, declared: bool = False) -> str:
@@ -99,6 +118,7 @@ class PgVectorStore:
         self._embedding_dimensions = embedding_dimensions
         self._runtime = runtime
         self._ready_tables: set[str] = set()
+        self._columns: dict[str, dict[str, str]] = {}
 
     # ── 底层:向量侧专属 PostgreSQL runtime──────────────────
     def _engine(self) -> Any:
@@ -108,8 +128,6 @@ class PgVectorStore:
 
     async def schema_table_names(self) -> frozenset[str]:
         """列出当前 schema 中已存在的 SAG 正式向量表。"""
-        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
-
         async with self._engine().connect() as conn:
             rows = (
                 await conn.execute(
@@ -126,7 +144,6 @@ class PgVectorStore:
     ) -> int | None:
         """只读校验已有 pgvector 表的完整字段、维度与 HNSW 索引。"""
         from aimlab.sag.core.storage.index_schemas import (
-            INDEX_SCHEMAS,
             declared_schema_document,
             dimensions_for_index,
         )
@@ -135,6 +152,8 @@ class PgVectorStore:
         if index not in INDEX_SCHEMAS:
             return None
         table = _table_ident(index)
+        self._ready_tables.discard(table)
+        self._columns.pop(table, None)
         if not await self._table_exists(table):
             return None
 
@@ -155,8 +174,11 @@ class PgVectorStore:
             index_rows = (
                 await conn.execute(
                     text(
-                        "SELECT indexdef FROM pg_catalog.pg_indexes "
-                        "WHERE schemaname = current_schema() AND tablename = :table"
+                        "SELECT pg_get_indexdef(i.indexrelid) FROM pg_catalog.pg_index i "
+                        "JOIN pg_catalog.pg_class c ON c.oid = i.indrelid "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = current_schema() AND c.relname = :table "
+                        "AND i.indisvalid AND i.indpred IS NULL"
                     ),
                     {"table": table},
                 )
@@ -192,16 +214,17 @@ class PgVectorStore:
                 diffs.append(f"{table}.{field}: 类型 {actual_type!r} != {expected_type!r}")
         # 存量表可能保留旧列（如已下线的 is_delete）；合同只约束当前声明字段，不拒绝列超集。
 
-        index_defs = "\n".join(str(row[0]).lower() for row in index_rows)
+        index_defs = [str(row[0]).lower() for row in index_rows]
         for field in vector_fields:
             has_hnsw = any(
                 " using hnsw " in definition
                 and "vector_cosine_ops" in definition
                 and re.search(rf"[\"(]{re.escape(field)}[\" )]", definition)
-                for definition in index_defs.splitlines()
+                for definition in index_defs
             )
             if dimensions <= _HNSW_MAX_DIMENSIONS and not has_hnsw:
                 diffs.append(f"{table}.{field}: 缺少 cosine HNSW 索引")
+        diffs.extend(self._secondary_index_diffs(index, index_defs))
         if diffs:
             raise StorageSchemaMismatchError(
                 f"pgvector 表 {table} 不符合向量 schema 合同", diffs=diffs
@@ -210,9 +233,15 @@ class PgVectorStore:
         configured = dimensions_for_index(self._storage_mode, index, self._embedding_dimensions)
         if configured is None or configured == dimensions:
             self._ready_tables.add(table)
-        else:
-            self._ready_tables.discard(table)
+            self._columns[table] = actual
         return dimensions
+
+    def _secondary_index_diffs(self, index: str, definitions: Sequence[str]) -> list[str]:
+        """Subclasses may require additional indexes before accepting a table."""
+        return []
+
+    async def _create_secondary_indexes(self, conn: Any, index: str, table: str) -> None:
+        """Create provider-specific indexes within the vector table's DDL transaction."""
 
     async def create_declared_table(self, index: str, dimensions: int) -> None:
         """仅在物理表完全不存在时创建当前模式的完整表。"""
@@ -235,7 +264,6 @@ class PgVectorStore:
     # ── 建表 / 建列(按文档自动推断)─────────────────────────
     async def _ensure_table(self, index: str, document: dict[str, Any]) -> None:
         from aimlab.sag.core.storage.index_schemas import (
-            INDEX_SCHEMAS,
             MODE_INDEX_NAMES,
             declared_schema_document,
             dimensions_for_index,
@@ -279,7 +307,7 @@ class PgVectorStore:
                     await conn.execute(
                         text(
                             "SELECT column_name FROM information_schema.columns "
-                            "WHERE table_name = :t"
+                            "WHERE table_schema = current_schema() AND table_name = :t"
                         ),
                         {"t": table},
                     )
@@ -309,6 +337,7 @@ class PgVectorStore:
                             f'USING hnsw ("{col}" vector_cosine_ops)'
                         )
                     )
+            await self._create_secondary_indexes(conn, index, table)
         self._ready_tables.add(table)
 
     # ── 写入 ────────────────────────────────────────────────
@@ -344,39 +373,45 @@ class PgVectorStore:
             if did is None:
                 continue
             rows.append((str(did), {k: v for k, v in d.items() if k != "_id"}))
-        await self._write(index, rows, insert_only=insert_only)
-        n = len(rows)
+        conflicts = await self._write(index, rows, insert_only=insert_only)
+        n = len(rows) - len(conflicts)
         if return_details:
             return {
-                "success": True,
+                "success": not conflicts,
                 "total": len(documents),
                 "success_count": n,
-                "error_count": 0,
-                "errors": [],
+                "error_count": len(conflicts),
+                "errors": [{"id": did} for did in conflicts],
             }
         return n
 
     async def _write(
         self, index: str, rows: list[tuple[str, dict[str, Any]]], *, insert_only: bool = False
-    ) -> None:
-        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
-
+    ) -> list[str]:
+        """Return IDs that were already present for insert-only requests."""
         if not rows:
-            return
+            return []
         sample = sql_schema_sample(index, rows, self._storage_mode, self._embedding_dimensions)
         await self._ensure_table(index, sample)
         table = _table_ident(index)
         schema = INDEX_SCHEMAS.get(index)
-        vector_fields = schema.vector_fields if schema else ()
-
+        conflicts: list[str] = []
         async with self._engine().begin() as conn:
+            if insert_only and schema is not None:
+                # Keep unknown columns on the ordinary path so they cannot be
+                # silently discarded by json_populate_recordset.
+                names = ("id", *schema.all_fields())
+                allowed = set(names)
+                if all(doc.keys() <= allowed for _, doc in rows):
+                    return await self._insert_declared(conn, table, names, rows)
             for did, doc in rows:
                 cols = ["id"]
                 placeholders = [":id"]
                 params: dict[str, Any] = {"id": did}
                 for field, value in doc.items():
-                    # An explicit null clears a stale embedding. Omitted fields stay untouched.
-                    if field in ("_id", "id") or (value is None and field not in vector_fields):
+                    # Explicit null clears a previous value, including generation
+                    # IDs, metadata and embeddings. Omitted fields stay untouched.
+                    if field in ("_id", "id"):
                         continue
                     col = _ident(field)
                     cols.append(f'"{col}"')
@@ -388,27 +423,75 @@ class PgVectorStore:
                         params[col] = json.dumps(value, ensure_ascii=False)
                     else:
                         placeholders.append(f":{col}")
-                        params[col] = value
+                        params[col] = value.isoformat() if isinstance(value, date) else value
                 updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols if c != "id")
                 sql = (
                     f'INSERT INTO "{table}" ({", ".join(cols)}) VALUES ({", ".join(placeholders)})'
                 )
-                if not insert_only:
+                if insert_only:
+                    sql += " ON CONFLICT (id) DO NOTHING"
+                else:
                     sql += " ON CONFLICT (id) " + (
                         f"DO UPDATE SET {updates}" if updates else "DO NOTHING"
                     )
-                await conn.execute(text(sql), params)
+                result = await conn.execute(text(sql), params)
+                if insert_only and result.rowcount == 0:
+                    conflicts.append(did)
+        return conflicts
+
+    @staticmethod
+    async def _insert_declared(
+        conn: Any,
+        table: str,
+        names: Sequence[str],
+        rows: Sequence[tuple[str, dict[str, Any]]],
+    ) -> list[str]:
+        """Let PostgreSQL parse typed vectors, lists and objects in bounded batches."""
+        fields = ", ".join(f'"{name}"' for name in names)
+        statement = text(
+            f'INSERT INTO "{table}" ({fields}) SELECT {fields} FROM '
+            f'json_populate_recordset(NULL::"{table}", CAST(:docs AS JSON)) '
+            "ON CONFLICT (id) DO NOTHING RETURNING id"
+        )
+        conflicts: list[str] = []
+        for start in range(0, len(rows), _INSERT_BATCH_SIZE):
+            batch = rows[start : start + _INSERT_BATCH_SIZE]
+            docs = to_json(
+                [dict(doc, id=did) for did, doc in batch], inf_nan_mode="constants"
+            ).decode()
+            result = await conn.execute(statement, {"docs": docs})
+            inserted = set(result.scalars())
+            for did, _ in batch:
+                if did in inserted:
+                    inserted.remove(did)
+                else:
+                    conflicts.append(did)
+        return conflicts
 
     # ── filter_query(ES) → SQL WHERE ──────────────────────
-    def _translate_filter(self, fq: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
+    def _translate_filter(
+        self, fq: dict[str, Any] | None, *, index: str = ""
+    ) -> tuple[str, dict[str, Any]]:
+        schema = INDEX_SCHEMAS.get(index)
+        arrays = schema.array_fields if schema else ()
+        dates = schema.datetime_fields if schema else ()
         params: dict[str, Any] = {}
-        counter = [0]
 
         def _p(val: Any) -> str:
-            counter[0] += 1
-            key = f"f{counter[0]}"
+            key = f"f{len(params) + 1}"
             params[key] = val
             return key
+
+        def _name(field: str) -> str:
+            return "id" if field == "_id" else _ident(field.removesuffix(".keyword"))
+
+        def _bound(col: str, value: Any) -> str:
+            return _p(_utc_bound(value) if col in dates else value)
+
+        def _overlap(col: str, values: list[Any]) -> str:
+            # IS TRUE treats NULL as no match even under negation. COALESCE
+            # prevents pg_search 0.28 from planning the BM25 scan here.
+            return f'("{col}" ?| CAST(:{_p(values)} AS text[])) IS TRUE'
 
         def _clause(node: Any) -> str:
             if not isinstance(node, dict):
@@ -430,39 +513,47 @@ class PgVectorStore:
                 should = body.get("should", [])
                 should = should if isinstance(should, list) else [should]
                 should_parts = [part for child in should if (part := _clause(child))]
-                if should_parts:
+                if "should" in body:
                     minimum = body.get("minimum_should_match", 0 if parts else 1)
                     if int(minimum or 0) >= 1:
-                        parts.append(" OR ".join(f"({part})" for part in should_parts))
+                        parts.append(" OR ".join(f"({part})" for part in should_parts) or "FALSE")
                 must_not = body.get("must_not", [])
                 must_not = must_not if isinstance(must_not, list) else [must_not]
                 parts.extend(f"NOT ({part})" for child in must_not if (part := _clause(child)))
-                return " AND ".join(f"({p})" for p in parts) if parts else ""
+                return " AND ".join(f"({p})" for p in parts) if parts else "TRUE"
             if "term" in node:
                 ((f, v),) = node["term"].items()
                 if isinstance(v, dict):
                     v = v.get("value")
-                col = "id" if f == "_id" else _ident(f)
+                col = _name(f)
+                if v is None:
+                    return f'"{col}" IS NULL'
+                if col in arrays:
+                    return _overlap(col, [v])
                 if v is False:
                     return f'("{col}" = false OR "{col}" IS NULL)'
-                return f'"{col}" = :{_p(v)}'
+                return f"{_comparison_column(col, dates)} = :{_bound(col, v)}"
             if "terms" in node:
                 ((f, vals),) = node["terms"].items()
-                col = "id" if f == "_id" else _ident(f)
-                return f'"{col}" = ANY(:{_p(list(vals))})'
+                col = _name(f)
+                if not vals:
+                    return "FALSE"
+                if col in arrays:
+                    return _overlap(col, list(vals))
+                values = [_utc_bound(v) for v in vals] if col in dates else list(vals)
+                return f"{_comparison_column(col, dates)} = ANY(:{_p(values)})"
             if "range" in node:
                 ((f, conditions),) = node["range"].items()
-                col = "id" if f == "_id" else _ident(f)
+                col = _name(f)
                 operators = {"gte": ">=", "gt": ">", "lte": "<=", "lt": "<"}
                 return " AND ".join(
-                    f'"{col}" {operators[operator]} :{_p(value)}'
+                    f"{_comparison_column(col, dates)} {operators[operator]} :{_bound(col, value)}"
                     for operator, value in conditions.items()
                     if operator in operators
                 )
             if "exists" in node:
-                field = node["exists"]["field"]
-                col = "id" if field == "_id" else _ident(field)
-                return f'"{col}" IS NOT NULL'
+                col = _name(node["exists"]["field"])
+                return f"{_comparison_column(col, dates)} IS NOT NULL"
             return ""
 
         if not fq:
@@ -484,17 +575,17 @@ class PgVectorStore:
         col = _ident(field)
         if table not in self._ready_tables and not await self._table_exists(table):
             return []
-        where, params = self._translate_filter(filter_query)
+        where, params = self._translate_filter(filter_query, index=index)
         params["qv"] = _vec_literal(vector)
         cols = await self._scalar_columns(table, include_vector)
-        select_cols = ", ".join(f'"{c}"' for c in cols)
+        select_cols = self._projection(table, cols)
         # PostgreSQL GREATEST ignores NULL. A missing vector would score 1.0.
         where_sql = f'WHERE "{col}" IS NOT NULL'
         if where:
             where_sql += f" AND ({where})"
         # HNSW applies filters after fetching approximate candidates. Rank the
         # visible rows by score, keeping the indexable distance for unfiltered kNN.
-        order_by = "_score DESC" if where else f'"{col}" <=> (:qv)::vector'
+        order_by = "_score DESC, id" if where else f'"{col}" <=> (:qv)::vector'
         sql = (
             # _score 对齐 ES ``similarity="cosine"`` 的 (1 + cos) / 2 语义，
             # 见 index_schemas.cosine_distance_to_score。
@@ -523,9 +614,9 @@ class PgVectorStore:
         **kwargs: Any,
     ) -> Any:
         table = _table_ident(index)
-        if not await self._table_exists(table):
+        if table not in self._ready_tables and not await self._table_exists(table):
             return {"total": 0, "max_score": 0, "hits": []} if return_full_response else []
-        where, params = self._translate_filter(query)
+        where, params = self._translate_filter(query, index=index)
         sort = tuple(kwargs.pop("sort", ()))
         order = ""
         # match 子句 → ILIKE 排序
@@ -537,12 +628,14 @@ class PgVectorStore:
             match_where = f'"{like_col}" ILIKE :m'
             where = f"({where}) AND {match_where}" if where else match_where
         if sort:
+            schema = INDEX_SCHEMAS.get(index)
+            dates = schema.datetime_fields if schema else ()
             order = "ORDER BY " + ", ".join(
-                f'"{_ident(field)}" {"DESC" if direction == "desc" else "ASC"} NULLS LAST'
+                f"{_comparison_column(_ident(field), dates)} {'DESC' if direction == 'desc' else 'ASC'} NULLS LAST"
                 for field, direction in sort
             )
         cols = await self._scalar_columns(table, include_vector)
-        select_cols = ", ".join(f'"{c}"' for c in cols)
+        select_cols = self._projection(table, cols)
         where_sql = f"WHERE {where}" if where else ""
         sql = f'SELECT {select_cols} FROM "{table}" {where_sql} {order} LIMIT {int(size)} OFFSET {int(from_)}'
         async with self._engine().connect() as conn:
@@ -576,27 +669,44 @@ class PgVectorStore:
     # ── 元信息 ──────────────────────────────────────────────
     async def _table_exists(self, table: str) -> bool:
         async with self._engine().connect() as conn:
-            r = await conn.execute(text("SELECT to_regclass(:t)"), {"t": f'public."{table}"'})
+            r = await conn.execute(
+                text("SELECT to_regclass(quote_ident(current_schema()) || '.' || quote_ident(:t))"),
+                {"t": table},
+            )
             return r.scalar() is not None
 
     async def _scalar_columns(self, table: str, include_vector: bool) -> list[str]:
+        if table in self._ready_tables and (columns := self._columns.get(table)):
+            return [
+                c for c, kind in columns.items() if include_vector or not kind.startswith("vector(")
+            ]
         async with self._engine().connect() as conn:
             rows = (
                 await conn.execute(
                     text(
                         "SELECT column_name, udt_name FROM information_schema.columns "
-                        "WHERE table_name = :t"
+                        "WHERE table_schema = current_schema() AND table_name = :t"
                     ),
                     {"t": table},
                 )
             ).fetchall()
         return [c for c, udt in rows if include_vector or udt != "vector"]
 
+    def _projection(self, table: str, columns: Sequence[str]) -> str:
+        """Use asyncpg's binary float32 array codec for verified vector columns."""
+        types = self._columns.get(table, {})
+        return ", ".join(
+            f'CAST("{col}" AS REAL[]) AS "{col}"'
+            if types.get(col, "").startswith("vector(")
+            else f'"{col}"'
+            for col in columns
+        )
+
     async def count_documents(self, index: str, query: dict[str, Any] | None = None) -> int:
         table = _table_ident(index)
         if not await self._table_exists(table):
             return 0
-        where, params = self._translate_filter(query)
+        where, params = self._translate_filter(query, index=index)
         where_sql = f"WHERE {where}" if where else ""
         async with self._engine().connect() as conn:
             r = await conn.execute(text(f'SELECT count(*) FROM "{table}" {where_sql}'), params)
@@ -629,10 +739,8 @@ class PgVectorStore:
         if not doc_ids:
             return []
         table = _table_ident(index)
-        if not await self._table_exists(table):
+        if table not in self._ready_tables and not await self._table_exists(table):
             return []
-        from aimlab.sag.core.storage.index_schemas import INDEX_SCHEMAS
-
         if fields is not None and include_vector and index in INDEX_SCHEMAS:
             declared = INDEX_SCHEMAS[index].vector_fields
             cols = [name for name in ("id", "data_source_id", *declared) if name in fields]
@@ -647,12 +755,7 @@ class PgVectorStore:
             if fields is not None:
                 cols = [name for name in cols if name in fields]
             vector_cols = set(cols) - scalar_cols
-        # The SQLAlchemy pgvector path has no registered vector codec. Cast only
-        # known vector columns to text, so get_many always receives actual lists.
-        select_cols = ", ".join(
-            f'CAST("{col}" AS TEXT) AS "{col}"' if col in vector_cols else f'"{col}"'
-            for col in cols
-        )
+        select_cols = self._projection(table, cols)
         required = "".join(f' AND "{_ident(name)}" IS NOT NULL' for name in required_fields)
         statement = text(
             f'SELECT {select_cols} FROM "{table}" WHERE id IN :ids{required}'
@@ -691,6 +794,7 @@ class PgVectorStore:
         async with self._engine().begin() as conn:
             await conn.execute(text(f'DROP TABLE IF EXISTS "{table}"'))
         self._ready_tables.discard(table)
+        self._columns.pop(table, None)
         return True
 
     async def close(self) -> None:

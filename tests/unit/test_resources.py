@@ -29,7 +29,10 @@ def test_build_container_default_stack() -> None:
     assert c.rerank is None  # 未配置 rerank 时不创建适配器
 
 
-@pytest.mark.parametrize("provider", ["pgvector", "oceanbase", "es", "lancedb", "paradedb"])
+@pytest.mark.parametrize(
+    "provider",
+    ["pgvector", "oceanbase", "es", "lancedb", "paradedb", "milvus", "qdrant", "infinity"],
+)
 def test_storage_uses_schema_dimensions_not_request_dimensions(monkeypatch, provider):
     from types import SimpleNamespace
 
@@ -48,6 +51,7 @@ def test_storage_uses_schema_dimensions_not_request_dimensions(monkeypatch, prov
             storage_mode="normal",
             vector=SimpleNamespace(provider=provider),
             relational=SimpleNamespace(provider="sqlite"),
+            language="zh",
             embedding=EmbeddingConfig(
                 model="fixed", schema_dimensions=1024, request_dimensions=None
             ),
@@ -55,6 +59,27 @@ def test_storage_uses_schema_dimensions_not_request_dimensions(monkeypatch, prov
     )
     assert captured["provider"] == provider
     assert captured["embedding_dimensions"] == 1024
+    if provider in {"paradedb", "milvus", "infinity"}:
+        assert captured["language"] == "zh"
+    else:
+        assert "language" not in captured
+
+
+@pytest.mark.parametrize("provider", ["milvus", "qdrant", "infinity"])
+async def test_remote_vector_registration_can_be_inspected_offline(provider):
+    from aimlab.sag.core.adapters import AdapterRegistry, Capability, VectorStore
+
+    registry = AdapterRegistry()
+    assert provider in registry.available_providers("vector")
+    assert {
+        Capability.VECTOR_KNN,
+        Capability.FILTERED_KNN,
+        Capability.LEXICAL_SEARCH,
+    } <= registry.capabilities("vector", provider)
+    adapter = registry.create_vector_store(provider)
+    assert isinstance(adapter, VectorStore)
+    assert adapter.provider == provider
+    await adapter.close()
 
 
 def test_build_container_creates_rerank_adapter_when_configured() -> None:

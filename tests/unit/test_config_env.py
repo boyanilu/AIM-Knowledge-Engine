@@ -10,12 +10,16 @@ from aimlab.sag.config import (
     EngineConfig,
     GuardConfig,
     ImageProcessingConfig,
+    InfinityVectorConfig,
     LLMConfig,
+    MilvusVectorConfig,
     OceanBaseConnectionConfig,
     OceanBaseVectorConfig,
+    ParadeDBVectorConfig,
     PgVectorConfig,
     PostgresConnectionConfig,
     PostgresTLSConfig,
+    QdrantVectorConfig,
     RelationalConfig,
     RerankConfig,
 )
@@ -354,6 +358,10 @@ def clean_env(monkeypatch):
             "LOG",
             "STORAGE",
             "PGVECTOR",
+            "PARADEDB",
+            "MILVUS",
+            "QDRANT",
+            "INFINITY",
             "OCEANBASE",
             "LANCEDB",
             "SAG",
@@ -377,6 +385,108 @@ def test_from_env_zero_infra_minimal(clean_env) -> None:
     assert cfg.vector is not None
     assert cfg.vector.provider == "lancedb"
     assert cfg.relational.provider == "sqlite"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        ("milvus", MilvusVectorConfig),
+        ("qdrant", QdrantVectorConfig),
+        ("infinity", InfinityVectorConfig),
+    ],
+)
+def test_explicit_remote_vector_config_is_independent_of_sql_and_other_providers(
+    clean_env, provider, model
+):
+    for key, value in {
+        "STORAGE_MODE": "normal",
+        "OPENAI_API_KEY": "unused",
+        "LLM_MODEL": "local",
+        "EMBEDDING_MODEL": "local",
+        "VECTOR_PROVIDER": provider,
+        "SAG_VECTOR_ES_PASSWORD": "unused",
+    }.items():
+        clean_env.setenv(key, value)
+    with pytest.raises(ConfigError, match=f"{provider.upper()}_URL"):
+        EngineConfig.from_env()
+    prefix = provider.upper()
+    clean_env.setenv(f"{prefix}_URL", "http://127.0.0.1:10000")
+    vector = EngineConfig.from_env().vector
+    assert vector == model(url="http://127.0.0.1:10000")
+    assert (vector.api_key, vector.timeout, vector.collection_prefix) == (None, 30.0, "aim")
+    assert "api_key" not in repr(vector)
+    clean_env.setenv(f"SAG_VECTOR_{prefix}_URL", "HTTPS://TEST.EXAMPLE:11000/")
+    clean_env.setenv(f"{prefix}_NAMESPACE", "old_store")
+    clean_env.setenv(f"{prefix}_API_KEY", "old-token")
+    assert EngineConfig.from_env().vector == model(url="https://test.example:11000")
+    clean_env.setenv(f"{prefix}_URL", "https://test.example:11000")
+    clean_env.setenv(f"{prefix}_NAMESPACE", "aim_v1")
+    clean_env.delenv(f"{prefix}_API_KEY")
+    clean_env.setenv(f"SAG_VECTOR_{prefix}_TIMEOUT", "12.5")
+    clean_env.setenv(f"SAG_VECTOR_{prefix}_INDEX_LANGUAGE", "zh")
+    if provider != "infinity":
+        clean_env.setenv(f"SAG_VECTOR_{prefix}_API_KEY", "test-token")
+    cfg = EngineConfig.from_env()
+    assert cfg.relational.provider == "sqlite"
+    assert isinstance(cfg.vector, model)
+    assert cfg.vector.url == "https://test.example:11000"
+    assert cfg.vector.namespace == "aim_v1" and cfg.vector.timeout == 12.5
+    if provider == "qdrant":
+        assert not hasattr(cfg.vector, "index_language")
+    else:
+        assert cfg.vector.index_language == "zh"
+    assert cfg.vector.api_key == (None if provider == "infinity" else "test-token")
+    assert "test-token" not in repr(cfg) and "test-token" not in str(cfg.vector)
+    assert EngineConfig.model_validate(cfg.model_dump()) == cfg
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"url": "https://user:test-token@server"},
+        {"url": "https://server/data"},
+        {"url": "https://server?x=test-token"},
+        {"url": "http://server:99999"},
+        {"url": "http://server", "api_key": "test-token"},
+        {"api_key": "test-token\ninvalid"},
+        {"namespace": "aim/*"},
+        {"namespace": "a" * 41},
+        {"generation": "other"},
+        {"timeout": 0},
+    ],
+)
+def test_remote_vector_boundaries_omit_user_inputs(options):
+    with pytest.raises(ValidationError) as error:
+        QdrantVectorConfig(**({"url": "https://server"} | options))
+    assert "test-token" not in str(error.value.to_dict())
+    assert "test-token" not in repr(error.value)
+
+
+def test_remote_key_and_tls_contract(clean_env):
+    assert (
+        MilvusVectorConfig(url="http://[::1]:19530", api_key="test-token").api_key == "test-token"
+    )
+    with pytest.raises(ValidationError):
+        InfinityVectorConfig(url="https://server", api_key="test-token")
+    for key, value in {
+        "STORAGE_MODE": "normal",
+        "OPENAI_API_KEY": "unused",
+        "LLM_MODEL": "local",
+        "EMBEDDING_MODEL": "local",
+        "VECTOR_PROVIDER": "paradedb",
+        "PARADEDB_HOST": "test.example",
+        "PARADEDB_DATABASE": "vectors",
+        "PARADEDB_USER": "test",
+        "PARADEDB_PASSWORD": "test-only",
+        "SAG_VECTOR_PARADEDB_TLS_MODE": "verify-full",
+        "PARADEDB_INDEX_LANGUAGE": "zh",
+    }.items():
+        clean_env.setenv(key, value)
+    cfg = EngineConfig.from_env()
+    assert isinstance(cfg.vector, ParadeDBVectorConfig)
+    assert cfg.vector.index_language == "zh"
+    assert cfg.vector.connection.tls == PostgresTLSConfig(mode="verify-full")
+    assert "test-only" not in repr(cfg)
 
 
 def test_image_processing_defaults_do_not_enable_vlm() -> None:

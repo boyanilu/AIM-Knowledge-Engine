@@ -45,6 +45,7 @@ dependencies = [
 es         = ["elasticsearch>=8,<9"]  # 向量+全文切 Elasticsearch
 mysql      = ["aiomysql>=0.2", "pymysql>=1.1", "cryptography>=50"]  # 关系库切 MySQL/OceanBase(cryptography 供 caching_sha2 认证)
 postgres   = ["asyncpg>=0.29", "psycopg2-binary>=2.9"]  # 关系库切 PostgreSQL(可配 pgvector 单库)
+remote     = ["httpx>=0.28,<1"]  # Milvus, Qdrant and Infinity over HTTP
 # DM8 requires the 2.0 async cursor API. Keep vendor modules opt-in even
 # for portable test installs, which may run without a native DM client wheel.
 dm = [
@@ -67,6 +68,7 @@ tables     = [
 ]
 # 便捷聚合
 all        = [
+  "httpx>=0.28,<1",
   "dashscope>=2.1.2,<3",
   "elasticsearch>=8,<9",
   "aiomysql>=0.2", "pymysql>=1.1", "cryptography>=50",
@@ -89,9 +91,7 @@ dev        = [
   "pandas>=2.2,<3",
   "xlrd>=2.0.2,<3",
   "openpyxl>=3.1.5,<4",
-  # 4 个测试直接 import httpx 构造假传输层(AsyncHTTPTransport/Response/Request/URL)。
-  # 原先靠 openai 的传递依赖带入,openai 3.x 起把传输层换成 httpx2,这条线断了,
-  # 必须自己声明。源码不用 httpx,所以只进 dev。
+  # Also used to test remote transports without a live deployment.
   "httpx>=0.28,<1",
   "packaging>=23",  # scripts/check_install.py 校验构建后的依赖约束
   "pytest>=8",

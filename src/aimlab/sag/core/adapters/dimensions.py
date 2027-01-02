@@ -176,6 +176,9 @@ async def inspect_vector_dimensions(config: EngineConfig) -> frozenset[int]:
         "pgvector",
         "paradedb",
         "oceanbase",
+        "milvus",
+        "qdrant",
+        "infinity",
     ):
         raise ConfigError("Vector dimension inspection is unavailable for this provider")
     if vector.provider == "lancedb":

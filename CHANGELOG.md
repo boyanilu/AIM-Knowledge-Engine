@@ -1,5 +1,20 @@
 # AIM Knowledge Engine changelog
 
+## Unreleased
+
+- Add [Milvus, Qdrant and Infinity](docs/search-backends.md) as opt-in
+  vector providers with filtered cosine and lexical search, metadata scans,
+  Arrow vector export, image storage and generation cleanup. Install the
+  `remote` extra. Keep a single writer per deployment or coordinate writers
+  across processes.
+- Complete ParadeDB image and generation support. Fix literal queries,
+  array membership, date ranges, empty disjunctions and explicit null
+  updates on the PostgreSQL vector path. Pin `index_language` when sharing
+  an index between sources that use different languages.
+- Existing SQLite and LanceDB installations need no migration. For a new
+  backend, build and check a separate destination. Roll back by restoring
+  the previous configuration with its matching data and publication state.
+
 ## 0.1.5
 
 - Reduce the work needed to count and export entities in published

@@ -12,9 +12,12 @@ from aimlab.sag.config import ElasticsearchVectorConfig, EmbeddingConfig, LLMCon
 from aimlab.sag.core.storage.index_schemas import MODE_INDEX_NAMES
 from aimlab.sag.exceptions import StorageError, StorageSchemaMismatchError
 from aimlab.sag.storage import (
+    InfinityVectorConfig,
     LanceDBInspection,
+    MilvusVectorConfig,
     ParadeDBVectorConfig,
     PostgresConnectionConfig,
+    QdrantVectorConfig,
     build_storage,
     inspect_lancedb_indexes,
     inspect_vector_dimensions,
@@ -151,10 +154,14 @@ def test_closed_wal_snapshot_rejects_an_intervening_writer(tmp_path, monkeypatch
     [
         ElasticsearchVectorConfig(),
         ParadeDBVectorConfig(
-            connection=PostgresConnectionConfig(user="test", password="", database="vectors")
+            connection=PostgresConnectionConfig(user="test", password="", database="vectors"),
+            index_language="zh",
         ),
+        MilvusVectorConfig(url="http://localhost:19530", index_language="zh"),
+        QdrantVectorConfig(url="http://localhost:6333"),
+        InfinityVectorConfig(url="http://localhost:23820", index_language="zh"),
     ],
-    ids=["elasticsearch", "paradedb"],
+    ids=["elasticsearch", "paradedb", "milvus", "qdrant", "infinity"],
 )
 async def test_inspect_dimensions_refuses_partial_or_disappearing_server_indexes(
     tmp_path, monkeypatch, backend
@@ -164,11 +171,14 @@ async def test_inspect_dimensions_refuses_partial_or_disappearing_server_indexes
     vector = SimpleNamespace(
         schema_object_names=AsyncMock(return_value=set()),
         validate_schema_object=AsyncMock(return_value=16),
+        close=AsyncMock(),
     )
-    storage = SimpleNamespace(vector=vector, aclose=AsyncMock())
-    monkeypatch.setattr("aimlab.sag.core.resources.build_storage", lambda _: storage)
+    factory = Mock(return_value=vector)
+    monkeypatch.setattr("aimlab.sag.core.resources.registry.create_vector_store", factory)
 
     assert not await inspect_vector_dimensions(config)
+    assert config.language == "en"
+    assert factory.call_args.kwargs.get("language") == getattr(backend, "index_language", None)
     vector.schema_object_names.return_value = {names[0]}
     with pytest.raises(StorageSchemaMismatchError):
         await inspect_vector_dimensions(config)
@@ -178,5 +188,5 @@ async def test_inspect_dimensions_refuses_partial_or_disappearing_server_indexes
         await inspect_vector_dimensions(config)
     vector.validate_schema_object.side_effect = (16, 16, 32, 16)
     assert await inspect_vector_dimensions(config) == {16, 32}
-    assert storage.aclose.await_count == 4
+    assert vector.close.await_count == 4
     assert all(call.args[1] is None for call in vector.validate_schema_object.await_args_list)

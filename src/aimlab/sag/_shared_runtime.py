@@ -56,11 +56,14 @@ class EngineRuntime:
         self._schema_ready = False
 
     def matches(self, config: EngineConfig) -> bool:
-        """Require identical settings apart from per-binding prompt language."""
+        """Allow prompt overrides only when the physical analyzer stays unchanged."""
         if self._closed or _guard_instance(self._config) is not _guard_instance(config):
             return False
-        if self._config.vector is not None and self._config.vector.provider == "paradedb":
-            # ParadeDB uses the language to choose its physical index tokenizer.
+        if (
+            self._config.vector is not None
+            and self._config.vector.provider in resources.LANGUAGE_AWARE_INDEXES
+            and getattr(self._config.vector, "index_language", None) is None
+        ):
             return self._config == config
         return self._config == config.model_copy(update={"language": self._config.language})
 

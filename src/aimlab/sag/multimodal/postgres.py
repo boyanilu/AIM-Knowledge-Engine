@@ -13,7 +13,7 @@ from array import array
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from itertools import islice
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from aimlab.sag.config import PostgresConnectionConfig
@@ -135,7 +135,7 @@ def _lock_creation(cursor: Any) -> None:
 
 
 @contextmanager
-def _database_errors() -> Iterator[None]:
+def _database_errors(provider: str) -> Iterator[None]:
     """Keep connection details and duplicate asset values out of API and job errors."""
     import psycopg2
 
@@ -151,7 +151,7 @@ def _database_errors() -> Iterator[None]:
         )
         raise DatabaseError(
             "PostgreSQL image index operation failed",
-            provider="pgvector",
+            provider=provider,
             retryable=transient,
             details={"sqlstate": state},
         ) from None
@@ -176,8 +176,14 @@ def _create(cursor: Any, width: int) -> None:
 class PgImageStore:
     """One pgvector generation. Each operation owns and closes its connection."""
 
-    def __init__(self, connection: PostgresConnectionConfig):
+    def __init__(
+        self,
+        connection: PostgresConnectionConfig,
+        *,
+        provider: Literal["pgvector", "paradedb"] = "pgvector",
+    ):
         self.config = connection
+        self.provider = provider
 
     @contextmanager
     def _transaction(self) -> Iterator[Any]:
@@ -193,7 +199,7 @@ class PgImageStore:
             if tls.client_cert_file:
                 options.update(sslcert=tls.client_cert_file, sslkey=tls.client_key_file)
         with (
-            _database_errors(),
+            _database_errors(self.provider),
             closing(
                 psycopg2.connect(
                     host=config.host,
@@ -317,10 +323,10 @@ class PgImageStore:
                 raise ImageIndexDimensionMismatch("图片查询向量维度不匹配", width, len(vector))
             # A filtered HNSW plan can consume its candidate budget on excluded
             # publications. Make scoped ranking exact, even on older pgvector.
-            order = "(_distance + 0)" if clauses else "_distance"
+            order = "(_distance + 0), asset_key" if clauses else "_distance"
             fields = ", ".join(_FIELDS)
             cursor.execute(
-                f"SELECT {fields}, _distance FROM (SELECT {fields}, "
+                f"SELECT {fields}, _distance FROM (SELECT {fields}, asset_key, "
                 "vector <=> %s::vector AS _distance FROM document_images"
                 + _where(clauses)
                 + f") visible ORDER BY {order} LIMIT %s",
@@ -336,6 +342,7 @@ class PgImageStore:
         *,
         replace: bool,
         keep_urls: tuple[str, ...],
+        keep_assets: tuple[AssetKey, ...] = (),
     ) -> None:
         scope = scope.merge_scope(rows, full=replace)
         with self._transaction() as cursor:
@@ -353,7 +360,9 @@ class PgImageStore:
             # Also retire legacy URL-based keys for the exact assets in this patch.
             if replace or rows:
                 clauses, args = _filters(scope)
-                if keep_urls:
+                if keep_assets:
+                    clauses.append("NOT " + _asset_predicate(keep_assets, args))
+                elif keep_urls:
                     clauses.append("image_url <> ALL(%s::text[])")
                     args.append(list(keep_urls))
                 cursor.execute("DELETE FROM document_images" + _where(clauses), args)

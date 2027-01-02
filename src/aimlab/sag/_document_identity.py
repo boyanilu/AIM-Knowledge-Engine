@@ -137,6 +137,10 @@ async def document_configuration_digest(
     )
     if config.vector.provider == "oceanbase" and config.vector.connection.tls is None:
         vector["connection"].pop("tls", None)
+    # Older confirmations already include the prompt language. Only record
+    # an analyzer override when it changes the effective index language.
+    if vector.get("index_language") in (None, config.language):
+        vector.pop("index_language", None)
     excluded = {"api_key", "timeout", "max_retries"}
     payload = {
         "llm": config.llm.model_dump(mode="json", exclude=excluded),

@@ -39,6 +39,7 @@ result_scored.json
 docs/*
 !docs/aim-compatibility.md
 !docs/oceanbase.md
+!docs/search-backends.md
 
 # OS
 .DS_Store

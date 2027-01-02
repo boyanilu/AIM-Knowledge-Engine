@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,12 +12,15 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from aimlab.sag._async_tasks import finish_on_cancel
 from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     EngineConfig,
     LanceDBVectorConfig,
     OceanBaseVectorConfig,
+    ParadeDBVectorConfig,
     PgVectorConfig,
+    RemoteVectorConfig,
 )
 from aimlab.sag.core.adapters.defaults import ESVectorStore
 from aimlab.sag.exceptions import (
@@ -32,7 +36,8 @@ from aimlab.sag.utils.retry import is_retryable_db_error
 from .index_schemas import INDEX_SCHEMAS, MODE_INDEX_NAMES
 from .runtime import SqlRuntime
 
-_SQLVector = PgVectorConfig | OceanBaseVectorConfig
+_PostgresVector = PgVectorConfig | ParadeDBVectorConfig
+_SQLVector = _PostgresVector | OceanBaseVectorConfig
 _PREFIX = "aim_vectors_"
 
 
@@ -67,6 +72,31 @@ def _check_sql_name(base: EngineConfig, vector: _SQLVector, name: str) -> None:
         raise ValidationError("A generation must be separate from configured storage")
 
 
+def _original_remote(vector: RemoteVectorConfig) -> RemoteVectorConfig:
+    # model_copy(update=...) skips validation, including the namespace and endpoint.
+    checked = type(vector).model_validate(vector)
+    if checked.generation is not None:
+        raise ValidationError("Expected the original remote vector destination")
+    return checked
+
+
+def _discard_remote(vector: RemoteVectorConfig, objects: tuple[str, ...], language: str) -> None:
+    from .remote_backend import make_backend, writer_lock
+
+    try:
+        store = make_backend(vector, language=language)
+        try:
+            for collection in objects:
+                with writer_lock(vector, collection):
+                    store.drop(collection)
+        finally:
+            store.close()
+    except SagError:
+        raise
+    except Exception:
+        raise StorageError("Cannot retire remote generation", provider=vector.provider) from None
+
+
 @asynccontextmanager
 async def _connection(vector: _SQLVector) -> AsyncIterator[AsyncConnection]:
     runtime = SqlRuntime(vector.connection)
@@ -91,8 +121,8 @@ async def _connection(vector: _SQLVector) -> AsyncIterator[AsyncConnection]:
 async def prepare_vector_generation(base: EngineConfig, target: EngineConfig) -> None:
     """Validate an isolated rebuild and create its SQL database if missing.
 
-    Use the original, unscoped configuration as base. ES and LanceDB objects
-    are created later by normal schema preparation.
+    Use the original, unscoped configuration as base. Non-SQL objects are
+    created later by normal schema preparation.
     """
     _objects(base)
     if base.storage_mode != target.storage_mode:
@@ -113,6 +143,12 @@ async def prepare_vector_generation(base: EngineConfig, target: EngineConfig) ->
             raise ValidationError("Expected the original Elasticsearch destination")
         _candidate_name(candidate.namespace)
         return
+    if isinstance(vector, RemoteVectorConfig) and isinstance(candidate, RemoteVectorConfig):
+        remote = _original_remote(vector)
+        name = _candidate_name(candidate.generation)
+        if candidate != remote.model_copy(update={"generation": name}):
+            raise ValidationError("A generation must stay in the configured vector namespace")
+        return
     if not isinstance(vector, _SQLVector) or not isinstance(candidate, _SQLVector):
         raise ValidationError("Unsupported vector generation provider")
     old, new = vector.connection, candidate.connection
@@ -122,7 +158,7 @@ async def prepare_vector_generation(base: EngineConfig, target: EngineConfig) ->
     _check_sql_name(base, vector, name)
     _check_sql_name(target, vector, name)
     async with _connection(vector) as conn:
-        if isinstance(vector, PgVectorConfig):
+        if isinstance(vector, _PostgresVector):
             exists = await conn.scalar(
                 text("SELECT 1 FROM pg_database WHERE datname=:name"), {"name": name}
             )
@@ -173,13 +209,18 @@ async def discard_vector_generation(
                 "Cannot retire Elasticsearch generation", provider=vector.provider
             ) from None
         return None
+    if isinstance(vector, RemoteVectorConfig):
+        original = _original_remote(vector)
+        target = original.model_copy(update={"generation": name})
+        await finish_on_cancel(asyncio.to_thread(_discard_remote, target, objects, base.language))
+        return None
     if not isinstance(vector, _SQLVector):
         raise ValidationError("Unsupported vector generation provider")
     if name is not None:
         _check_sql_name(base, vector, name)
     elif active is not None:
         _check_sql_name(base, vector, active)
-    quote = '"' if isinstance(vector, PgVectorConfig) else "`"
+    quote = '"' if isinstance(vector, _PostgresVector) else "`"
     async with _connection(vector) as conn:
         if name is None:
             for index in objects:

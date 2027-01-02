@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
@@ -201,6 +203,7 @@ class ParadeDBVectorConfig(BaseModel):
 
     provider: Literal["paradedb"] = "paradedb"
     connection: PostgresConnectionConfig
+    index_language: Literal["zh", "en"] | None = None
 
 
 class OceanBaseVectorConfig(BaseModel):
@@ -211,12 +214,86 @@ class OceanBaseVectorConfig(BaseModel):
     index_type: Literal["hnsw", "exact"] = "hnsw"
 
 
+class RemoteVectorConfig(BaseModel):
+    """Independent HTTP origin and owned collection namespace for a remote backend."""
+
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", revalidate_instances="always", hide_input_in_errors=True
+    )
+
+    provider: Literal["milvus", "qdrant", "infinity"]
+    url: str
+    namespace: str = Field(default="aim", pattern=r"^[a-z][a-z0-9_]{0,39}$")
+    generation: str | None = Field(default=None, pattern=r"^aim_vectors_[0-9a-f]{32}$")
+    api_key: str | None = Field(default=None, repr=False, pattern=r"^[!-~]+$")
+    timeout: float = Field(default=30.0, gt=0, le=1800)
+
+    @field_validator("url")
+    @classmethod
+    def _origin(cls, value: str) -> str:
+        # Reject credentials, paths and control characters before URL normalization.
+        if not re.fullmatch(
+            r"https?://(?:[a-z0-9._-]+|\[[a-f0-9:.]+\])(?::[0-9]{1,5})?/?",
+            value,
+            re.ASCII | re.IGNORECASE,
+        ):
+            raise SagValidationError("Expected an HTTP(S) origin")
+        origin = urlsplit(value)
+        if not origin.hostname or origin.port == 0:
+            raise SagValidationError("Invalid vector server address")
+        return f"{origin.scheme}://{origin.netloc.lower()}"
+
+    @model_validator(mode="after")
+    def _auth(self) -> RemoteVectorConfig:
+        if self.api_key is not None:
+            if self.provider == "infinity":
+                raise SagValidationError("Infinity does not support an API key")
+            endpoint = urlsplit(self.url)
+            if endpoint.scheme != "https" and endpoint.hostname not in {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            }:
+                raise SagValidationError("Vector server credentials require HTTPS or loopback")
+        return self
+
+    @property
+    def collection_prefix(self) -> str:
+        # A generated prefix is always longer than any unscoped namespace.
+        if self.generation is None:
+            return self.namespace
+        return f"{self.namespace}_{self.generation}"
+
+
+class MilvusVectorConfig(RemoteVectorConfig):
+    provider: Literal["milvus"] = "milvus"
+    index_language: Literal["zh", "en"] | None = None
+
+
+class QdrantVectorConfig(RemoteVectorConfig):
+    provider: Literal["qdrant"] = "qdrant"
+
+
+class InfinityVectorConfig(RemoteVectorConfig):
+    provider: Literal["infinity"] = "infinity"
+    index_language: Literal["zh", "en"] | None = None
+
+
+_RemoteVector = MilvusVectorConfig | QdrantVectorConfig | InfinityVectorConfig
+_REMOTE_CONFIGS: dict[str, type[_RemoteVector]] = {
+    "milvus": MilvusVectorConfig,
+    "qdrant": QdrantVectorConfig,
+    "infinity": InfinityVectorConfig,
+}
+
+
 VectorConfig = Annotated[
     LanceDBVectorConfig
     | ElasticsearchVectorConfig
     | PgVectorConfig
     | ParadeDBVectorConfig
-    | OceanBaseVectorConfig,
+    | OceanBaseVectorConfig
+    | _RemoteVector,
     Field(discriminator="provider"),
 ]
 
@@ -774,6 +851,29 @@ class EngineConfig(BaseModel):
                 client_cert=_opt("SAG_VECTOR_ES_CLIENT_CERT", "ES_CLIENT_CERT"),
                 client_key=_opt("SAG_VECTOR_ES_CLIENT_KEY", "ES_CLIENT_KEY"),
             )
+        elif vector_provider in _REMOTE_CONFIGS:
+            alias = vector_provider.upper()
+            prefix = f"SAG_VECTOR_{alias}"
+            remote_config = _REMOTE_CONFIGS[vector_provider]
+            url = _req(f"{prefix}_URL", f"{alias}_URL")
+            alias_url = _opt(f"{alias}_URL")
+            # A prefixed URL can override a separate deployment. Do not send
+            # that deployment's key or select its namespace on the new host.
+            origin = url.lower().removesuffix("/")
+            use_alias = not alias_url or alias_url.lower().removesuffix("/") == origin
+
+            def _remote_option(name: str) -> str | None:
+                return _opt(f"{prefix}_{name}") or (_opt(f"{alias}_{name}") if use_alias else None)
+
+            options = {
+                "url": url,
+                "namespace": _remote_option("NAMESPACE") or "aim",
+                "api_key": _remote_option("API_KEY"),
+                "timeout": _remote_option("TIMEOUT") or 30.0,
+            }
+            if "index_language" in remote_config.model_fields:
+                options["index_language"] = _remote_option("INDEX_LANGUAGE")
+            vector = remote_config.model_validate(options)
         elif vector_provider == "pgvector":
             vector = PgVectorConfig(
                 connection=PostgresConnectionConfig(
@@ -807,7 +907,11 @@ class EngineConfig(BaseModel):
                     or 5,
                     pool_recycle=_int("SAG_VECTOR_PARADEDB_POOL_RECYCLE", "PARADEDB_POOL_RECYCLE")
                     or 3600,
-                )
+                    tls=_sql_tls("SAG_VECTOR_PARADEDB", "PARADEDB", postgres=True),
+                ),
+                index_language=_opt(  # type: ignore[arg-type]
+                    "SAG_VECTOR_PARADEDB_INDEX_LANGUAGE", "PARADEDB_INDEX_LANGUAGE"
+                ),
             )
         elif vector_provider == "oceanbase":
             vector = OceanBaseVectorConfig(
