@@ -55,13 +55,6 @@ def _indexes(collection: str, language: str) -> dict[str, dict[str, str]]:
     analyzer = "chinese" if language.lower().startswith("zh") else "standard"
     for field in lexical_fields(collection):
         indexes["t_" + field] = {"type": "fulltext", "analyzer": analyzer}
-    for field in vector_fields(collection):
-        indexes["v_" + field] = {
-            "type": "hnsw",
-            "metric": "cosine",
-            "M": "16",
-            "ef_construction": "100",
-        }
     return indexes
 
 
@@ -174,9 +167,11 @@ class InfinityBackend(RemoteBackend):
                 ):
                     raise ValueError
                 actual_options = idx["other_parameters"].split(", ")
-                for option in ("metric", "analyzer"):
-                    if option in params and f"{option} = {params[option]}" not in actual_options:
-                        raise ValueError
+                if (
+                    "analyzer" in params
+                    and f"analyzer = {params['analyzer']}" not in actual_options
+                ):
+                    raise ValueError
             return widths.pop()
         except (ValueError, KeyError, TypeError, AttributeError):
             raise StorageSchemaMismatchError("Incompatible Infinity schema or indexes") from None
@@ -317,7 +312,9 @@ class InfinityBackend(RemoteBackend):
                 query_vector=list(map(float, request.vector)),
                 element_type="float",
                 metric_type="cosine",
-                params={"ef": str(max(request.limit, 64))},
+                # Infinity 0.7.4 can pair a filtered HNSW hit with the wrong score
+                # and repeat a row. Use exact cosine even on already indexed tables.
+                params={"ignore_index": "true"},
             )
         elif request.text:
             score_name = "_score"

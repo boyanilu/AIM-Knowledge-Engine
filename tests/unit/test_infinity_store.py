@@ -163,6 +163,23 @@ def test_pre_filter_and_score_conversion(backend):
     assert _indexes(CHUNKS, "zh-CN")["t_content"]["analyzer"] == "chinese"
 
 
+def test_filtered_relation_search_uses_exact_cosine_even_with_an_existing_index(backend):
+    client, calls, replies = backend
+    collection = "event_entity_vectors"
+    assert "v_vector" not in _indexes(collection, "zh")
+    scope = Filter.one_of("event_id", [str(i) for i in range(71)])
+    replies.append({"output": []})
+    client.search(
+        collection,
+        VectorQuery(vector=[0.0, 1.0], vector_field="vector", filters=scope, limit=30),
+    )
+    body = calls[-1][2]
+    assert where(collection, scope) in body["filter"] and "has_vector = 1" in body["filter"]
+    (match,) = body["search"]
+    assert match["topn"] == 30 and match["metric_type"] == "cosine"
+    assert match["params"] == {"ignore_index": "true"}
+
+
 def test_scan_pages_and_filter_only_delete(backend):
     client, calls, replies = backend
     rows = [_row(str(i)) for i in range(3)]

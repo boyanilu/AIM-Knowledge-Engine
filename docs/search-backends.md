@@ -15,7 +15,7 @@ A different server version may have different HTTP, extension or analyzer behavi
 | `paradedb` | PostgreSQL 19.0, `vector` 0.8.7 and `pg_search` 0.28.4 | pgvector cosine, exact for filters and for widths above 2,000 | Fielded BM25 with natural-language matching. Chinese uses Jieba. |
 | `milvus` | Milvus 2.6.28 REST v2 | FLAT cosine | One BM25 function and sparse inverted index per searchable field |
 | `qdrant` | Qdrant 1.21.0 REST | Named cosine vectors, server chooses full scan or HNSW | Field-weighted sparse vectors with server IDF |
-| `infinity` | Infinity 0.7.4 HTTP | HNSW cosine | Per-field BM25, Chinese or standard analyzer |
+| `infinity` | Infinity 0.7.4 HTTP | Exact cosine | Per-field BM25, Chinese or standard analyzer |
 
 All four apply source, partition and publication constraints before ranking.
 They expose [the vector adapter interface](../src/aimlab/sag/core/adapters/interfaces.py)
@@ -108,7 +108,13 @@ and ranking checks.
   HTTP port, including support for GET requests with JSON bodies. The adapter
   checks field types and indexes, preserves missing vectors and updates
   existing IDs individually. Punctuation-only input with no searchable tokens
-  can produce an empty text result.
+  can produce an empty text result. Filtered HNSW in 0.7.4 returned repeated
+  IDs with conflicting scores during testing. See also the upstream
+  [HNSW merge fix](https://github.com/infiniflow/infinity/commit/6ea59ff9f6d255d339840b9fe32657f413c31b42).
+  Dense queries request exact
+  cosine with `ignore_index`, including on tables with an existing HNSW
+  index. New tables only need scalar and full-text indexes. Plan for scan
+  costs as the number of matching vectors grows.
 
 ## Operations and recovery
 
