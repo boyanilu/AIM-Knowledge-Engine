@@ -14,6 +14,8 @@
 - Existing SQLite and LanceDB installations need no migration. For a new
   backend, build and check a separate destination. Roll back by restoring
   the previous configuration with its matching data and publication state.
+- Skip the extra entity lookup for each graph expansion hop when the
+  caller requests only ranked results. Expansion and ranking still run.
 
 ## 0.1.5
 

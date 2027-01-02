@@ -561,23 +561,12 @@ class BaseGraphSearchExecutor:
             if not entity_ids:
                 break
 
-            # 补全实体元数据并登记到检索图。
-            entity_rows = await self.repositories.entities.get_entities_by_ids(
+            state.seen_entity_ids.update(entity_ids)
+            await state.graph.record_expansion_entities(
                 entity_ids,
                 data_source_ids=list(request.scope.data_source_ids),
+                hop=hop,
             )
-            entity_map = {
-                entity_id: row
-                for row in entity_rows
-                if (entity_id := _record_id(row, "entity_id")) is not None
-            }
-            for entity_id in entity_ids:
-                state.seen_entity_ids.add(entity_id)
-                state.graph.record_expansion_entity(
-                    row=entity_map.get(entity_id, {"entity_id": entity_id}),
-                    hop=hop,
-                    source="vector_projection" if entity_id in entity_map else "route_stub",
-                )
             # 将 frontier 事项→新实体 的边写入检索图。
             for row in selected_relations:
                 event_id = _record_id(row, "event_id")

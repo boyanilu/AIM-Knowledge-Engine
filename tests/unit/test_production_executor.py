@@ -1287,12 +1287,12 @@ def test_pooled_call_count_is_constant_in_entity_count() -> None:
     events_1, relations_1, entities_1 = run(["entity-seed"])
     events_3, relations_3, entities_3 = run(["entity-seed", "entity-b", "entity-c"])
 
-    # 调用次数与实体数无关：pool 构建 + 实体召回 + 2×max_hops
+    # 扩展照常打分，关闭图输出时无需逐跳补查实体元数据。
     assert events_1.pool_calls == events_3.pool_calls == 1
     assert events_1.event_id_score_calls == events_3.event_id_score_calls == 0
     assert relations_1.get_relations_calls == relations_3.get_relations_calls == 0
     assert entities_1.search_similar_batch_calls == entities_3.search_similar_batch_calls == 1
-    assert entities_1.get_entities_by_ids_calls == entities_3.get_entities_by_ids_calls == 1
+    assert entities_1.get_entities_by_ids_calls == entities_3.get_entities_by_ids_calls == 0
     assert len(relations_1.score_calls) == len(relations_3.score_calls) == 1
 
 

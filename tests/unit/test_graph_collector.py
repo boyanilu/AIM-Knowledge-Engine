@@ -111,6 +111,20 @@ def test_disabled_collector_build_returns_empty_output() -> None:
     assert out.path_result is None
 
 
+def test_expansion_fetches_scoped_metadata_only_for_graph_output() -> None:
+    entities = _FakeEntities()
+    for enabled in (False, True):
+        collector = GraphCollector(enabled=enabled, entities=entities, events=None)
+        asyncio.run(
+            collector.record_expansion_entities(["e1", "e2"], data_source_ids=["src"], hop=1)
+        )
+        if enabled:
+            assert entities.requests == [(["e1", "e2"], ["src"])]
+            assert set(collector._tracker.all_nodes) == {"e1", "e2"}
+        else:
+            assert not entities.requests
+
+
 def test_enabled_collector_build_marks_final_edges_and_hydrates() -> None:
     entities = _FakeEntities()
     events = _FakeEvents()

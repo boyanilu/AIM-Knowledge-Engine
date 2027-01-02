@@ -181,6 +181,21 @@ class GraphCollector:
             )
         return node.id
 
+    async def record_expansion_entities(
+        self, entity_ids: list[str], *, data_source_ids: list[str], hop: int
+    ) -> None:
+        """Only graph output needs the entity metadata for this hop."""
+        if not self._enabled or not entity_ids:
+            return
+        rows = await self._entities.get_entities_by_ids(entity_ids, data_source_ids=data_source_ids)
+        records = {key: row for row in rows if (key := _record_id(row, "entity_id")) is not None}
+        for key in entity_ids:
+            self.record_expansion_entity(
+                row=records.get(key, {"entity_id": key}),
+                hop=hop,
+                source="vector_projection" if key in records else "route_stub",
+            )
+
     def record_expansion_entity(
         self,
         *,
