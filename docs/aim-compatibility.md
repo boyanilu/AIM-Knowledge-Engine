@@ -51,10 +51,14 @@ uv pip check
 uv run --no-sync python -I "$ENGINE_ROOT/scripts/check_install.py" --aim-api .
 ```
 
-Run the affected AIM regressions in the same copy. Keep `--no-sync` so uv uses the candidate.
+Run `tests/test_dependency_policy.py` immediately after the frozen sync in
+step 2. It verifies the published PyPI package, including the absence of
+`direct_url.json`. A wheel installed from a local file records that file
+as its origin. Run the affected AIM behavior tests after step 3 with
+`--no-sync` so uv uses the candidate.
 
 ```sh
-uv run --no-sync python -X utf8 -m pytest -q tests/test_dependency_policy.py tests/test_source_version_engine.py tests/test_jev_engine_integration.py tests/test_knowledge_bundle_images.py tests/test_document_durable_processing.py tests/test_spreadsheet_ingestion.py
+uv run --no-sync python -X utf8 -m pytest -q tests/test_source_version_engine.py tests/test_jev_engine_integration.py tests/test_knowledge_bundle_images.py tests/test_document_durable_processing.py tests/test_spreadsheet_ingestion.py
 ```
 
 For a dependency change, also test the updated AIM lock. The [CI constraints](../tests/aim-constraints.txt)
@@ -74,6 +78,12 @@ when those pins change.
   reason. Vectors wider than 2,000 dimensions use full-precision exact search.
 - Elasticsearch and [OceanBase](oceanbase.md) support the four AIM modes below
   when lexical search is available. JEV also needs a ranking endpoint.
+- [ParadeDB, Milvus, Qdrant and Infinity](search-backends.md) provide lexical
+  recall, dense search, image storage and independent generation destinations.
+  Test source and publication filters, nullable vectors, ranked evidence,
+  exports and scoped cleanup against the selected deployment. Use the paired
+  AIM checkout for these providers until its published dependency includes
+  the same features. Keep the default local store and existing data untouched.
 
 | AIM setting | Engine strategy |
 | --- | --- |

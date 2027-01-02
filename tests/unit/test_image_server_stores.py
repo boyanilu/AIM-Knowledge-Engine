@@ -1,6 +1,6 @@
 """Guard the remote image adapters without requiring a running server."""
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -11,14 +11,20 @@ from aimlab.sag.config import (
     OceanBaseVectorConfig,
     PgVectorConfig,
     PostgresConnectionConfig,
+    QdrantVectorConfig,
 )
+from aimlab.sag.core.adapters.models import Filter, VectorHit, VectorRecord
+from aimlab.sag.core.storage.remote_backend import RemoteBackend
+from aimlab.sag.exceptions import StorageSchemaMismatchError
 from aimlab.sag.multimodal import (
+    IMAGE_TABLE_NAME,
     ImageIndex,
     ImageIndexInputError,
     ImageIndexSchemaMismatch,
     ImageIndexStorageError,
     ImageScope,
 )
+from aimlab.sag.multimodal._remote import digest
 from aimlab.sag.multimodal.elasticsearch import ESImageStore, _mapping
 
 
@@ -130,10 +136,119 @@ def _image_row(path):
     }
 
 
+@pytest.fixture
+def remote_images(monkeypatch):
+    config = QdrantVectorConfig(url="http://127.0.0.1:1", namespace="test_owner")
+    client = Mock(spec=RemoteBackend)
+    client.dimensions.return_value = 2
+    factory = Mock(return_value=client)
+    monkeypatch.setattr("aimlab.sag.multimodal.remote_store.make_backend", factory)
+    return config, client, factory
+
+
+def test_collection_image_guards_and_generation_ownership(remote_images):
+    config, client, factory = remote_images
+    generation = "aim_vectors_" + "1" * 32
+    for invalid in ("*", "images_new", generation + "_extra"):
+        with pytest.raises(ImageIndexInputError):
+            ImageIndex.open(config, generation=invalid)
+    pinned = config.model_copy(update={"generation": generation})
+    with pytest.raises(ImageIndexInputError):
+        ImageIndex.open(pinned, generation="aim_vectors_" + "2" * 32)
+    index = ImageIndex.open(config, generation=generation)
+    with pytest.raises(ImageIndexInputError, match="explicit scope"):
+        index.store.delete(ImageScope(), keep=())
+    with pytest.raises(ImageIndexInputError, match="projection"):
+        list(index.rows(ImageScope(), columns=("identity_key",)))
+    assert not index.search([1, 0], scope=ImageScope(publications_by_source={}))
+    assert not list(index.rows(ImageScope(row_ids=())))
+    factory.assert_not_called()
+    name = f"test_owner_{generation}__document_images"
+    client.collection_names.return_value = [
+        name,
+        "another_" + name,
+        name + "_staged",
+        name.replace("1", "z"),
+        f"test_owner_{generation}__entity_vectors",
+        "test_owner__document_images",
+    ]
+    assert index.generation_names() == [generation]
+    factory.assert_called_once_with(pinned, language="zh")
+    client.close.assert_called_once()
+
+
+def test_collection_images_filter_before_ranking_and_close_abandoned_export(remote_images):
+    config, client, _ = remote_images
+    index = ImageIndex.open(config)
+    client.search.return_value = [VectorHit("internal-id", 0.6, {"id": "display"})]
+    scope = ImageScope(
+        publications_by_source={"source": ("v2",), "other": ("v3",)},
+        assets=(("dir", "a.jpg"), ("other-dir", "b.jpg")),
+    )
+    [hit] = index.search([1, 0], scope=scope, top_k=1)
+    assert hit["id"] == "display" and hit["score"] == 0.2
+    table, query = client.search.call_args.args
+    assert table == IMAGE_TABLE_NAME and query.limit == 1
+    assert query.filters == Filter.all(
+        Filter.one_of(
+            "publication_key",
+            [digest("source", "publication=v2"), digest("other", "publication=v3")],
+        ),
+        Filter.one_of("asset_key", [digest("dir", "a.jpg"), digest("other-dir", "b.jpg")]),
+    )
+    client.close.assert_called_once()
+    client.reset_mock()
+    client.scan.return_value = iter([VectorRecord("key", {"id": "display"}, {})])
+    with closing(index.rows(scope, columns=("id",))) as rows:
+        assert next(rows) == {"id": "display"}
+        client.close.assert_not_called()
+    assert not client.scan.call_args.kwargs["include_vectors"]
+    client.close.assert_called_once()
+
+
+def test_collection_image_replacement_retains_only_the_requested_asset(remote_images):
+    config, client, _ = remote_images
+    index = ImageIndex.open(config)
+    # The same display ID, file, URL and fingerprint are shared across directories.
+    client.scan.return_value = iter(
+        VectorRecord(
+            directory,
+            {**_image_row("a.png"), "assets_dir": directory, "input_fingerprint": "same"},
+            {"vector": [1, 0]},
+        )
+        for directory in ("left", "right")
+    )
+    index.merge(("source", "doc", "v2"), 2, [], replace=True, keep={("left", "a.png"): "same"})
+    client.delete_filtered.assert_called_once_with(
+        IMAGE_TABLE_NAME,
+        Filter.all(
+            Filter.one_of("publication_key", [digest("source", "publication=v2")]),
+            Filter.one_of("document_key", [digest("doc")]),
+            Filter.negate(Filter.one_of("asset_key", [digest("left", "a.png")])),
+        ),
+    )
+
+
+def test_collection_images_do_not_prune_after_failed_publication(remote_images):
+    config, client, _ = remote_images
+    index = ImageIndex.open(config)
+    client.publish.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        index.merge(("source", "doc", "v2"), 2, [_image_row("a.png")], replace=True)
+    [record] = client.write.call_args.args[1]
+    assert record.id == digest("source", "doc", "book.assets", "a.png", "publication=v2")
+    assert record.payload["id"] == "doc:a.png"
+    client.delete_filtered.assert_not_called()
+    client.close.assert_called_once()
+    client.reset_mock()
+    client.dimensions.side_effect = StorageSchemaMismatchError("invalid schema")
+    with pytest.raises(ImageIndexSchemaMismatch):
+        index.dimensions(strict=True)
+    client.close.assert_called_once()
+
+
 def test_elasticsearch_patch_retires_only_previous_ids_of_the_submitted_asset(monkeypatch):
     from elasticsearch import helpers
-
-    from aimlab.sag.multimodal._remote import digest
 
     store = ESImageStore(ElasticsearchVectorConfig())
     client = Mock()
@@ -160,7 +275,6 @@ def test_elasticsearch_patch_retires_only_previous_ids_of_the_submitted_asset(mo
 
 def test_oceanbase_image_patch_removes_only_the_exact_asset(monkeypatch):
     from aimlab.sag.multimodal import oceanbase
-    from aimlab.sag.multimodal._remote import digest
 
     store = oceanbase.OceanBaseImageStore(
         OceanBaseConnectionConfig(user="test", password="", database="test")

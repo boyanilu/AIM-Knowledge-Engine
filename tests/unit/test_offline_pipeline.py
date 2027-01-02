@@ -2028,7 +2028,7 @@ async def test_index_sequential_retry_reuses_relations_and_replace_is_explicit(
             data_source_id=data_source_id,
             source_type="article",
             source_id="11111111-1111-1111-1111-111111111111",
-            external_id=doc,
+            external_id="acme-article",
             title="Acme",
         )
         parsed = await engine.parse(FileSource(path=doc, descriptor=descriptor))
@@ -2141,7 +2141,8 @@ async def test_index_vector_failure_restores_relations_and_vectors(
 
     doc = _sample_file(tmp_path)
     async with DataEngine(_config(tmp_path)) as engine:
-        initial = await engine.ingest(doc)
+        original = SourceDescriptor(source_type="article", external_id="acme-article")
+        initial = await engine.ingest(doc, descriptor=original)
         extracted = await engine.extract(initial, ExtractionOptions(contract="minimal"))
         old_chunk_ids = list(initial.chunk_ids)
         old_event_ids = list(extracted.event_ids)
@@ -2150,7 +2151,7 @@ async def test_index_vector_failure_restores_relations_and_vectors(
             data_source_id=initial.data_source_id,
             source_type=initial.source_type,
             source_id=initial.source_id,
-            external_id=doc,
+            external_id=original.external_id,
             title="changed",
         )
         changed_path = tmp_path / "rollback-changed.md"

@@ -13,7 +13,9 @@ from aimlab.sag.config import (
     ElasticsearchVectorConfig,
     LanceDBVectorConfig,
     OceanBaseVectorConfig,
+    ParadeDBVectorConfig,
     PgVectorConfig,
+    RemoteVectorConfig,
     VectorConfig,
 )
 from aimlab.sag.core.storage.index_schemas import cosine_vector
@@ -61,7 +63,11 @@ class ImageIndex:
             from .oceanbase import OceanBaseImageStore
 
             return cls(OceanBaseImageStore(config.connection, generation))
-        if isinstance(config, PgVectorConfig):
+        if isinstance(config, RemoteVectorConfig):
+            from .remote_store import RemoteImageStore
+
+            return cls(RemoteImageStore(config, generation))
+        if isinstance(config, (PgVectorConfig, ParadeDBVectorConfig)):
             from ._remote import check_generation
             from .postgres import PgImageStore
 
@@ -69,7 +75,7 @@ class ImageIndex:
             connection = config.connection
             if generation:
                 connection = connection.model_copy(update={"database": generation})
-            return cls(PgImageStore(connection))
+            return cls(PgImageStore(connection, provider=config.provider))
         if isinstance(config, LanceDBVectorConfig) and config.path and generation is None:
             from .lance import LanceImageStore
 
@@ -81,8 +87,9 @@ class ImageIndex:
         from .elasticsearch import ESImageStore
         from .oceanbase import OceanBaseImageStore
         from .postgres import PgImageStore
+        from .remote_store import RemoteImageStore
 
-        if isinstance(self.store, (ESImageStore, OceanBaseImageStore)):
+        if isinstance(self.store, (ESImageStore, OceanBaseImageStore, RemoteImageStore)):
             return self.store.generation_names()
         if isinstance(self.store, PgImageStore):
             return self.store.generation_databases()
@@ -270,6 +277,23 @@ class ImageIndex:
             if vector is None:
                 raise ImageIndexInputError("图片向量无效")
             normalized.append({**row, "vector": vector.tolist()})
+        if replace and keep:
+            from .postgres import PgImageStore
+            from .remote_store import RemoteImageStore
+
+            # Two assets may have the same presentation URL in one publication.
+            if isinstance(self.store, RemoteImageStore) or (
+                isinstance(self.store, PgImageStore) and self.store.provider == "paradedb"
+            ):
+                self.store.merge(
+                    scope,
+                    dimensions,
+                    normalized,
+                    replace=True,
+                    keep_urls=(),
+                    keep_assets=tuple(keep),
+                )
+                return
         self.store.merge(scope, dimensions, normalized, replace=replace, keep_urls=keep_urls)
 
     def verify(

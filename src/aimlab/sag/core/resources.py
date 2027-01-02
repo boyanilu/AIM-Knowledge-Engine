@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     from aimlab.sag.core.ai.jev import JevClient
 
 
+# Only these adapters bind their physical lexical analyzer to a language.
+LANGUAGE_AWARE_INDEXES = frozenset({"paradedb", "milvus", "infinity"})
+
+
 async def close_model(adapter: Any) -> None:
     """Release a model adapter if it provides a sync or async close hook."""
     close = getattr(adapter, "close", None) or getattr(adapter, "aclose", None)
@@ -135,9 +139,10 @@ def build_storage(
         "storage_mode": storage_mode,
         "embedding_dimensions": dimensions,
     }
-    # ParadeDB 按语言选 BM25 分词器(中文 → jieba);其余后端不接受该参数。
-    if getattr(vector_config, "provider", None) == "paradedb":
-        vector_kwargs["language"] = getattr(config, "language", "en")
+    if getattr(vector_config, "provider", None) in LANGUAGE_AWARE_INDEXES:
+        vector_kwargs["language"] = getattr(vector_config, "index_language", None) or getattr(
+            config, "language", "en"
+        )
     return StorageResources(
         vector=factories.create_vector_store(_provider(config, "vector"), **vector_kwargs),
         relational=factories.create_relational_store(

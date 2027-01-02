@@ -8,11 +8,29 @@ relational=sqlite),不显式配置即可本地零服务运行。
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from aimlab.sag.core.adapters import defaults
 from aimlab.sag.core.adapters.capabilities import Capability
 from aimlab.sag.exceptions import ConfigError
+
+
+def _remote_store(provider: str, **kwargs: Any) -> Any:
+    # Keep optional remote clients off the default SQLite + LanceDB import path.
+    from aimlab.sag.core.adapters.remote_adapter import (
+        InfinityVectorStoreAdapter,
+        MilvusVectorStoreAdapter,
+        QdrantVectorStoreAdapter,
+    )
+
+    adapter = {
+        "milvus": MilvusVectorStoreAdapter,
+        "qdrant": QdrantVectorStoreAdapter,
+        "infinity": InfinityVectorStoreAdapter,
+    }[provider]
+    return adapter(**kwargs)
+
 
 # kind -> {provider -> factory(**kwargs) -> adapter}
 _BUILTINS: dict[str, dict[str, Callable[..., Any]]] = {
@@ -26,6 +44,9 @@ _BUILTINS: dict[str, dict[str, Callable[..., Any]]] = {
         "pgvector": defaults.PgVectorStoreAdapter,
         "paradedb": defaults.ParadeDBVectorStoreAdapter,
         "oceanbase": defaults.OceanBaseVectorStoreAdapter,
+        "milvus": partial(_remote_store, "milvus"),
+        "qdrant": partial(_remote_store, "qdrant"),
+        "infinity": partial(_remote_store, "infinity"),
     },
     "relational": {
         "dm": lambda **kw: defaults.SqlAlchemyRelationalStore(provider="dm", **kw),

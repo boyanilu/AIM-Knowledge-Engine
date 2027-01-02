@@ -263,6 +263,30 @@ def test_search_contract_bounds_query_scope_and_identifier_sizes() -> None:
         SearchScope(data_source_ids=("ds",), source_ids=("s" * 101,))
 
 
+async def test_file_path_default_fits_the_external_id_limit(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    stage = ParseStage()
+    short = tmp_path / ("a" * max(1, 191 - len(str(tmp_path)) - 4) + ".md")
+    long = short.with_name("b" + short.name)
+    short.write_text("short path", encoding="utf-8")
+    long.write_text("long path", encoding="utf-8")
+    parsed = await stage.run(FileSource(path=short.name))
+    assert parsed.descriptor.external_id == short.name
+    if len(str(short)) == 191:
+        assert (await stage.run(FileSource(path=str(short)))).descriptor.external_id == str(short)
+
+    assert len(str(long)) >= 192
+    expected = "path-sha256:" + sha256(str(long).encode("utf-8")).hexdigest()
+    for explicit in (None, SourceDescriptor(source_type="article")):
+        parsed = await stage.run(FileSource(path=str(long), descriptor=explicit))
+        assert parsed.descriptor.external_id == expected
+        assert parsed.descriptor.title == long.stem
+
+    supplied = SourceDescriptor(source_type="article", external_id="caller-id")
+    parsed = await stage.run(FileSource(path=str(long), descriptor=supplied))
+    assert parsed.descriptor.external_id == supplied.external_id
+
+
 async def test_parse_markdown_html_and_plain_text_have_blocks(tmp_path) -> None:
     stage = ParseStage()
     markdown = await stage.run(TextSource(text="# Title\nbody"), ParseOptions())

@@ -23,6 +23,7 @@ from aimlab.sag.modules.load.chunking.parser.html_table import (
 )
 from aimlab.sag.pipeline.context import PipelineContext
 from aimlab.sag.pipeline.contracts import (
+    _MAX_EXTERNAL_ID_CHARACTERS,
     ArticleSource,
     ConversationSource,
     DocumentSource,
@@ -62,6 +63,14 @@ from aimlab.sag.pipeline.spreadsheets import (
     infer_table_structure,
     read_workbook,
 )
+
+
+def _file_external_id(path: Path) -> str:
+    """Keep existing file identities, including the full path when it fits."""
+    value = str(path)
+    if len(value.strip()) <= _MAX_EXTERNAL_ID_CHARACTERS:
+        return value
+    return "path-sha256:" + sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 def markdown_image_references(
@@ -419,7 +428,7 @@ class ParseStage:
                     source.descriptor,
                     SourceType.ARTICLE,
                     title=path.stem,
-                    external_id=str(path),
+                    external_id=_file_external_id(path),
                 )
                 if converter_name == MarkItDownConverter.name:
                     converted = await MarkItDownConverter().convert(path, file_format)
@@ -493,7 +502,7 @@ class ParseStage:
                 source.descriptor,
                 SourceType.ARTICLE,
                 title=path.stem,
-                external_id=str(path),
+                external_id=_file_external_id(path),
             )
             parsed = self._parse_document(
                 content,

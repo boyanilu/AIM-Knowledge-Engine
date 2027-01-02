@@ -157,6 +157,36 @@ async def test_custom_adapter_identity_and_optional_cleanup(config, store):
     assert llm.aclose.await_count == 3
 
 
+async def test_confirmation_keeps_legacy_paradedb_language_when_analyzer_matches(config, store):
+    from aimlab.sag.config import ParadeDBVectorConfig, PostgresConnectionConfig
+
+    connection = PostgresConnectionConfig(user="test", password="secret", database="vectors")
+    legacy = SimpleNamespace(
+        provider="paradedb",
+        model_dump=lambda **_: {
+            "provider": "paradedb",
+            "connection": connection.model_dump(mode="json", exclude={"password"}),
+        },
+    )
+    adapters = AdapterRegistry()
+    for kind in ("llm", "embedding"):
+        adapters.register(kind, "openai", lambda config: OfflineModel(config, []))
+
+    async def digest(vector):
+        return await document_configuration_digest(
+            config.model_copy(update={"vector": vector}),
+            "source",
+            adapters=adapters,
+            chunking=ChunkOptions(),
+            extraction=ExtractionOptions(),
+        )
+
+    before = await digest(legacy)
+    assert await digest(ParadeDBVectorConfig(connection=connection)) == before
+    assert await digest(ParadeDBVectorConfig(connection=connection, index_language="en")) == before
+    assert await digest(ParadeDBVectorConfig(connection=connection, index_language="zh")) != before
+
+
 async def test_confirmation_does_not_create_missing_storage(config):
     with pytest.raises(ServiceUnavailableError) as error:
         await document_configuration_digest(

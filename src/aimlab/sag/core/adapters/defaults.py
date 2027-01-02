@@ -479,6 +479,9 @@ class _VectorStoreOperations:
                 succeeded.append(record_id)
         return BulkResult(tuple(succeeded), tuple(failed))
 
+    async def _delete_partition_rows(self, collection: str, data_source_id: str) -> int | None:
+        return await self._raw().delete_partition(collection, data_source_id)
+
     async def delete_partition(
         self, data_source_id: str, *, on_progress: VectorDeleteCallback | None = None
     ) -> tuple[VectorTableResult, ...]:
@@ -530,7 +533,7 @@ class _VectorStoreOperations:
                     result = VectorTableResult(position, None, None)
                 else:
                     started = perf_counter()
-                    count = await self._raw().delete_partition(collection, data_source_id)
+                    count = await self._delete_partition_rows(collection, data_source_id)
                     if count is None and self.provider != "lancedb":
                         raise StateError("missing partition deletion count")
                     if count is not None and (type(count) is not int or count < 0):
@@ -1143,7 +1146,7 @@ class ParadeDBVectorStoreAdapter(_VectorStoreOperations):
         self._config = config
         self._storage_mode = storage_mode
         self._embedding_dimensions = embedding_dimensions
-        self._language = language
+        self._language = getattr(config, "index_language", None) or language
         self._runtime: Any = None
         self._client: Any = None
 
